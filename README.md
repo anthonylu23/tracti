@@ -18,6 +18,12 @@ Every machine tracks its own usage. Any machine can show all of them by
 pulling the others' data over SSH when you look; Tailscale is optional.
 Nothing runs in the background.
 
+![The terminal UI's overview: plan windows with pace, usage by provider, daily tokens, and shares by project, machine and model](assets/screenshots/tui.png)
+
+![The desktop app's overview, with the same data](assets/screenshots/desktop.png)
+
+<sub>Screenshots use synthetic demo data.</sub>
+
 ## Features
 
 - **Usage by anything**: provider, account, machine, project, session (with
