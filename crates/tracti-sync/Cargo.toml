@@ -1,0 +1,30 @@
+[package]
+name = "tracti-sync"
+description = "Machine-to-machine sync for tracti: pulls peers' usage over SSH"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+notify = "8.2.2"
+serde_json = "1.0.154"
+tracing = "0.1.44"
+tracti-collect = { version = "0.1.0", path = "../tracti-collect" }
+tracti-engine = { version = "0.1.0", path = "../tracti-engine" }
+tracti-model = { version = "0.1.0", path = "../tracti-model" }
+tracti-store = { version = "0.1.0", path = "../tracti-store" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tracti-collect = { path = "../tracti-collect" }

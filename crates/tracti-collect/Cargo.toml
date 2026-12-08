@@ -1,0 +1,35 @@
+[package]
+name = "tracti-collect"
+description = "Discovers and incrementally parses agent tools' local logs into tracti usage batches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chrono = "0.4.45"
+dirs = "7.0.0"
+globset = "0.4.22"
+memchr = "2.8.3"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tracing = "0.1.44"
+ureq = "3.6.0"
+tracti-model = { version = "0.1.0", path = "../tracti-model" }
+walkdir = "2.5.1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tempfile = "3.27.0"

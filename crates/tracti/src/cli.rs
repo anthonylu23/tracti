@@ -1,0 +1,890 @@
+//! Command-line interface. Each read command maps to one `TractiApi` call.
+
+use crate::{render, time};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+use tracti_engine::{Config, Engine, EngineOptions};
+use tracti_model::api::RangeQuery;
+use tracti_model::{
+    AllocWindow, AllocationInput, AllocationKey, Bucket, CheckQuery, Dim, EfficiencyQuery,
+    ForecastQuery, Limit, MeterHistoryQuery, MiscQuery, NodeId, SessionQuery, TractiApi, TreeQuery,
+    UsageQuery,
+};
+
+#[derive(Parser, Debug)]
+#[command(name = "tracti", version, about = "Usage tracker and allocator for agentic coding tools", long_about = None)]
+pub struct Cli {
+    /// Print the raw API response as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Database path (default: $TRACTI_DB or ~/.local/share/tracti/tracti.db).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub db: Option<PathBuf>,
+    /// Config path (default: $TRACTI_CONFIG or ~/.config/tracti/config.toml).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Do not scan local agent logs before answering.
+    #[arg(long, global = true)]
+    pub no_scan: bool,
+    /// Do not pull from peers before answering (show what was pulled last).
+    #[arg(long, global = true)]
+    pub no_pull: bool,
+    /// Do not poll the providers' plan-usage endpoints before answering.
+    #[arg(long, global = true)]
+    pub no_poll: bool,
+    /// Machine name to record usage under (default: config, else the Tailscale name, else hostname).
+    #[arg(long, global = true)]
+    pub machine: Option<String>,
+    /// Read from another machine's `tracti serve`, e.g. http://box2:7878.
+    #[arg(long, global = true, value_name = "URL")]
+    pub remote: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct Range {
+    /// How far back: 30m, 24h, 7d, 2w, today, all.
+    #[arg(long, default_value = "7d", conflicts_with = "from")]
+    pub since: String,
+    /// Start (YYYY-MM-DD local, or RFC 3339).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// End, exclusive (YYYY-MM-DD local, or RFC 3339).
+    #[arg(long)]
+    pub to: Option<String>,
+}
+
+impl Range {
+    fn resolve(&self) -> Result<RangeQuery> {
+        let now = chrono::Utc::now();
+        let from = match &self.from {
+            Some(f) => Some(time::parse_instant(f)?),
+            None => time::parse_since(&self.since, now)?,
+        };
+        let to = self.to.as_deref().map(time::parse_instant).transpose()?;
+        Ok(RangeQuery { from, to })
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Read new data from local agent logs (incremental).
+    Scan {
+        /// Forget scan positions and re-read every log (safe; nothing is double counted).
+        #[arg(long)]
+        full: bool,
+    },
+    /// Usage and API-equivalent cost, grouped and filtered.
+    Usage {
+        /// Group by: provider, account, machine, project, session, model,
+        /// branch, tag, pane (comma separated). By tag, a request counts
+        /// under each of its tags.
+        #[arg(
+            long,
+            short = 'b',
+            value_delimiter = ',',
+            default_value = "provider,project"
+        )]
+        by: Vec<Dim>,
+        /// Only usage under these nodes, e.g. proj:github.com/me/repo,
+        /// provider:codex, tag:team (and tags below it), pane:block:… (repeatable).
+        #[arg(long, short = 'f')]
+        filter: Vec<NodeId>,
+        /// Bucket over time: hour, day, week.
+        #[arg(long)]
+        bucket: Option<Bucket>,
+        /// Show at most this many rows.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Sessions, with subagent usage rolled into their parent.
+    Sessions {
+        /// Only sessions active in the last 10 minutes.
+        #[arg(long)]
+        live: bool,
+        /// List subagent and continuation sessions separately.
+        #[arg(long)]
+        children: bool,
+        #[arg(long, short = 'f')]
+        filter: Vec<NodeId>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// One session with its descendants' usage, e.g. `tracti session sess:claude:<id>`.
+    Session { id: NodeId },
+    /// The usage tree: account → project → session → subagents.
+    Tree {
+        /// Root the tree at a node: account, project, machine, session,
+        /// provider, tag or pane.
+        #[arg(long)]
+        root: Option<NodeId>,
+        /// Levels to show below the root (accounts=1, projects=2, sessions=3, …).
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        /// Children to show per node before collapsing the rest.
+        #[arg(long, default_value_t = 8)]
+        top: usize,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Projects by usage.
+    Projects {
+        /// List working directories that did not resolve to a project instead.
+        #[arg(long)]
+        unresolved: bool,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Detected logins and plans.
+    Accounts,
+    /// Machines that reported usage.
+    Machines,
+    /// Latest plan-window readings (5-hour and weekly limits).
+    Meters {
+        /// Show every reading in the range instead of the latest.
+        #[arg(long)]
+        history: bool,
+        /// Only this provider's meters (with --history).
+        #[arg(long)]
+        provider: Option<tracti_model::Provider>,
+        /// Poll the providers' plan-usage endpoints now, even if the latest
+        /// readings are fresh (backoff after failures still applies).
+        #[arg(long)]
+        refresh: bool,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Pace of each plan window and when it runs out at the current rate.
+    Forecast {
+        #[arg(long)]
+        provider: Option<tracti_model::Provider>,
+    },
+    /// When each plan window resets next, and resets that came early
+    /// (unscheduled or bonus resets).
+    Resets {
+        #[arg(long)]
+        provider: Option<tracti_model::Provider>,
+        /// How far back to look for unscheduled resets: 7d, 2w, 30d, all.
+        #[arg(long, default_value = "30d", conflicts_with = "from")]
+        since: String,
+        /// Start of that range (YYYY-MM-DD local, or RFC 3339).
+        #[arg(long)]
+        from: Option<String>,
+        /// End, exclusive.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Plan usage not explained by local logs (chat, cloud, untracked machines).
+    Misc {
+        #[arg(long)]
+        provider: Option<tracti_model::Provider>,
+        /// Also estimate this many past windows.
+        #[arg(long, default_value_t = 0)]
+        past: u32,
+    },
+    /// Cache hit ratio, cache savings, subagent share and model mix.
+    Efficiency {
+        /// Group by: provider, account, machine, project, session, branch, pane (comma separated).
+        #[arg(long, short = 'b', value_delimiter = ',', default_value = "project")]
+        by: Vec<Dim>,
+        #[arg(long, short = 'f')]
+        filter: Vec<NodeId>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Optional limits on accounts, projects, machines, sessions, providers, tags, panes, misc nodes.
+    Alloc {
+        #[command(subcommand)]
+        action: AllocAction,
+    },
+    /// Check a node and its ancestors against their allocations.
+    Check { node: NodeId },
+    /// Price tables in use.
+    Pricing,
+    /// Recompute costs of stored usage from the current price tables.
+    Reprice,
+    /// Re-run project resolution (after editing rules).
+    Resolve,
+    /// Print the JSON Schemas of the API types.
+    Schema,
+    /// Where answers come from, and how fresh each machine's data is.
+    Status,
+    /// Open the terminal UI.
+    Tui,
+    /// Pull new usage from every peer in the config (`[[peers]]`), now.
+    Pull,
+    /// Serve the read API over HTTP on the tailnet (optional: for interfaces
+    /// that cannot run tracti themselves, and `tracti --remote`).
+    Serve {
+        /// Address to listen on (repeatable; default: tailnet addresses and 127.0.0.1, port 7878).
+        #[arg(long)]
+        listen: Vec<std::net::SocketAddr>,
+        /// Tailscale login allowed to call (repeatable; default: this node's owner).
+        #[arg(long)]
+        allow_login: Vec<String>,
+    },
+    /// The agent skill: teaches Claude Code, Codex and Antigravity to answer
+    /// usage questions with this CLI (`tracti skill install`, `tracti skill guide`).
+    Skill {
+        #[command(subcommand)]
+        action: crate::skill::SkillAction,
+    },
+    /// Machine-to-machine plumbing (run by `tracti pull` over SSH).
+    #[command(hide = true)]
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    /// Agent hook entry points (run by Claude Code / Codex; see `tracti hooks`).
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        event: crate::hook::HookEvent,
+    },
+    /// Install, remove or inspect tracti's Claude Code / Codex hooks.
+    Hooks {
+        #[command(subcommand)]
+        action: crate::hooks_install::HooksAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AllocAction {
+    /// List allocations.
+    List,
+    /// Set (or replace) the allocation of a node for a window,
+    /// e.g. `tracti alloc set proj:github.com/me/repo weekly --percent 20`.
+    Set {
+        node: NodeId,
+        /// five_hour, weekly, day or month.
+        window: AllocWindow,
+        /// Limit in API-equivalent USD.
+        #[arg(long, conflicts_with = "percent", required_unless_present = "percent")]
+        usd: Option<f64>,
+        /// Limit in percent of the account's plan window.
+        #[arg(long)]
+        percent: Option<f64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove an allocation.
+    Rm { node: NodeId, window: AllocWindow },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SyncAction {
+    /// Read an export request on stdin; write this machine's new rows to
+    /// stdout as JSON lines (after scanning its logs).
+    Export,
+}
+
+fn engine_options(cli: &Cli) -> EngineOptions {
+    EngineOptions {
+        db: cli.db.clone(),
+        config: cli.config.clone(),
+        roots: None,
+        machine: cli.machine.clone(),
+    }
+}
+
+pub(crate) fn open(cli: &Cli) -> Result<Engine> {
+    Engine::open(engine_options(cli))
+}
+
+fn load_config(cli: &Cli) -> Result<Config> {
+    match cli
+        .config
+        .clone()
+        .or_else(tracti_engine::config::default_config_path)
+    {
+        Some(p) => Config::load(&p),
+        None => Ok(Config::default()),
+    }
+}
+
+/// Where read commands get their answers.
+enum Backend {
+    Local(Box<Engine>),
+    Remote(tracti_client::HttpClient),
+}
+
+impl Backend {
+    fn api(&self) -> &dyn TractiApi {
+        match self {
+            Backend::Local(e) => e.as_ref(),
+            Backend::Remote(c) => c,
+        }
+    }
+}
+
+/// `--remote`: another machine's server. Otherwise this machine's store,
+/// brought up to date first (unless `fresh` is false): scan the local logs
+/// and pull from the peers.
+fn connect(cli: &Cli, fresh: bool) -> Result<Backend> {
+    if let Some(url) = &cli.remote {
+        if refresh_meters(cli) {
+            bail!("--refresh polls from this machine; it cannot be combined with --remote");
+        }
+        let client = tracti_client::HttpClient::new(url).map_err(api_err)?;
+        return Ok(Backend::Remote(client));
+    }
+    let mut engine = open(cli)?;
+    if fresh {
+        auto_scan(cli, &mut engine)?;
+        auto_pull(cli, &mut engine)?;
+        auto_poll(cli, &mut engine)?;
+    }
+    Ok(Backend::Local(Box::new(engine)))
+}
+
+/// `tracti meters --refresh`.
+fn refresh_meters(cli: &Cli) -> bool {
+    matches!(cli.command, Command::Meters { refresh: true, .. })
+}
+
+/// Poll the providers' plan-usage endpoints if their readings are stale
+/// (always with `tracti meters --refresh`), unless `--no-poll`. Failures are
+/// reported on stderr; the answer then uses the readings stored before.
+pub(crate) fn auto_poll(cli: &Cli, engine: &mut Engine) -> Result<()> {
+    let force = refresh_meters(cli);
+    if cli.no_poll && !force {
+        return Ok(());
+    }
+    let report = engine.poll_meters(force)?;
+    for (acct, code) in &report.errors {
+        // An expired login renews itself the next time the tool runs; only
+        // an explicit refresh reports it.
+        if code == "token-expired" && !force {
+            continue;
+        }
+        eprintln!("tracti: plan meter {acct}: {code}");
+    }
+    Ok(())
+}
+
+/// Pull from the configured peers, unless `--no-pull`. Peers that fail are
+/// reported on stderr; the answer then uses what was pulled before.
+pub(crate) fn auto_pull(cli: &Cli, engine: &mut Engine) -> Result<()> {
+    let peers = engine.config().peers.clone();
+    if cli.no_pull || peers.is_empty() {
+        return Ok(());
+    }
+    let reports = tracti_sync::pull(
+        engine,
+        &peers,
+        &tracti_sync::Ssh::default(),
+        &tracti_sync::PullOptions::default(),
+    )?;
+    let now = chrono::Utc::now();
+    for r in reports.iter().filter(|r| r.error.is_some()) {
+        let state = engine.store().peer_state(&r.peer)?.unwrap_or_default();
+        let name = r.machine.as_deref().unwrap_or(&r.peer);
+        let age = match state.last_pull {
+            Some(t) => format!("data as of {}", crate::fmt::ago(Some(t), now)),
+            None => "no data yet".into(),
+        };
+        if r.skipped {
+            eprintln!(
+                "tracti: {name} unreachable recently, not retried ({age}; `tracti pull` retries now)"
+            );
+        } else {
+            eprintln!(
+                "tracti: {name}: {} ({age})",
+                r.error.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn api_err(e: tracti_model::ApiError) -> anyhow::Error {
+    anyhow::anyhow!(e.message)
+}
+
+pub(crate) fn auto_scan(cli: &Cli, engine: &mut Engine) -> Result<()> {
+    if cli.no_scan {
+        return Ok(());
+    }
+    let report = engine.scan(false)?;
+    if !report.errors.is_empty() {
+        eprintln!(
+            "tracti: {} log file(s) could not be read (run `tracti scan` for details)",
+            report.errors.len()
+        );
+    }
+    Ok(())
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
+    match &cli.command {
+        Command::Schema => print_json(&render::schemas()),
+        Command::Scan { full } => {
+            let mut engine = open(&cli)?;
+            let report = engine.scan(*full)?;
+            if cli.json {
+                return print_json(&report);
+            }
+            render::scan_report(&report, engine.db_path());
+            Ok(())
+        }
+        Command::Pricing => render::pricing(open(&cli)?.pricing(), cli.json),
+        Command::Reprice => {
+            let n = open(&cli)?.reprice()?;
+            println!("repriced {n} requests");
+            Ok(())
+        }
+        Command::Resolve => {
+            let n = open(&cli)?.reresolve().context("re-resolving projects")?;
+            println!("re-resolved {n} working directories");
+            Ok(())
+        }
+        Command::Serve {
+            listen,
+            allow_login,
+        } => run_serve(&cli, listen, allow_login),
+        Command::Pull => run_pull(&cli),
+        Command::Sync {
+            action: SyncAction::Export,
+        } => {
+            let mut engine = open(&cli)?;
+            engine.scan(false)?;
+            let stdin = std::io::stdin().lock();
+            let stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            tracti_sync::export(&engine, stdin, stdout)?;
+            Ok(())
+        }
+        Command::Tui => run_tui(&cli),
+        Command::Skill { action } => crate::skill::run(&cli, action),
+        Command::Hook { event } => crate::hook::run(&cli, event),
+        Command::Hooks { action } => crate::hooks_install::run(&cli, action),
+        _ => {
+            let fresh = !matches!(
+                cli.command,
+                Command::Machines | Command::Status | Command::Alloc { .. }
+            );
+            let backend = connect(&cli, fresh)?;
+            read(&cli, backend.api())?;
+            // Allocations warn after local reads (`tracti check` shows them itself).
+            if fresh
+                && matches!(backend, Backend::Local(_))
+                && !matches!(cli.command, Command::Check { .. })
+            {
+                crate::render_alloc::warn_stderr(backend.api(), time::local_offset_secs());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Read commands: one `TractiApi` call each.
+fn read(cli: &Cli, engine: &dyn TractiApi) -> Result<()> {
+    let api = api_err;
+    match &cli.command {
+        Command::Status => {
+            let st = engine.status().map_err(api)?;
+            if cli.json {
+                return print_json(&st);
+            }
+            render::status(&st);
+        }
+        Command::Usage {
+            by,
+            filter,
+            bucket,
+            limit,
+            range,
+        } => {
+            let r = range.resolve()?;
+            let q = UsageQuery {
+                from: r.from,
+                to: r.to,
+                group_by: by.clone(),
+                filter: filter.clone(),
+                bucket: *bucket,
+                tz_offset_secs: time::local_offset_secs(),
+                limit: *limit,
+            };
+            let table = engine.usage(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&table);
+            }
+            render::usage(engine, &table)?;
+        }
+        Command::Sessions {
+            live,
+            children,
+            filter,
+            limit,
+            range,
+        } => {
+            let r = range.resolve()?;
+            let q = SessionQuery {
+                from: r.from,
+                to: r.to,
+                filter: filter.clone(),
+                live: *live,
+                include_children: *children,
+                limit: Some(*limit),
+            };
+            let sessions = engine.sessions(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&sessions);
+            }
+            render::sessions(engine, &sessions)?;
+        }
+        Command::Session { id } => {
+            let NodeId::Session {
+                provider,
+                session_id,
+            } = id
+            else {
+                bail!("expected a session id like sess:claude:<id>, got {id}");
+            };
+            let s = engine.session(*provider, session_id).map_err(api)?;
+            if cli.json {
+                return print_json(&s);
+            }
+            render::session_detail(engine, &s)?;
+        }
+        Command::Tree {
+            root,
+            depth,
+            top,
+            range,
+        } => {
+            let r = range.resolve()?;
+            let q = TreeQuery {
+                root: root.clone(),
+                from: r.from,
+                to: r.to,
+                depth: if cli.json { None } else { Some(*depth) },
+            };
+            let tree = engine.tree(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&tree);
+            }
+            render::tree(&tree, *top);
+        }
+        Command::Projects { unresolved, range } => {
+            let r = range.resolve()?;
+            if *unresolved {
+                let dirs = engine.unresolved(&r).map_err(api)?;
+                if cli.json {
+                    return print_json(&dirs);
+                }
+                render::unresolved(&dirs);
+            } else {
+                let projects = engine.projects(&r).map_err(api)?;
+                if cli.json {
+                    return print_json(&projects);
+                }
+                render::projects(&projects);
+            }
+        }
+        Command::Accounts => {
+            let accounts = engine.accounts().map_err(api)?;
+            if cli.json {
+                return print_json(&accounts);
+            }
+            render::accounts(&accounts);
+        }
+        Command::Machines => {
+            let machines = engine.machines().map_err(api)?;
+            if cli.json {
+                return print_json(&machines);
+            }
+            render::machines(&machines);
+        }
+        Command::Meters {
+            history,
+            provider,
+            range,
+            ..
+        } => {
+            if *history {
+                let r = range.resolve()?;
+                let q = MeterHistoryQuery {
+                    provider: *provider,
+                    from: r.from,
+                    to: r.to,
+                    ..Default::default()
+                };
+                let series = engine.meter_history(&q).map_err(api)?;
+                if cli.json {
+                    return print_json(&series);
+                }
+                crate::render_meters::history(&series);
+            } else {
+                let meters = engine.meters().map_err(api)?;
+                if cli.json {
+                    return print_json(&meters);
+                }
+                render::meters(&meters);
+            }
+        }
+        Command::Forecast { provider } => {
+            let q = ForecastQuery {
+                provider: *provider,
+                ..Default::default()
+            };
+            let f = engine.forecast(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&f);
+            }
+            crate::render_meters::forecast(&f);
+        }
+        Command::Resets {
+            provider,
+            since,
+            from,
+            to,
+        } => {
+            let r = Range {
+                since: since.clone(),
+                from: from.clone(),
+                to: to.clone(),
+            }
+            .resolve()?;
+            let q = tracti_model::ResetsQuery {
+                provider: *provider,
+                account_id: None,
+                from: r.from,
+                to: r.to,
+            };
+            let resets = engine.resets(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&resets);
+            }
+            let providers: Vec<tracti_model::Provider> = match provider {
+                Some(p) => vec![*p],
+                None => tracti_model::Provider::ALL.to_vec(),
+            };
+            crate::render_meters::resets(&resets, &providers, r.from);
+        }
+        Command::Misc { provider, past } => {
+            let q = MiscQuery {
+                provider: *provider,
+                past_windows: *past,
+                ..Default::default()
+            };
+            let m = engine.misc(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&m);
+            }
+            crate::render_misc::misc(&m);
+        }
+        Command::Efficiency {
+            by,
+            filter,
+            limit,
+            range,
+        } => {
+            let r = range.resolve()?;
+            let q = EfficiencyQuery {
+                from: r.from,
+                to: r.to,
+                group_by: by.clone(),
+                filter: filter.clone(),
+                limit: *limit,
+            };
+            let t = engine.efficiency(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&t);
+            }
+            crate::render_efficiency::efficiency(engine, &t)?;
+        }
+        Command::Alloc { action } => match action {
+            AllocAction::List => {
+                let a = engine.allocations().map_err(api)?;
+                if cli.json {
+                    return print_json(&a);
+                }
+                crate::render_alloc::allocations(&a);
+            }
+            AllocAction::Set {
+                node,
+                window,
+                usd,
+                percent,
+                note,
+            } => {
+                let limit = match (usd, percent) {
+                    (Some(v), _) => Limit::Usd(*v),
+                    (None, Some(v)) => Limit::Percent(*v),
+                    (None, None) => bail!("give --usd or --percent"),
+                };
+                let a = engine
+                    .put_allocation(&AllocationInput {
+                        node: node.clone(),
+                        window: *window,
+                        limit,
+                        note: note.clone(),
+                    })
+                    .map_err(api)?;
+                if cli.json {
+                    return print_json(&a);
+                }
+                crate::render_alloc::allocations(std::slice::from_ref(&a));
+            }
+            AllocAction::Rm { node, window } => {
+                engine
+                    .delete_allocation(&AllocationKey {
+                        node: node.clone(),
+                        window: *window,
+                    })
+                    .map_err(api)?;
+                if !cli.json {
+                    println!("removed the {window} allocation on {node}");
+                }
+            }
+        },
+        Command::Check { node } => {
+            let r = engine
+                .check(&CheckQuery {
+                    tz_offset_secs: time::local_offset_secs(),
+                    ..CheckQuery::new(node.clone())
+                })
+                .map_err(api)?;
+            if cli.json {
+                return print_json(&r);
+            }
+            crate::render_alloc::check(&r);
+        }
+        _ => unreachable!("not a read command"),
+    }
+    Ok(())
+}
+
+fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String]) -> Result<()> {
+    let config = load_config(cli)?;
+    let mut listen = listen.to_vec();
+    if listen.is_empty() {
+        for a in &config.serve.listen {
+            listen.push(
+                a.parse()
+                    .with_context(|| format!("invalid [serve] listen address `{a}`"))?,
+            );
+        }
+    }
+    let allow_logins = if allow_login.is_empty() {
+        config.serve.allow_logins.clone()
+    } else {
+        allow_login.to_vec()
+    };
+    tracti_server::serve(tracti_server::ServeOptions {
+        engine: engine_options(cli),
+        listen,
+        allow_logins,
+        peers: if cli.no_pull {
+            Vec::new()
+        } else {
+            config.peers.clone()
+        },
+        poll_meters: !cli.no_poll,
+        ..Default::default()
+    })
+}
+
+fn run_pull(cli: &Cli) -> Result<()> {
+    let mut engine = open(cli)?;
+    let peers = engine.config().peers.clone();
+    if peers.is_empty() {
+        bail!(
+            "no peers configured: add one per machine to the config, e.g.\n\n[[peers]]\nssh = \"me@other-machine\"\n"
+        );
+    }
+    let reports = tracti_sync::pull(
+        &mut engine,
+        &peers,
+        &tracti_sync::Ssh::default(),
+        &tracti_sync::PullOptions {
+            retry_failed: true,
+            ..Default::default()
+        },
+    )?;
+    let mut failed = 0;
+    for r in &reports {
+        let name = match &r.machine {
+            Some(m) if *m != r.peer => format!("{m} ({})", r.peer),
+            _ => r.peer.clone(),
+        };
+        match &r.error {
+            Some(e) => {
+                failed += 1;
+                println!("{name}: failed: {e}");
+            }
+            None => println!(
+                "{name}: {} new rows{}",
+                r.rows,
+                if r.reset {
+                    " (its database is new: pulled everything again)"
+                } else {
+                    ""
+                }
+            ),
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} peers failed", reports.len());
+    }
+    Ok(())
+}
+
+fn run_tui(cli: &Cli) -> Result<()> {
+    if let Some(url) = &cli.remote {
+        let client = tracti_client::HttpClient::new(url).map_err(api_err)?;
+        let events = client.subscribe().ok();
+        return tracti_tui::run(Box::new(client), events, tracti_tui::TuiOptions::default());
+    }
+    let engine = open(cli)?;
+    let background = tracti_sync::background::Background {
+        peers: engine.config().peers.clone(),
+        pull: !cli.no_pull,
+        poll: !cli.no_poll,
+        every: tracti_sync::background::PULL_EVERY,
+    };
+    let shared = tracti_engine::SharedEngine::new(engine);
+    let scanner = shared.clone();
+    let no_scan = cli.no_scan;
+    // Peers are pulled, and plan meters polled, on a thread of their own
+    // with its own database connection; each pass that brings rows
+    // triggers a refresh.
+    let running = if background.is_idle() {
+        None
+    } else {
+        background.spawn(open(cli)?)?
+    };
+    let (events, sync) = running.map(|r| (r.events, r.sync)).unzip();
+    tracti_tui::run(
+        Box::new(shared),
+        events,
+        tracti_tui::TuiOptions {
+            before_refresh: Some(Box::new(move || {
+                if no_scan {
+                    return Ok(0);
+                }
+                Ok(scanner.lock().scan(false)?.rows_stored())
+            })),
+            // `R` also pulls peers and polls meters now.
+            sync_now: sync.map(|s| {
+                Box::new(move || {
+                    s.trigger();
+                }) as Box<dyn Fn() + Send>
+            }),
+            ..Default::default()
+        },
+    )
+}

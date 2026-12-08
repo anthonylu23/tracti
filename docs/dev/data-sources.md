@@ -1,0 +1,308 @@
+# Data sources
+
+What each tool writes locally, and the facts the parsers rely on. These
+formats are undocumented and change between tool versions: when a parser
+breaks, look at real files and update this file with the new evidence.
+Test fixtures are synthetic; never copy real transcript content into the
+repository.
+
+Verified on a Linux machine, 2026-12-05, against Claude Code 2.1.335 and
+Codex CLI 0.172.0. An independent Python recomputation over the same logs
+matched `tracti` exactly for Codex, and for Claude to within the lines
+written between the two runs.
+
+## Claude Code
+
+Location: `~/.claude/projects/<encoded cwd>/<session>.jsonl`, subagents in
+`…/<session>/subagents/agent-<agentId>.jsonl`. `$CLAUDE_CONFIG_DIR`
+overrides `~/.claude`.
+
+- Usage is on `type: "assistant"` lines: `message.usage` with
+  `input_tokens` (uncached), `cache_read_input_tokens`,
+  `cache_creation_input_tokens` and `cache_creation.{ephemeral_5m,
+  ephemeral_1h}_input_tokens`, `output_tokens` (includes thinking),
+  `output_tokens_details.thinking_tokens`,
+  `server_tool_use.web_search_requests`.
+- **One response is several lines** (one per content block) sharing
+  `message.id` + `requestId`; about half of all usage lines are such copies.
+  Early copies can carry all-zero placeholders, so merge by field-wise max.
+  The same key can also appear in two files (resumed sessions).
+- `message.model == "<synthetic>"`: local messages, skip.
+- Lines carry `sessionId`, `cwd`, `gitBranch` (`HEAD` when detached),
+  `timestamp`, `version`. Subagent lines add `isSidechain: true` and
+  `agentId`; `sessionId` is the parent's.
+- `session-owner`: `accountUuid`, `organizationUuid` per session.
+- `cost-state`: `totalCostUSD` and per-model usage: Claude Code's own running
+  estimate (kept as `reported_cost_usd` for cross-checks).
+- `continued-in` (`continuedInSessionId`) and `derived-from`
+  (`sessions[].id`, `via: "compact"`) link sessions.
+- `ai-title` (`aiTitle`), `custom-title` (`customTitle`), `agent-name`
+  (`agentName`).
+- `api-request*` lines carry request shapes, not usage.
+- Only lines containing one of a few markers are JSON-parsed, which makes a
+  full scan of a gigabyte of transcripts take well under a second.
+
+Account and plan:
+
+- `~/.claude.json` → `oauthAccount.accountUuid`, `planDisplayName` (e.g.
+  "Ultra"), `userRateLimitTier`.
+- `~/.claude/.credentials.json` (Linux; Keychain on macOS) →
+  `claudeAiOauth.subscriptionType` (e.g. `max`), `rateLimitTier` (e.g.
+  `default_claude_max_5x`). The access token is used only to poll the
+  plan-usage endpoint (below); it is never stored, logged or refreshed.
+
+## Codex CLI
+
+Location: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` and
+`~/.codex/archived_sessions/`. `$CODEX_HOME` overrides `~/.codex`.
+
+Each line is `{timestamp, ordinal, type, payload}`.
+
+- The **first** `session_meta` describes the file's own thread: `id`,
+  `creator_account_id`, `cwd`, `cli_version`, `git.repository_url`,
+  `parent_thread_id` / `forked_from_id`, `agent_path`, `agent_nickname`,
+  `subagent_history_start_ordinal`.
+- **Subagent rollouts copy the parent's history** (including the parent's
+  `session_meta` as the second meta line) before
+  `subagent_history_start_ordinal`. Copied lines must not be counted.
+- `token_usage_record`: per-response usage with unique `response_id`,
+  `thread_id`, `turn_id`. Their sum equals the final cumulative total in
+  every rollout checked. **Primary source.**
+- `event_msg` / `token_count`: cumulative `total_token_usage` (repeats when
+  nothing changed) and `last_token_usage`; used only as a fallback for
+  rollouts without records. Records are written before their turn's
+  `token_count`.
+- `token_count.rate_limits`: `plan_type`, `primary` / `secondary` windows
+  with `used_percent`, `window_minutes` (300 = 5 hours, 10080 = weekly),
+  `resets_at` (Unix seconds). Stored as plan meter readings.
+- OpenAI semantics: `input_tokens` **includes** `cached_input_tokens`
+  (normalized to disjoint buckets); `output_tokens` includes
+  `reasoning_output_tokens`; `cache_write_input_tokens` exists (0 so far).
+- `turn_context`: `turn_id`, `model`, `cwd`.
+- `~/.codex/session_index.jsonl`: `{id, thread_name, updated_at}`: titles.
+
+Account and plan: `~/.codex/auth.json` → `tokens.account_id` (equals
+`creator_account_id`) and the `id_token` JWT claim
+`https://api.openai.com/auth.chatgpt_plan_type` (e.g. `plus`). The JWT
+payload is decoded without verification, only for the label.
+
+## Plan-usage endpoints (polled)
+
+Both providers expose the numbers behind their own usage displays at
+undocumented endpoints; `tracti` polls them with the login the tool already
+has (`tracti-collect/src/plan_meters/`). Observed on 2026-12-06.
+
+Rules for both:
+
+- **Never refresh or write tokens.** Claude Code and Codex own their
+  logins; using a refresh token would rotate it and log the tool out. An
+  expired access token is not sent (code `token-expired`); the tool
+  refreshes it the next time it runs. Credential files are opened
+  read-only.
+- Tokens are never logged, stored or put in errors. Failures are fixed
+  codes: `http-<status>`, `network`, `timeout`, `too-large`, `bad-json`,
+  `bad-response`, `credentials`, `token-expired`.
+- No redirects (the request carries a bearer token), no proxy, HTTPS only,
+  5 s to connect, 20 s in all, 1 MiB body.
+- A window with a non-finite or out-of-range percentage (outside 0–1000;
+  clamped to 100), an unparseable reset, or a reset outside
+  (now, now + window + 1 h] is skipped, never stored as a guess.
+- Polled only when the newest reading of the account (any machine, any
+  source, including `codex_log`) is older than `[meters]
+  min_interval_secs` (300). Failures back off from that interval, doubling
+  up to 15 minutes, honoring `Retry-After` (seconds, capped); state in the
+  local `meter_polls` table.
+
+### Claude: `GET https://api.anthropic.com/api/oauth/usage`
+
+Headers: `Authorization: Bearer <claudeAiOauth.accessToken>`,
+`anthropic-beta: oauth-2025-04-20`, `User-Agent: tracti/<version>`. The
+login is `~/.claude/.credentials.json` (`claudeAiOauth`: `accessToken`,
+`accountUuid`, `expiresAt` in ms, `subscriptionType`, `rateLimitTier`). On
+macOS it is in the Keychain: no file, no polling on that machine.
+`accountUuid` is the account id `tracti accounts` shows.
+
+Response (many keys; only these are used):
+
+- `five_hour`, `seven_day`: `{utilization, utilization_precise,
+  resets_at (RFC 3339), …}` or `null`. `null` means the plan has no such
+  limit (e.g. no 5-hour limit): nothing is stored. → window 300 / 10080,
+  scope `""`, `utilization_precise` preferred.
+- `limits[]`: `{kind, group, percent, percent_precise, severity,
+  resets_at, scope, is_active}`. `kind: weekly_scoped` with
+  `scope.model.display_name` (e.g. a model family name) → scope
+  `model:<display_name>`. `kind: weekly_all` repeats `seven_day` (used
+  only if `seven_day` is missing). Other kinds are ignored.
+- `seven_day_opus`, `seven_day_sonnet` (older per-model windows, `null`
+  now) → `model:opus`, `model:sonnet` when present.
+- `seven_day_breakdown`: `{as_of, window_started_at, rows: [{key,
+  display_name, percent, percent_of_limit}]}` with keys `claude_code`,
+  `chat`, `cowork`, `other`. `percent` is the share of what was used;
+  `percent_of_limit` the share of the whole limit → scope
+  `surface:<key>` with `percent_of_limit`, reset = `seven_day.resets_at`.
+- Not used: `weekly_scoped_shares`, `extra_usage`, `spend`, the many other
+  (null) codename windows.
+
+Readings: source `claude_oauth_usage`, plan = the account's plan as
+`tracti accounts` shows it, else from `subscriptionType`/`rateLimitTier`.
+
+### Codex: `GET https://chatgpt.com/backend-api/wham/usage`
+
+Headers: `Authorization: Bearer <tokens.access_token>`,
+`ChatGPT-Account-Id: <tokens.account_id>`, `Accept: application/json`.
+The login is `$CODEX_HOME/auth.json` (`tokens`: `access_token`,
+`account_id`, `id_token`, `refresh_token`); an API-key login has no
+`tokens` and is not polled. The access token is a JWT: only its `exp`
+claim is read, to skip a call that would fail.
+
+Response: `{user_id, account_id, email, plan_type, rate_limit: {allowed,
+limit_reached, primary_window, secondary_window}, code_review_rate_limit,
+additional_rate_limits, model_usage, credits, spend_control, …}`. A window
+is `{used_percent, limit_window_seconds (18000 / 604800),
+reset_after_seconds, reset_at (Unix s)}`. → window
+`limit_window_seconds / 60`, scope `""`; reset from `reset_at`, else now +
+`reset_after_seconds`. `limit_reached: true` or `allowed: false` marks
+the fullest window 100%. `email` and the rest are not read.
+`code_review_rate_limit` and `additional_rate_limits` were `null`.
+
+Readings: source `codex_api`, plan = `plan_type` (as in `codex_log`).
+
+**Idle windows.** Polling an idle account every ~5 minutes over a few hours
+(2026-12-06): the 5-hour window reported `used_percent` 0 and `reset_at` =
+the poll time + 18000 s on every poll, a new reset each time, until the
+window started. `tracti` reads a 0% reading whose reset is a full window
+away (within a 120 s tolerance) as a window that has not started: no reset
+time, part of no window instance (`tracti_model::effective_reset_ms`).
+Otherwise every idle poll would count as a window of its own.
+
+## `SessionStart` hooks (Claude Code, Codex)
+
+What `tracti hook session-start` relies on. Checked on 2026-12-06 against the
+docs, Claude Code 2.1.335, Codex CLI 0.174.0 and the Codex source.
+
+**Claude Code** ([hooks reference](https://code.claude.com/docs/en/hooks)):
+
+- Config: `settings.json` → `hooks.SessionStart[]` groups, each with an
+  optional `matcher` (on `source`) and `hooks: [{type: "command", command,
+  timeout}]`; `timeout` is in seconds. Commands run through a shell.
+- stdin: `session_id`, `transcript_path`, `cwd`, `permission_mode`,
+  `hook_event_name: "SessionStart"`, `source` (`startup`, `resume`,
+  `clear`, `compact`; `fork` with `--fork-session`) and sometimes `model`.
+- stdout: **plain text is added to Claude's context**. JSON
+  `systemMessage` is "a warning message shown to the user" (in
+  stream-json / Agent SDK output it arrives as an informational message).
+- Other tools may install their own `SessionStart` groups, with or without
+  a matcher; tracti appends its group after them and leaves theirs alone.
+
+**Codex** ([hooks](https://developers.openai.com/codex/hooks), which
+redirects to <https://learn.chatgpt.com/docs/hooks>):
+
+- Config: `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), same
+  shape as Claude's (`hooks.SessionStart[].hooks[]` with `type: "command"`,
+  `command`, `timeout` in seconds, optional `statusMessage`; `matcher` is a
+  regex on `source`). Hooks are on by default (`[features] hooks = false`
+  turns them off; `codex_hooks` is a deprecated alias).
+- stdin: `session_id`, `transcript_path`, `cwd`, `hook_event_name`,
+  `model`, `permission_mode`, and `source` (`startup`, `resume`, `clear`,
+  `compact`, `fork`).
+- stdout: plain text and `hookSpecificOutput.additionalContext` are added
+  as developer context (the model sees them). `systemMessage` is "surfaced
+  as a warning in the UI or event stream"; in the source
+  (`codex-rs/hooks/src/events/session_start.rs`,
+  `codex-rs/core/src/hook_runtime.rs`) it becomes a `Warning` entry sent as
+  an `EventMsg::Warning` UI event, and only `Context` entries are recorded
+  for the model. Stdout that looks like JSON but does not parse is an error.
+- Trust: "new or changed hooks are marked for review and skipped until
+  trusted" (`/hooks` in the CLI). Trust is recorded in `config.toml` as
+  `[hooks.state."<hooks.json path>:session_start:<group>:<handler>"]
+  trusted_hash = "sha256:…"`, keyed by position (observed, not
+  documented): inserting a group before another tool's would move that
+  tool's key and drop its trust, so tracti appends.
+
+## Antigravity CLI
+
+Observed on a Linux machine, 2026-12-06, with `agy` (models
+`gemini-4-neon` and `gemini-4-carbon`).
+
+Location: `~/.gemini/antigravity-cli/`. Everything is SQLite in WAL mode,
+so new rows land in `<db>-wal` until a checkpoint: the scanner watches the
+database and its WAL together, and opens both read-only.
+
+**`conversations/<cascade id>.db`**, one per conversation. Blobs are
+protobuf without a published schema; field numbers below were read off the
+wire format and cross-checked across every conversation.
+- `trajectory_meta`: one row, `cascade_id` = the file name (session id).
+- `trajectory_metadata_blob` (`id = 'main'`): field 1 (repeated) is a
+  workspace, its field 1 a `file://` URI; field 2 is the creation
+  `Timestamp` (1 seconds, 2 nanos). A conversation can list several
+  workspaces, e.g. `~/.cache/uv` before the repository it works in, so the
+  first workspace outside a `.cache` directory is the working directory.
+- `steps`: `step_type = 15` rows are model generations. `metadata` field 1
+  is the step's creation `Timestamp`, field 9 the usage message:
+  1 model enum (`1532` = Neon High, `1533` Neon Medium, `1535` Neon XHigh,
+  `1427` Carbon), 2 uncached input tokens, 3 output tokens (= 9 + 10),
+  5 cached input tokens (absent when zero), 6 always 24, 7 response id
+  (unique), 8 a `sessionID` label pair, 9 thinking tokens, 10 response
+  tokens. Input (2) and cached input (5) are disjoint: a follow-up turn
+  shows `2 = 2253, 5 = 12687` after a first turn of `2 = 12954`.
+  `status` 3 is done; one generation with status 8 had no usage (failed),
+  one with status 6 had usage. Steps are updated in place, so a parser
+  re-reads from the first generation still running (status 0–2).
+- `gen_metadata`: one row per generation attempt; field 1.4 repeats the
+  usage message, field 1.19 the model id (`gemini-4-neon`), 1.21 a display
+  name (`Gemini 4 Neon (High)`), 1.20 key/value pairs (`cascade_id`,
+  `used_claude`, …). Rows that never got usage carry only field 1.4.1.
+  Joined to steps by response id; usage per response matched exactly.
+- `parent_references`, `executor_metadata`, `battle_mode_infos` were empty
+  everywhere.
+
+**`conversation_summaries.db`**, table `conversation_summaries`: per
+conversation `title`, `preview` (prompt text: never read),
+`workspace_uris` (JSON array of URIs), `agent_name`,
+`parent_conversation_id`, `nesting_depth`, `status`, times. No subagent
+conversations were seen (`parent_conversation_id` always empty); the parser
+maps a non-empty parent to a subagent session.
+
+**Account and plan**: no state file names the account or plan
+(`settings.json`, `jetski_state.pbtxt` hold UI state). The CLI's own logs
+(`log/cli-<YYYYMMDD_HHMMSS>.log`, one per run; `cli.log` links the newest)
+record the signed-in Google account on each run:
+`server_oauth.go:221] applyAuthResult: email=<email>, authMethod=consumer,
+quotaProject=` (seen 2026-12-07; earlier lines of the same run may say "You
+are not logged into Antigravity" before the login is applied). The account
+id is `g-` and the first 16 hex digits of the SHA-256 of the trimmed,
+lowercased email (`account_from_log`): stable across machines, and the
+email is never stored. Scans take it from the newest five logs
+(`detect_antigravity`, source `agy_log`); with one account per machine,
+usage recorded without one is assigned to it like any provider's. No plan
+name is known. The status line (`settings.json` → `statusLine.command`)
+also receives quota, but tracti stays out of the agents' UIs.
+
+**Quota: `agy usage --json`** (agy 1.5.25, 2026-12-07). A headless
+subcommand ("Show account quota usage"): no prompt is sent (`num_turns` 0,
+token counts 0), about 1.4 s. tracti runs it as
+`agy --log-file <private temp dir>/agy.log usage --json` (stdin and stderr
+null, stdout ≤ 1 MiB, killed after 20 s): `--log-file` keeps the run out of
+agy's `log/` folder (its file count was unchanged by a test run) and gives
+tracti the run's own sign-in line, after which the directory is deleted.
+The binary is `$TRACTI_AGY`, else `agy` on `PATH`, else `~/.local/bin/agy`;
+without one, or without `~/.gemini/antigravity-cli`, nothing is polled.
+Shape:
+
+- `status`: `SUCCESS` (anything else → code `credentials`).
+- `command.data.groups[]`: `name` ("Gemini Models", "Claude and GPT
+  models"), `description` (the models in the group), `buckets[]`: `id`
+  (`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`), `name`, `window`
+  (`weekly`, `5h`), `remaining_fraction` (0–1), `reset_time` (RFC 3339).
+  agy's description: models in a group share a weekly and a 5-hour limit,
+  and quota is consumed in proportion to the cost of the tokens.
+- → source `agy_usage`, window 10080 / 300, used `(1 - remaining) × 100`;
+  the scope is the id's group: `gemini` → `""` (the plan's own windows),
+  others `group:<prefix>` (`group:3p`). `plan` is empty. The cards
+  name both groups (`Gemini 5h`, `Claude/GPT weekly`).
+- Idle window: 100% remaining and `reset_time` = now + the window,
+  moving with every call, as Codex's do (read as not started). A group
+  never used: `reset_time` = `1970-01-01T00:00:00Z` → no reset.
+- Failure codes: `not-found`, `timeout`, `exit-<n>`, `too-large`,
+  `bad-json`, `bad-response`, `credentials`, `io`; agy's stderr is never
+  read. A signed-out answer has not been observed.

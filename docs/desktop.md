@@ -1,0 +1,65 @@
+# The desktop app
+
+`tracti-desktop` shows the same seven views as the [terminal UI](tui.md)
+in a window: overview, sessions, projects, models, machines, explore and
+efficiency. macOS is the main target; it also runs on Linux.
+
+[install.md](install.md#the-desktop-app-optional) covers building it.
+
+## Running it
+
+```sh
+cd desktop
+cargo run --release                         # this machine's database
+cargo run --release -- --remote desktop     # another machine's `tracti serve`
+scripts/bundle-mac.sh --install             # from the repo root, on macOS: tracti.app
+```
+
+Locally the app does what `tracti tui` does: it reads this machine's
+database, scans the logs before each refresh, and pulls peers and polls
+plan meters in the background. With `--remote HOST` it reads another
+machine's [`tracti serve`](multi-machine.md#tracti-serve) instead (a bare
+host means `http://HOST:7878`).
+
+Other flags: `--db PATH`, `--config PATH`, `--no-scan`, `--no-pull` and
+`--no-poll`, as for the CLI. Only one copy runs at a time; a second launch
+brings the first forward. Closing the window quits the app.
+
+## Refresh
+
+Every view is preloaded, so switching views, or going back to a range
+already seen, is instant. Data changes only when it syncs: on the timer,
+on live events (a peer pulled, meters polled), or with the **Refresh**
+button (⌘R), which also pulls every peer and polls plan meters at once and
+reads `Syncing…` until that pass is done.
+
+## Settings
+
+⌘, (or Settings at the foot of the sidebar) opens the Settings view.
+Changes apply at once and are saved to `desktop.toml` beside
+`config.toml` (`~/.config/tracti/desktop.toml`):
+
+- **Appearance**: System, Light or Dark.
+- **Open on**: the range a new window shows.
+- **Launch at login** (macOS, from an installed tracti.app).
+- **Refresh automatically**: off, 30 s, 1 min (the default) or 5 min.
+
+The Data group shows where the data comes from (database or server), this
+machine, each peer's last pull, and the config file holding peers and
+meters.
+
+## Keys
+
+Everything is clickable; keys are shortcuts and are not shown in the
+window.
+
+- `1`–`7` (or ⌘1–⌘7) switch views, `r` cycles the range, ⌘R refreshes,
+  ⌘, opens Settings, ⌘W closes the window.
+- Sessions: `v` switches between tree and list, arrows move, `a` sets an
+  allocation on the selected node (or use the button below the tree), `⏎`
+  explores it.
+- Explore: `t` cycles the time breakdown, `⌫` goes up a filter, Esc closes
+  the filter list.
+
+For how the app is built, headless snapshots and updating Rune, see
+[dev/desktop.md](dev/desktop.md).

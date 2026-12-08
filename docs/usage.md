@@ -1,0 +1,241 @@
+# Using tracti
+
+Every read command first brings the data up to date: it scans new local log
+data (incremental and idempotent; `--no-scan` skips it), pulls new data
+from the configured peers (`--no-pull` skips it, see
+[multi-machine.md](multi-machine.md)) and polls the plan-usage endpoints if
+the last reading is more than 5 minutes old (`--no-poll` skips it, see
+[privacy.md](privacy.md)). Every command takes `--json`, which prints the
+API response unchanged (`tracti schema` prints its JSON Schemas).
+
+## The commands
+
+```sh
+tracti usage                                  # last 7 days by provider and project
+tracti usage --by machine,model --since 24h
+tracti usage --by project --bucket day --since 2w
+tracti usage -f proj:github.com/you/myproj -f provider:codex --by session
+tracti sessions                               # recent sessions, subagents rolled up
+tracti sessions --live                        # active in the last 10 minutes
+tracti session sess:claude:<id>               # one session in detail
+tracti tree --depth 3                         # account → project → session (→ subagents), + misc
+tracti projects                               # projects by usage
+tracti projects --unresolved                  # directories not yet mapped to a project
+tracti accounts                               # logins and detected plans
+tracti meters                                 # plan windows: latest readings
+tracti meters --refresh                       # poll the usage endpoints now
+tracti meters --history --since 2w            # each meter's windows, with sparklines
+tracti forecast                               # pace, burn rate, when each window runs out
+tracti resets                                 # next reset of each window per provider; early resets
+tracti misc                                   # plan usage outside tracked machines (estimate)
+tracti efficiency -b project                  # cache hit, cache savings, subagent share, models
+tracti alloc set proj:github.com/you/myproj weekly --usd 200   # optional limits
+tracti alloc list                             # (also --percent 20, day/month windows; tracti alloc rm)
+tracti check sess:claude:<id>                 # a node and everything above it vs its limits
+tracti usage -b tag                           # by TRACTI_TAG tag (a request counts under each tag)
+tracti tree --root tag:team                   # account → project → session, that tag's usage only
+tracti machines                               # machines, versions, last pull
+tracti status                                 # machines, peers (last pull, errors), plan-meter polling
+tracti tui                                    # the terminal UI (docs/tui.md)
+tracti pricing                                # price tables in use
+tracti schema                                 # JSON Schemas of the API types
+tracti skill install                          # teach your agents to use tracti (docs/agents.md)
+```
+
+`--by` (or `-b`) groups by any of `provider`, `account`, `machine`,
+`project`, `session`, `model`, `branch` and `tag`, comma separated. `-f`
+filters by a node id and can be repeated.
+
+Most reads take `--since 30m|24h|7d|2w|today|all` (default `7d`), or
+`--from YYYY-MM-DD [--to YYYY-MM-DD]` (local dates, `--to` exclusive).
+
+## Node ids
+
+Filters, `tracti check`, `tracti tree --root` and allocations name nodes by
+typed id:
+
+| Node | Id |
+|---|---|
+| account | `acct:<provider>:<id>` |
+| project | `proj:github.com/owner/repo`, `proj:local:/path`, `proj:unassigned` |
+| machine | `machine:<name>` |
+| session | `sess:<provider>:<id>` |
+| provider | `provider:claude`, `provider:codex`, `provider:antigravity` |
+| model | `model:<id>` |
+| tag | `tag:<t>` (that tag and every tag below it) |
+| misc estimate | `misc:<provider>:<account>` (tree, check and allocations only) |
+
+Ids appear in `--json` output (`tracti projects --json`,
+`tracti accounts --json`, …).
+
+## The tree
+
+`tracti tree` shows each account's plan use over the range and a misc row
+(usage outside your machines, estimated; never added into totals):
+
+```
+all usage  $1,240  3.10B
+├─ claude · Max 20x · 1a2b3c4d  $1,180  2.95B    95%  plan 42% wk
+│  ├─ app  $910.40  2.30B    77%
+│  ├─ no project  $190.12  410.2M    16%
+│  ├─ website  $61.03  180.5M     5%
+│  ├─ … 2 more  $18.45
+│  └─ misc  unknown (no calibration)
+└─ codex · Plus · 5e6f7a8b  $60.10  150.3M     5%  plan 130% wk over 2 windows
+   ├─ app  $41.20  98.1M    69%
+   ├─ website  $18.90  52.2M    31%
+   └─ misc (est.)  12% (8–17%)  ≈$6.20  medium confidence
+```
+
+`plan 130% wk` is the weekly meter's rise over the range, summed across
+resets (a range can span several windows). Misc is that minus what the
+account's local usage explains; `≈$` converts it back with the account's
+factor.
+
+Subagents and continuations count toward the project of the session that
+started them, everywhere (`usage`, `projects` and `tree` agree). Usage in a
+directory that is not a git repository and matches no rule reads
+`no project`; `tracti projects --unresolved` lists those directories, and
+`[[rules]]` in the config maps them (see
+[configuration.md](configuration.md)).
+
+## Plans, forecasts, misc and allocations
+
+- **Plan meters.** Claude's and Codex's usage endpoints are polled with the
+  login each tool already has (read-only: `tracti` never refreshes, logs or
+  stores tokens). Any machine with a login polls it, but only when the
+  newest reading from any machine is older than `[meters]
+  min_interval_secs` (300); others get the readings by pulling. Claude also
+  reports model-scoped limits (`weekly Fable`) and each app's share of the
+  week (`weekly (chat)`). On macOS the Claude login is in the Keychain, so
+  Claude is polled from Linux machines only. Antigravity's quota comes from
+  running `agy usage --json` (no prompt is sent): the Gemini models' 5-hour
+  and weekly limits, and those of its Claude and GPT models (`weekly 3p`).
+  Its account is a hash of the Google login (`g-…`; the email is never
+  stored). [privacy.md](privacy.md) says how to turn polling off.
+- **Forecast.** `pace` is the share used over the share of the window
+  elapsed (1.0× = even); the burn rate comes from the recent trend, else
+  the window average; `runs out` is when the window hits 100% at that rate.
+- **Resets.** `tracti resets` lists each window's next reset per provider
+  (`not started` for an idle 5-hour window: it starts at the next use),
+  then the *unscheduled* resets of the last 30 days (`--since`): a used
+  window replaced by a new one at least 10 minutes before its reset time,
+  i.e. the provider reset the limit early (a bonus reset) or re-anchored
+  it. `before` is what the reset gave back.
+- **Misc** is plan % used minus what local usage explains, converted with a
+  learned %-per-$ factor per account and window; it comes with a range and
+  a confidence. For Claude, chat/cowork/other shares are misc outright.
+  `tracti misc` reports it per plan window; `tracti tree` over any range.
+- **Allocations** are optional limits on accounts, projects, machines,
+  sessions, providers, tags or misc nodes (measured by the misc estimate),
+  per `five_hour`/`weekly` plan window or local `day`/`month`, in
+  API-equivalent `--usd` or plan `--percent`. They are track-and-warn: read
+  commands print a line on stderr when one is at 80% or over, and nothing
+  is ever blocked. They sync between machines (the latest edit wins) and
+  can be edited in the TUI, the desktop app and through `tracti serve`.
+- **Efficiency.** "Cache saved" is relative to API list prices: what the
+  same requests would cost with every cached prompt token billed as
+  uncached input (negative when cache writes outweigh the reads).
+
+## Tags
+
+With the session-start hook installed (`tracti hooks install`, see
+[agents.md](agents.md)), a session records a *launch* when it starts,
+including its `TRACTI_TAG` tags. A resumed session records another launch.
+
+- `TRACTI_TAG=team/lane-3,exp claude` tags the session (tags are separated
+  by commas or spaces). Tags are hierarchical by `/`, so `-f tag:team`
+  selects `team/lane-3` too.
+- `-b tag` puts a request under *each* of its tags (untagged usage is
+  `(untagged)`), so those rows can add up to more than the total.
+- Usage at a time belongs to the session's latest launch before it;
+  subagents follow the session that spawned them; sessions from before the
+  hook was installed are untagged.
+- Tags take allocations like any node. `tracti check` on a session includes
+  its current tags and the tags above them.
+
+## Checking limits from other tools
+
+Allocations never block anything by themselves. A script, a job runner or
+an agent supervisor can ask `tracti` whether a node is over its limit and
+decide for itself, either with the CLI:
+
+```sh
+tracti check proj:github.com/you/myproj --json
+```
+
+or, from another machine or a program that cannot run `tracti`, from
+`tracti serve` (see [multi-machine.md](multi-machine.md)):
+
+```sh
+curl -s 'http://desktop:7878/v1/check?node=proj:github.com/you/myproj'
+```
+
+Both return the same `CheckResult`: the node, the `chain` of nodes checked
+(the node, then the nodes whose usage contains it, nearest first), the
+worst `state` among them, one entry in `statuses` per allocation found, and
+a human-readable line in `warnings` for each one that is not `ok`:
+
+```json
+{
+  "node": "proj:github.com/you/myproj",
+  "chain": [
+    "proj:github.com/you/myproj",
+    "acct:claude:00000000-0000-0000-0000-000000000000",
+    "provider:claude"
+  ],
+  "state": "warn",
+  "statuses": [
+    {
+      "allocation": {
+        "node": "proj:github.com/you/myproj",
+        "window": "weekly",
+        "limit": { "usd": 200.0 },
+        "note": null,
+        "updated_at": "2026-12-01T09:12:44.103Z",
+        "updated_on": "desktop"
+      },
+      "window_start": "2026-12-04T17:00:00Z",
+      "window_end": "2026-12-11T17:00:00Z",
+      "basis": "meter",
+      "account": "acct:claude:00000000-0000-0000-0000-000000000000",
+      "used_usd": 171.4,
+      "used_percent": 23.8,
+      "percent_source": "calibration",
+      "fraction": 0.857,
+      "state": "warn",
+      "note": null
+    }
+  ],
+  "warnings": [
+    "proj:github.com/you/myproj is close to its weekly allocation: $171.40 of $200.00 (86%)"
+  ]
+}
+```
+
+- `state` is `ok` (under 80% of the limit), `warn` (80% or more), `over`
+  (at or over the limit) or `unknown` (usage cannot be compared with the
+  limit, for example a `--percent` limit before tracti has learned the
+  account's cost-to-percent factor; `note` says why). With no allocations
+  on the node or above it, `statuses` is empty and `state` is `ok`.
+- `limit` is `{"usd": …}` or `{"percent": …}`. `fraction` is the used
+  share of it (1.0 = at the limit), `null` when not comparable.
+- `basis` says how the window was found: `meter` (the account's current
+  plan window), `rolling` (no current reading: the last window length up
+  to now) or `calendar` (`day` and `month`).
+- `tracti check` exits 0 whatever the state; read `state` instead.
+
+For example, a wrapper that refuses to start another run once the project
+is over:
+
+```sh
+state=$(tracti check proj:github.com/you/myproj --json --no-pull | jq -r .state)
+if [ "$state" = over ]; then
+  echo "myproj is over its allocation; not starting" >&2
+  exit 1
+fi
+```
+
+The HTTP endpoint also takes `own_only=true` (only the node's own
+allocations, not those above it) and `tz_offset_secs` (aligns `day` and
+`month` windows to the caller's local calendar; the CLI sets it for you).

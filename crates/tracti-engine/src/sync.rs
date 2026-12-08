@@ -1,0 +1,188 @@
+//! Machine-to-machine sync on the engine: [`Engine::export`] builds the
+//! next batch of this machine's own rows; [`Engine::ingest`] stores a batch
+//! pulled from a peer.
+
+use crate::Engine;
+use anyhow::{Result, ensure};
+use chrono::Utc;
+use tracti_model::{DetectedAccount, Provider, SYNC_PROTOCOL, SyncAccount, SyncBatch, SyncCursor};
+use tracti_store::PricedEvent;
+
+/// `tracti` version, reported to peers and by `status`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use tracti_model::DEFAULT_PAGE;
+
+impl Engine {
+    /// The next batch of this machine's own rows changed after `cursor` (at
+    /// most `limit` per table), plus every allocation edit it knows of. `batch.upto` is the cursor for the next
+    /// call; `batch.more` says whether it would return more rows.
+    pub fn export(&self, cursor: &SyncCursor, limit: usize) -> Result<SyncBatch> {
+        let limit = limit.max(1);
+        let store = &self.store;
+        let me = self.machine.as_str();
+        let events = store.export_events(me, cursor.events, limit)?;
+        let sessions = store.export_sessions(me, cursor.sessions, limit)?;
+        let meters = store.export_meters(me, cursor.meters, limit)?;
+        let mappings = store.export_mappings(me, cursor.mappings, limit)?;
+        let allocations = store.export_allocations(cursor.allocations, limit)?;
+        let launches = store.export_launches(me, cursor.launches, limit)?;
+        let more = [
+            events.len(),
+            sessions.len(),
+            meters.len(),
+            mappings.len(),
+            allocations.len(),
+            launches.len(),
+        ]
+        .iter()
+        .any(|&n| n >= limit);
+        let upto = SyncCursor {
+            events: events.last().map_or(cursor.events, |r| r.0),
+            sessions: sessions.last().map_or(cursor.sessions, |r| r.0),
+            meters: meters.last().map_or(cursor.meters, |r| r.0),
+            mappings: mappings.last().map_or(cursor.mappings, |r| r.0),
+            allocations: allocations.last().map_or(cursor.allocations, |r| r.0),
+            launches: launches.last().map_or(cursor.launches, |r| r.0),
+        };
+        Ok(SyncBatch {
+            protocol: SYNC_PROTOCOL,
+            machine: tracti_model::MachineInfo {
+                name: self.machine.clone(),
+                hostname: self.hostname.clone(),
+                os: std::env::consts::OS.to_string(),
+                version: VERSION.to_string(),
+            },
+            db_id: self.db_id.clone(),
+            reset: false,
+            accounts: store.export_accounts(me)?,
+            mappings: mappings.into_iter().map(|r| r.1).collect(),
+            events: events.into_iter().map(|r| r.1).collect(),
+            sessions: sessions.into_iter().map(|r| r.1).collect(),
+            meters: meters.into_iter().map(|r| r.1).collect(),
+            allocations: allocations.into_iter().map(|r| r.1).collect(),
+            launches: launches.into_iter().map(|r| r.1).collect(),
+            upto,
+            more,
+        })
+    }
+
+    /// Store a batch pulled from a peer, under the machine it names.
+    /// Idempotent. Returns the rows it carried.
+    ///
+    /// Events are priced with this engine's price book. Directory mappings
+    /// are stored as reported, with this engine's `[[rules]]` applied on
+    /// top. A batch naming this machine is refused: its own rows come from
+    /// its own logs.
+    pub fn ingest(&mut self, batch: &SyncBatch) -> Result<usize> {
+        ensure!(
+            batch.protocol == SYNC_PROTOCOL,
+            "the peer speaks sync protocol {}, this machine {SYNC_PROTOCOL}: install the same tracti version on both",
+            batch.protocol
+        );
+        let machine = batch.machine.name.as_str();
+        ensure!(!machine.is_empty(), "the peer sent an empty machine name");
+        ensure!(
+            machine != self.machine,
+            "the peer calls itself `{machine}`, which is this machine's name: give one of them another [machine] name"
+        );
+        let now = Utc::now();
+        let priced: Vec<PricedEvent> = batch
+            .events
+            .iter()
+            .map(|e| PricedEvent {
+                cost: self.pricing.cost(e.provider, &e.model, &e.tokens),
+                event: e.clone(),
+            })
+            .collect();
+        let labels: Vec<Option<String>> = batch
+            .accounts
+            .iter()
+            .map(|a| self.account_label(a.provider, &a.account_id))
+            .collect();
+        let strip_titles = !self.config.privacy.session_titles;
+        let resolver = &self.resolver;
+        let info = &batch.machine;
+        self.store.tx(|tx| {
+            tx.touch_machine(machine, &info.hostname, now)?;
+            tx.set_machine_info(machine, &info.os, &info.version, Some(now))?;
+            for (a, label) in batch.accounts.iter().zip(&labels) {
+                store_account(tx, a, label.as_deref(), machine, now)?;
+            }
+            tx.upsert_events(&priced, machine)?;
+            for s in &batch.sessions {
+                if strip_titles && s.title.is_some() {
+                    let mut s = s.clone();
+                    s.title = None;
+                    tx.upsert_session(&s, machine)?;
+                } else {
+                    tx.upsert_session(s, machine)?;
+                }
+            }
+            for m in &batch.meters {
+                tx.insert_meter(m, machine)?;
+            }
+            for m in &batch.mappings {
+                let rule = resolver.resolve_rule(&m.cwd);
+                let effective = match &rule {
+                    Some(r) => (r.project.as_ref(), r.method),
+                    None => (m.project.as_ref(), m.method),
+                };
+                tx.set_mapping(machine, &m.cwd, (m.project.as_ref(), m.method), effective)?;
+            }
+            if !batch.mappings.is_empty() {
+                tx.prune_projects()?;
+            }
+            for a in &batch.allocations {
+                tx.merge_allocation(a)?;
+            }
+            for l in &batch.launches {
+                tx.insert_launch(l, machine)?;
+            }
+            Ok(())
+        })?;
+        self.fill_accounts(machine)?;
+        if !batch.sessions.is_empty() {
+            self.store.tx(|tx| tx.update_session_roots())?;
+        }
+        Ok(batch.rows())
+    }
+
+    /// Usage with no recorded owner belongs to the machine's only login for
+    /// that tool, if it has exactly one.
+    pub(crate) fn fill_accounts(&mut self, machine: &str) -> Result<()> {
+        for provider in Provider::ALL {
+            if let Some(acct) = self.store.sole_account(provider, machine)? {
+                self.store.tx(|tx| {
+                    tx.fill_missing_account(provider, machine, &acct)
+                        .map(|_| ())
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn store_account(
+    tx: &tracti_store::Tx<'_>,
+    a: &SyncAccount,
+    label: Option<&str>,
+    machine: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    if a.detected {
+        let d = DetectedAccount {
+            provider: a.provider,
+            account_id: a.account_id.clone(),
+            plan: a.plan.clone(),
+            tier: a.tier.clone(),
+            source: a
+                .source
+                .clone()
+                .unwrap_or_else(|| format!("pulled from {machine}")),
+        };
+        tx.upsert_account(&d, machine, label, now)
+    } else {
+        tx.link_account_machine(a.provider, &a.account_id, machine)
+    }
+}

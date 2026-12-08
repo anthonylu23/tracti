@@ -1,0 +1,28 @@
+# Google Gemini API list prices, USD per 1M tokens (Gemini Developer API, standard tier).
+# Antigravity (`agy`) usage is priced at these API-equivalent rates.
+#
+# Sources (checked 2026-12-06):
+# - Gemini 4 Neon: https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/
+#   and https://ai.google.dev/gemini-api/docs/latest-model ($3 input, $0.15 cached input, $15 output).
+# - Gemini 4 Carbon: https://ai.google.dev/gemini-api/docs/latest-model ($4 input, $20 output after the
+#   introductory $2/$10 ended 2026-11-30); cached input $0.20 from
+#   https://cloud.google.com/model-garden/pricing (global endpoint, from 2026-12-01).
+# The Developer API publishes no cache-write rate (Antigravity reports no cache writes),
+# so none is set. Thinking tokens are billed as output.
+
+[meta]
+provider = "antigravity"
+as_of = "2026-12-06"
+source = "https://ai.google.dev/gemini-api/docs/latest-model"
+
+[[model]]
+match = ["gemini-4-neon"]
+input = 3.00
+cache_read = 0.15
+output = 15.00
+
+[[model]]
+match = ["gemini-4-carbon"]
+input = 4.00
+cache_read = 0.20
+output = 20.00

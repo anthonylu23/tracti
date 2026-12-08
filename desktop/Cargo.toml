@@ -1,0 +1,32 @@
+# The desktop app, a workspace of its own: Rune is pre-release and pinned to
+# a `dev` revision whose `[patch.crates-io]` block must sit in the workspace
+# root, and its GPU dependencies stay out of the CLI's build. Bump every
+# rev below together (see docs/dev/desktop.md).
+[workspace]
+resolver = "3"
+members = ["tracti-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Anthony Lu"]
+repository = "https://github.com/anthonylu23/tracti"
+keywords = ["claude-code", "codex", "usage", "tokens", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+rust-version = "1.99"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "ed22520387e61be26f0c631ce08f2087a2ea3e75" }

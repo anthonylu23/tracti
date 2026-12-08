@@ -1,0 +1,391 @@
+//! `pull` between in-process engines over synthetic agent logs, and the
+//! `ssh` transport against a fake `ssh` program.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use tracti_collect::Roots;
+use tracti_engine::EngineOptions;
+use tracti_model::{Dim, TractiApi, UsageQuery};
+
+/// Peers reached in-process: `export` runs against their engine directly.
+#[derive(Default)]
+struct Loopback {
+    peers: BTreeMap<String, Mutex<Engine>>,
+    /// Fail to connect.
+    down: AtomicBool,
+    /// Drop the connection after this many batches.
+    cut_after: AtomicUsize,
+    opened: AtomicUsize,
+}
+
+impl Transport for Loopback {
+    fn open(&self, peer: &PeerConfig, request: &ExportRequest) -> Result<BatchStream> {
+        if self.down.load(Ordering::Relaxed) {
+            bail!("ssh to {} failed: connection timed out", peer.ssh);
+        }
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let engine = self.peers[&peer.ssh].lock().unwrap();
+        let line = serde_json::to_string(request)? + "\n";
+        let mut out = Vec::new();
+        export(&engine, line.as_bytes(), &mut out)?;
+        let cut = self.cut_after.load(Ordering::Relaxed);
+        let batches: Vec<Result<SyncBatch>> = out
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .take(if cut == 0 { usize::MAX } else { cut })
+            .map(|l| Ok(serde_json::from_slice(l)?))
+            .collect();
+        Ok(Box::new(batches.into_iter()))
+    }
+}
+
+struct Agent {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    engine: Engine,
+}
+
+fn append(path: &Path, lines: &[String]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+fn claude_line(session: &str, cwd: &str, msg: &str, ts: &str, input: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"{cwd}","gitBranch":"main","timestamp":"{ts}","requestId":"r-{msg}","message":{{"id":"{msg}","model":"claude-opus-5-5","usage":{{"input_tokens":{input},"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}"#
+    )
+}
+
+impl Agent {
+    fn repo(&self) -> String {
+        self.home.join("code/repo").to_string_lossy().into_owned()
+    }
+
+    fn log(&self, session: &str) -> PathBuf {
+        self.home
+            .join(".claude/projects/-code-repo")
+            .join(format!("{session}.jsonl"))
+    }
+
+    fn add_request(&mut self, session: &str, msg: &str, ts: &str) {
+        let line = claude_line(session, &self.repo(), msg, ts, 1000);
+        append(&self.log(session), &[line]);
+        let r = self.engine.scan(false).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+    }
+}
+
+/// An agent with synthetic Claude and Codex logs, already scanned.
+fn agent() -> Agent {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let repo = home.join("code/repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:me/repo.git\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"CL-1","planDisplayName":"Max 5x"}}"#,
+    )
+    .unwrap();
+    append(
+        &home.join(".codex/sessions/2026/12/01/rollout-x.jsonl"),
+        &[
+            r#"{"timestamp":"2026-12-01T11:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"T1","creator_account_id":"OA-1","cwd":"/gone/worktree","git":{"repository_url":"https://github.com/me/other.git"}}}"#.into(),
+            r#"{"timestamp":"2026-12-01T11:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"U1","model":"gpt-6.2-sol"}}"#.into(),
+            r#"{"timestamp":"2026-12-01T11:00:02Z","ordinal":2,"type":"token_usage_record","payload":{"thread_id":"T1","turn_id":"U1","response_id":"resp_1","usage":{"input_tokens":100000,"cached_input_tokens":0,"output_tokens":0}}}"#.into(),
+            r#"{"timestamp":"2026-12-01T11:00:03Z","ordinal":3,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":40.0,"window_minutes":300,"resets_at":1796496387}}}}"#.into(),
+        ],
+    );
+    let engine = Engine::open(EngineOptions {
+        db: Some(home.join("tracti.db")),
+        config: Some(home.join("config.toml")),
+        roots: Some(Roots::under(&home)),
+        machine: Some("testbox".into()),
+    })
+    .unwrap();
+    let mut a = Agent {
+        _dir: dir,
+        home,
+        engine,
+    };
+    a.add_request("S1", "m1", "2026-12-01T10:00:00Z");
+    a.add_request("S1", "m2", "2026-12-01T10:05:00Z");
+    a.add_request("S2", "m3", "2026-12-01T10:10:00Z");
+    a
+}
+
+fn usage(api: &dyn TractiApi) -> Vec<(String, u64, u64, f64)> {
+    let t = api
+        .usage(&UsageQuery {
+            group_by: vec![Dim::Provider, Dim::Project, Dim::Model, Dim::Machine],
+            ..Default::default()
+        })
+        .unwrap();
+    t.rows
+        .iter()
+        .map(|r| {
+            (
+                format!("{:?}", r.key),
+                r.requests,
+                r.tokens.total(),
+                (r.cost.total() * 1e6).round(),
+            )
+        })
+        .collect()
+}
+
+fn desk() -> (tempfile::TempDir, Engine) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(EngineOptions {
+        db: Some(dir.path().join("desk.db")),
+        config: Some(dir.path().join("config.toml")),
+        roots: Some(Roots::under(dir.path())), // no logs of its own
+        machine: Some("desk".into()),
+    })
+    .unwrap();
+    (dir, engine)
+}
+
+const PEER: &str = "me@testbox";
+
+fn peers() -> Vec<PeerConfig> {
+    vec![PeerConfig {
+        ssh: PEER.into(),
+        command: None,
+    }]
+}
+
+fn loopback(agent: Agent) -> (Loopback, tempfile::TempDir, PathBuf) {
+    let Agent { _dir, home, engine } = agent;
+    let mut t = Loopback::default();
+    t.peers.insert(PEER.into(), Mutex::new(engine));
+    (t, _dir, home)
+}
+
+fn pull_once(desk: &mut Engine, t: &Loopback, opts: &PullOptions) -> PullReport {
+    let mut r = pull(desk, &peers(), t, opts).unwrap();
+    assert_eq!(r.len(), 1);
+    r.remove(0)
+}
+
+fn peer_usage(t: &Loopback) -> Vec<(String, u64, u64, f64)> {
+    usage(&*t.peers[PEER].lock().unwrap())
+}
+
+fn small_pages() -> PullOptions {
+    PullOptions {
+        page: Some(1),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pull_matches_the_peer_and_is_incremental() {
+    let (t, _dir, home) = loopback(agent());
+    let (_d, mut desk) = desk();
+    let r = pull_once(&mut desk, &t, &small_pages());
+    assert_eq!(r.error, None);
+    assert_eq!(r.machine.as_deref(), Some("testbox"));
+    assert!(r.batches > 3 && r.rows > 0, "{r:?}");
+    assert!(!r.reset);
+    assert_eq!(usage(&desk), peer_usage(&t));
+
+    // Nothing new: one empty batch.
+    let r = pull_once(&mut desk, &t, &PullOptions::default());
+    assert_eq!((r.batches, r.rows, r.error), (1, 0, None));
+
+    // One new request on the peer: exactly one new event.
+    {
+        let mut peer = t.peers[PEER].lock().unwrap();
+        let repo = home.join("code/repo").to_string_lossy().into_owned();
+        append(
+            &home.join(".claude/projects/-code-repo/S1.jsonl"),
+            &[claude_line("S1", &repo, "m9", "2026-12-01T12:00:00Z", 10)],
+        );
+        peer.scan(false).unwrap();
+    }
+    let before = usage_total(&desk);
+    let r = pull_once(&mut desk, &t, &PullOptions::default());
+    assert_eq!(r.error, None);
+    assert_eq!(usage_total(&desk), before + 1);
+    assert_eq!(usage(&desk), peer_usage(&t));
+
+    let st = desk.status().unwrap();
+    assert_eq!(st.peers.len(), 1);
+    assert_eq!(st.peers[0].machine.as_deref(), Some("testbox"));
+    assert!(st.peers[0].last_pull.is_some() && st.peers[0].last_error.is_none());
+    let m = st.machines.iter().find(|m| m.name == "testbox").unwrap();
+    assert!(m.last_sync.is_some());
+}
+
+fn usage_total(e: &Engine) -> u64 {
+    e.usage(&UsageQuery::default()).unwrap().total.requests
+}
+
+#[test]
+fn failed_pulls_are_recorded_and_not_retried_at_once() {
+    let (t, _dir, _home) = loopback(agent());
+    let (_d, mut desk) = desk();
+    t.down.store(true, Ordering::Relaxed);
+    let r = pull_once(&mut desk, &t, &PullOptions::default());
+    assert!(r.error.as_deref().unwrap().contains("timed out"), "{r:?}");
+    let st = desk.status().unwrap();
+    assert!(st.peers[0].last_error.is_some() && st.peers[0].last_pull.is_none());
+
+    // Automatic pulls skip it for a while; an explicit pull retries.
+    t.down.store(false, Ordering::Relaxed);
+    let r = pull_once(&mut desk, &t, &PullOptions::default());
+    assert!(r.skipped && r.error.is_some(), "{r:?}");
+    assert_eq!(t.opened.load(Ordering::Relaxed), 0);
+    let r = pull_once(
+        &mut desk,
+        &t,
+        &PullOptions {
+            retry_failed: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!((r.skipped, r.error), (false, None));
+    assert_eq!(usage(&desk), peer_usage(&t));
+    assert!(desk.status().unwrap().peers[0].last_error.is_none());
+}
+
+#[test]
+fn an_interrupted_pull_resumes_without_double_counting() {
+    let (t, _dir, _home) = loopback(agent());
+    let (_d, mut desk) = desk();
+    t.cut_after.store(2, Ordering::Relaxed);
+    let r = pull_once(&mut desk, &t, &small_pages());
+    assert_eq!(r.batches, 2);
+    assert!(
+        r.error.as_deref().unwrap().contains("ended before"),
+        "{r:?}"
+    );
+    assert!(usage_total(&desk) < 3);
+
+    t.cut_after.store(0, Ordering::Relaxed);
+    let opts = PullOptions {
+        retry_failed: true,
+        ..small_pages()
+    };
+    let r = pull_once(&mut desk, &t, &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(usage(&desk), peer_usage(&t));
+}
+
+#[test]
+fn a_peer_with_a_new_database_is_pulled_again_in_full() {
+    let (mut t, _dir, home) = loopback(agent());
+    let (_d, mut desk) = desk();
+    pull_once(&mut desk, &t, &PullOptions::default());
+    let before = usage(&desk);
+
+    // The peer lost its database and rebuilt it from the same logs.
+    let fresh = Engine::open(EngineOptions {
+        db: Some(home.join("new.db")),
+        config: Some(home.join("config.toml")),
+        roots: Some(Roots::under(&home)),
+        machine: Some("testbox".into()),
+    })
+    .unwrap();
+    let mut fresh = fresh;
+    fresh.scan(false).unwrap();
+    t.peers.insert(PEER.into(), Mutex::new(fresh));
+    let r = pull_once(&mut desk, &t, &small_pages());
+    assert!(r.reset, "{r:?}");
+    assert!(r.rows > 0);
+    assert_eq!(usage(&desk), before, "nothing is counted twice");
+}
+
+#[test]
+fn export_refuses_other_protocols() {
+    let a = agent();
+    let req = r#"{"protocol":999}"#.to_string() + "\n";
+    let err = export(&a.engine, req.as_bytes(), Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("same tracti version"), "{err}");
+}
+
+/// A fake `ssh`: a shell script standing in for the real client.
+fn fake_ssh(dir: &Path, script: &str) -> Ssh {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("ssh");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Ssh {
+        program: path.into(),
+    }
+}
+
+#[test]
+fn ssh_transport_streams_batches_and_explains_failures() {
+    let a = agent();
+    let dir = tempfile::tempdir().unwrap();
+    // Canned output of a real export.
+    let mut out = Vec::new();
+    let req = serde_json::to_string(&ExportRequest {
+        protocol: SYNC_PROTOCOL,
+        ..Default::default()
+    })
+    .unwrap();
+    export(&a.engine, (req + "\n").as_bytes(), &mut out).unwrap();
+    let canned = dir.path().join("out.jsonl");
+    std::fs::write(&canned, &out).unwrap();
+    let request_seen = dir.path().join("request");
+
+    let ssh = fake_ssh(
+        dir.path(),
+        &format!(
+            "cat > '{}'; cat '{}'",
+            request_seen.display(),
+            canned.display()
+        ),
+    );
+    let (_d, mut desk) = desk();
+    let r = pull(&mut desk, &peers(), &ssh, &PullOptions::default()).unwrap();
+    assert_eq!(r[0].error, None);
+    assert_eq!(usage(&desk), usage(&a.engine));
+    let sent: ExportRequest =
+        serde_json::from_str(&std::fs::read_to_string(&request_seen).unwrap()).unwrap();
+    assert_eq!(sent.protocol, SYNC_PROTOCOL);
+
+    let cases = [
+        (
+            "echo 'sh: tracti: command not found' >&2; exit 127",
+            "not installed",
+        ),
+        (
+            "echo 'ssh: connect to host x port 22: Connection timed out' >&2; exit 255",
+            "Connection timed out",
+        ),
+        (
+            "echo 'Error: database is locked' >&2; exit 1",
+            "database is locked",
+        ),
+        ("echo 'not json'", "something other than a sync batch"),
+        ("exit 0", "ended before its last batch"),
+    ];
+    for (script, expect) in cases {
+        let ssh = fake_ssh(dir.path(), &format!("cat >/dev/null; {script}"));
+        let opts = PullOptions {
+            retry_failed: true,
+            ..Default::default()
+        };
+        let r = pull(&mut desk, &peers(), &ssh, &opts).unwrap();
+        let err = r[0].error.clone().unwrap_or_default();
+        assert!(err.contains(expect), "{script}: {err}");
+    }
+}

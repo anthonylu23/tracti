@@ -1,0 +1,23 @@
+[package]
+name = "tracti-client"
+description = "HTTP client implementation of the tracti API, for `tracti --remote`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = "1.0.229"
+serde_html_form = "0.4.2"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+tracing = "0.1.44"
+ureq = { version = "3.6.0", features = ["json"] }
+tracti-model = { version = "0.1.0", path = "../tracti-model" }

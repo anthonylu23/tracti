@@ -1,0 +1,140 @@
+//! The background loop of an interactive client (the TUI, the desktop
+//! app): pull every peer, then poll the plan meters when they are due, on
+//! a thread of its own with its own database connection, so a slow or
+//! sleeping peer never holds up the screen.
+
+use crate::{PeerConfig, PullOptions, Ssh, pull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+use tracti_engine::Engine;
+use tracti_model::{UpdateEvent, UpdateKind};
+
+/// How often interactive clients pull from peers (and check whether the
+/// plan meters are due for a poll).
+pub const PULL_EVERY: Duration = Duration::from_secs(30);
+
+/// What the loop does each pass.
+#[derive(Debug, Clone)]
+pub struct Background {
+    pub peers: Vec<PeerConfig>,
+    /// Pull `peers` (nothing to do without any).
+    pub pull: bool,
+    /// Poll plan meters, at most every `[meters] min_interval_secs` and
+    /// only when no machine has a fresh reading.
+    pub poll: bool,
+    pub every: Duration,
+}
+
+impl Background {
+    /// Whether a pass would do anything.
+    pub fn is_idle(&self) -> bool {
+        !(self.pull && !self.peers.is_empty()) && !self.poll
+    }
+
+    /// Start the loop on `engine` (a connection of its own). Each pass that
+    /// stores rows sends an [`UpdateEvent`]; the loop ends when the
+    /// receiver is dropped. `None` when there is nothing to do.
+    pub fn spawn(self, mut engine: Engine) -> std::io::Result<Option<Running>> {
+        if self.is_idle() {
+            return Ok(None);
+        }
+        let (tx, rx) = channel();
+        let (wake_tx, wake_rx) = channel::<()>();
+        let sync = SyncNow {
+            wake: wake_tx,
+            started: Arc::new(AtomicU64::new(0)),
+            done: Arc::new(AtomicU64::new(0)),
+        };
+        let (started, done) = (sync.started.clone(), sync.done.clone());
+        std::thread::Builder::new()
+            .name("tracti-pull".into())
+            .spawn(move || {
+                loop {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let reports = if self.pull && !self.peers.is_empty() {
+                        pull(
+                            &mut engine,
+                            &self.peers,
+                            &Ssh::default(),
+                            &PullOptions::default(),
+                        )
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    // (Errors show up in the clients' headers at the next
+                    // refresh, through `status`.)
+                    for r in reports.into_iter().flatten() {
+                        if r.rows > 0
+                            && tx
+                                .send(UpdateEvent {
+                                    kind: UpdateKind::Pull,
+                                    machine: r.machine.unwrap_or(r.peer),
+                                    rows: r.rows,
+                                    at: chrono::Utc::now(),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    // After pulling, so a peer's fresh reading suppresses
+                    // the poll.
+                    if self.poll
+                        && let Ok(report) = engine.poll_meters(false)
+                        && report.stored() > 0
+                        && tx
+                            .send(UpdateEvent {
+                                kind: UpdateKind::Scan,
+                                machine: engine.machine().to_string(),
+                                rows: report.stored(),
+                                at: chrono::Utc::now(),
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    // Sleep until the next pass is due, or one is asked for.
+                    match wake_rx.recv_timeout(self.every) {
+                        Ok(()) => while wake_rx.try_recv().is_ok() {},
+                        Err(RecvTimeoutError::Timeout) => {}
+                        // Nobody can ask any more: keep the timer.
+                        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.every),
+                    }
+                }
+            })?;
+        Ok(Some(Running { events: rx, sync }))
+    }
+}
+
+/// A running loop: its events, and a way to run a pass now.
+pub struct Running {
+    pub events: Receiver<UpdateEvent>,
+    pub sync: SyncNow,
+}
+
+/// Runs the loop's next pass now (a client's Refresh) instead of at the
+/// end of its sleep.
+#[derive(Debug, Clone)]
+pub struct SyncNow {
+    wake: Sender<()>,
+    started: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
+}
+
+impl SyncNow {
+    /// Start a pass now (or right after the one running). Returns a ticket
+    /// for [`SyncNow::is_done`].
+    pub fn trigger(&self) -> u64 {
+        let ticket = self.started.load(Ordering::SeqCst) + 1;
+        let _ = self.wake.send(());
+        ticket
+    }
+
+    /// Whether the pass a ticket names has finished.
+    pub fn is_done(&self, ticket: u64) -> bool {
+        self.done.load(Ordering::SeqCst) >= ticket
+    }
+}

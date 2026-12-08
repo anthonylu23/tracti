@@ -1,0 +1,361 @@
+//! `tracti-desktop`: tracti's desktop app, built with Rune. The same views as
+//! `tracti tui` (docs/dev/ui.md), in a window.
+//!
+//! Data comes through `TractiApi` only: this machine's database (scanned,
+//! peers pulled and meters polled as `tracti tui` does) or `--remote HOST`.
+//! A worker thread runs `tracti_view::worker` so the UI never blocks.
+//!
+//! Headless (agents, tests): `tracti-desktop --snap out.png --scene overview`
+//! renders a view with data loaded synchronously; see docs/dev/desktop.md.
+
+#![forbid(unsafe_code)]
+
+mod backend;
+mod settings;
+mod state;
+mod theme;
+mod ui;
+
+#[cfg(test)]
+mod tests;
+
+use backend::{Args, Backend};
+use rune::{App, AppSpec, Key, KeyEvent, MenuItem, Tx, Waker};
+use settings::Settings;
+use state::{State, View};
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::Duration;
+use tracti_view::nav::Range;
+use tracti_view::worker;
+
+/// What `main` opened, handed to the state (`init` takes no arguments).
+struct Boot {
+    backend: Option<Backend>,
+    headless: bool,
+    settings: Settings,
+    settings_path: Option<std::path::PathBuf>,
+}
+
+static BOOT: Mutex<Option<Boot>> = Mutex::new(None);
+
+/// Taken once: the backend's hook and event stream move to the worker in
+/// `setup`, the API stays with the state for synchronous scene loads.
+type WorkerParts = (
+    Option<tracti_view::RefreshHook>,
+    Option<mpsc::Receiver<tracti_model::UpdateEvent>>,
+);
+static WORKER: Mutex<Option<WorkerParts>> = Mutex::new(None);
+
+fn init() -> State {
+    let boot = BOOT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(mut boot) = boot else {
+        return State::new(None);
+    };
+    if let Some(b) = boot.backend.as_mut() {
+        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some((b.hook.take(), b.events.take()));
+    }
+    let mut s = State::new(boot.backend);
+    s.with_settings(boot.settings, boot.settings_path);
+    if boot.headless {
+        // Scenes load what they show, synchronously.
+        s.headless = true;
+        s.can_rescan = false;
+    }
+    s
+}
+
+/// Start the API worker and the threads that wake the UI when replies or
+/// events arrive, and at least every few seconds for the refresh timer.
+fn setup(s: &mut State, waker: Waker) {
+    if s.headless {
+        return;
+    }
+    let Some(api) = s.api.clone() else { return };
+    let Some((hook, events)) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let (req_tx, req_rx) = mpsc::channel();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    let (ui_tx, ui_rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(worker::THREAD_NAME.into())
+        .spawn(move || worker::serve(Box::new(api), hook, req_rx, rep_tx));
+    if let Err(e) = spawned {
+        s.error(format!("can't start the API worker: {e}"));
+        return;
+    }
+    let w = waker.clone();
+    let _ = std::thread::Builder::new()
+        .name("tracti-replies".into())
+        .spawn(move || {
+            for r in rep_rx {
+                if ui_tx.send(r).is_err() {
+                    return;
+                }
+                w();
+            }
+        });
+    if let Some(events) = events {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let w = waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("tracti-events".into())
+            .spawn(move || {
+                for e in events {
+                    if ev_tx.send(e).is_err() {
+                        return;
+                    }
+                    w();
+                }
+            });
+        s.events = Some(ev_rx);
+        s.events_live = true;
+    }
+    let w = waker;
+    let _ = std::thread::Builder::new()
+        .name("tracti-tick".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                w();
+            }
+        });
+    s.tx = Some(req_tx);
+    s.replies = Some(ui_rx);
+    // Stored data first (the first header reply then starts a scan).
+    s.load();
+}
+
+fn poll(s: &mut State, t: f64, _tx: &mut Tx) -> bool {
+    s.poll(t)
+}
+
+/// Keys the focused control left alone (a text field keeps its own).
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        Key::Command('r') => s.sync_now(),
+        Key::Command(',') => s.set_view(View::Settings),
+        Key::Command(c @ '1'..='7') => {
+            s.set_view(View::ALL[(*c as u8 - b'1') as usize]);
+        }
+        Key::Escape => {
+            if s.explore.picker.is_some() {
+                s.explore.picker = None;
+            } else if s.explore.filter_menu {
+                s.explore.filter_menu = false;
+            } else if s.alloc.is_some() {
+                s.alloc = None;
+            } else {
+                return false;
+            }
+        }
+        Key::Text(t) => match t.as_str() {
+            d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7") => {
+                s.set_view(View::ALL[(d.as_bytes()[0] - b'1') as usize]);
+            }
+            "r" => s.set_range(s.range.next()),
+            "v" if s.view == View::Sessions => s.toggle_flat(),
+            "a" if s.view == View::Sessions && !s.flat => s.open_alloc(),
+            "t" if s.view == View::Explore => {
+                s.explore.cycle_bucket();
+                s.load();
+            }
+            "j" => {
+                return on_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Down,
+                        mods: ev.mods,
+                    },
+                    tx,
+                );
+            }
+            "k" => {
+                return on_key(
+                    s,
+                    &KeyEvent {
+                        key: Key::Up,
+                        mods: ev.mods,
+                    },
+                    tx,
+                );
+            }
+            _ => return false,
+        },
+        Key::Down | Key::Up => {
+            let by = if ev.key == Key::Down { 1 } else { -1 };
+            match s.view {
+                View::Sessions if s.flat => s.move_session(by),
+                View::Sessions => s.move_tree(by),
+                View::Efficiency => {
+                    let n = s.efficiency.as_ref().map_or(0, |e| e.table.rows.len());
+                    if n > 0 {
+                        let cur = s.efficiency_sel.unwrap_or(0) as isize;
+                        s.efficiency_sel = Some((cur + by).clamp(0, n as isize - 1) as usize);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        Key::Right if s.view == View::Sessions && !s.flat => s.tree.expand(),
+        Key::Left if s.view == View::Sessions && !s.flat => s.tree.collapse(),
+        Key::Left | Key::Right if s.view == View::Overview => {
+            let n = s
+                .overview
+                .as_ref()
+                .map_or(0, |o| o.by_day.rows.len().max(1)) as isize;
+            let by = if ev.key == Key::Right { 1 } else { -1 };
+            let cur = s
+                .chart_hover
+                .map_or(if by > 0 { -1 } else { n }, |c| c as isize);
+            s.chart_hover = Some((cur + by).clamp(0, n.max(1) - 1) as usize);
+        }
+        Key::Enter if s.view == View::Sessions && !s.flat => {
+            if let Some(i) = s.tree.selected {
+                s.explore_tree_node(i);
+            }
+        }
+        Key::Backspace if s.view == View::Explore => s.explore_pop(),
+        _ => return false,
+    }
+    true
+}
+
+/// Scenes for headless snapshots: each opens a view and loads it.
+fn scene(view: View, flat: bool, dark: Option<bool>) -> impl Fn(&mut State) {
+    move |s| {
+        s.dark = dark;
+        s.view = view;
+        s.flat = flat;
+        s.refresh(false);
+        if view == View::Sessions && !flat {
+            // Show the allocation panel's content for the first account.
+            s.tree.selected = Some(0);
+        }
+    }
+}
+
+fn scene_overview(s: &mut State) {
+    scene(View::Overview, false, None)(s)
+}
+fn scene_overview_light(s: &mut State) {
+    scene(View::Overview, false, Some(false))(s)
+}
+fn scene_sessions(s: &mut State) {
+    scene(View::Sessions, false, None)(s)
+}
+fn scene_flat(s: &mut State) {
+    scene(View::Sessions, true, None)(s)
+}
+fn scene_projects(s: &mut State) {
+    scene(View::Projects, false, None)(s)
+}
+fn scene_models(s: &mut State) {
+    scene(View::Models, false, None)(s)
+}
+fn scene_machines(s: &mut State) {
+    scene(View::Machines, false, None)(s)
+}
+fn scene_explore(s: &mut State) {
+    scene(View::Explore, false, None)(s)
+}
+fn scene_efficiency(s: &mut State) {
+    scene(View::Efficiency, false, None)(s)
+}
+fn scene_settings(s: &mut State) {
+    scene(View::Settings, false, None)(s)
+}
+fn scene_syncing(s: &mut State) {
+    scene(View::Overview, false, None)(s);
+    s.scanning = true;
+}
+fn scene_day(s: &mut State) {
+    s.range = Range::Day;
+    scene(View::Overview, false, None)(s)
+}
+fn scene_alloc(s: &mut State) {
+    scene(View::Sessions, false, None)(s);
+    s.open_alloc();
+}
+
+type Scene = (&'static str, fn(&mut State));
+const SCENES: &[Scene] = &[
+    ("overview", scene_overview),
+    ("overview-light", scene_overview_light),
+    ("day", scene_day),
+    ("sessions", scene_sessions),
+    ("alloc", scene_alloc),
+    ("flat", scene_flat),
+    ("projects", scene_projects),
+    ("models", scene_models),
+    ("machines", scene_machines),
+    ("explore", scene_explore),
+    ("efficiency", scene_efficiency),
+    ("settings", scene_settings),
+    ("syncing", scene_syncing),
+];
+
+fn main() {
+    let args = Args::parse(std::env::args());
+    // A second launch brings the running app forward instead.
+    if !args.headless && !rune::single_instance("io.github.anthonylu23.tracti") {
+        return;
+    }
+    // Settings live beside tracti's config; a run with its own database
+    // (`--db`, as for a copy) keeps the defaults and saves nothing.
+    let settings_path = if args.headless || args.db.is_some() {
+        None
+    } else {
+        Settings::default_path()
+    };
+    let settings = settings_path
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
+    let backend = match Backend::open(&args) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("tracti-desktop: {e:#}");
+            None
+        }
+    };
+    *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
+        backend,
+        headless: args.headless,
+        settings: settings.clone(),
+        settings_path,
+    });
+
+    let mut app = App::new(AppSpec::<State> {
+        min_size: Some((720.0, 480.0)),
+        scenes: SCENES,
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("tracti", (1240.0, 820.0), init, ui::view)
+    });
+
+    // The header is the titlebar: traffic lights over the sidebar's top.
+    #[cfg(target_os = "macos")]
+    {
+        app = app.titlebar(rune::Titlebar::new(ui::TITLEBAR_H));
+    }
+    app = app
+        .menu_item(
+            MenuItem::new("Settings…", |s: &mut State, _| s.set_view(View::Settings))
+                .id("settings")
+                .key_equivalent("cmd+,".parse().expect("a valid shortcut")),
+        )
+        .menu_item(
+            MenuItem::new("Refresh", |s: &mut State, _| s.sync_now())
+                .id("refresh")
+                .menu("View")
+                .key_equivalent("cmd+r".parse().expect("a valid shortcut")),
+        );
+    app.handle().set_color_scheme(settings.appearance.scheme());
+
+    app.run();
+}

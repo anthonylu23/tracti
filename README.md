@@ -1,0 +1,103 @@
+<p align="center"><img src="assets/icon-256.png" width="128" alt="tracti: a smiling saguaro at dusk"></p>
+
+# tracti
+
+*A cactus-themed tracker for your agents' usage. 🌵 Like a saguaro, it
+stores up every drop (token) and stays put on every machine.*
+
+Usage tracker and allocator for agentic coding tools: Claude Code, Codex and
+Antigravity (`agy`), across your machines.
+
+`tracti` reads the logs these tools already write and shows where usage goes:
+by machine, project/repository, session, subagent, model and account. Usage
+is priced at list API rates (cache reads and writes priced separately) to
+give an **API-equivalent cost** that is comparable across providers, next to
+the **plan windows** (5-hour / weekly) that actually limit you.
+
+Every machine tracks its own usage. Any machine can show all of them by
+pulling the others' data over SSH when you look; Tailscale is optional.
+Nothing runs in the background.
+
+## Features
+
+- **Usage by anything**: provider, account, machine, project, session (with
+  subagents rolled in), model, git branch or a tag you set at launch.
+- **Plan meters** from the tools' own usage endpoints, with pace forecasts,
+  reset tracking (including early resets) and a "misc" estimate of plan
+  usage outside your machines.
+- **Allocations**: optional limits on any node, in API-equivalent dollars or
+  plan percent. They warn; they never block.
+- **Several machines** without a server: peers are pulled over SSH on
+  demand, incrementally and idempotently.
+- **A terminal UI** (`tracti tui`) and a desktop app, both over the same API.
+- **An agent skill**, so Claude Code, Codex and Antigravity can answer
+  "how much of my weekly window is left?" by running `tracti`.
+- **Metadata only**: prompts, responses and auth tokens are never stored.
+
+## Quick start
+
+You need Rust (1.90 or newer, via [rustup](https://rustup.rs)) and a C
+compiler. See [docs/install.md](docs/install.md) for details.
+
+```sh
+git clone https://github.com/anthonylu23/tracti && cd tracti
+cargo install --locked --path crates/tracti
+tracti usage            # last 7 days by provider and project
+tracti tui              # the terminal UI
+```
+
+`tracti tree` shows each account's plan use over the range, its projects,
+and a misc row (usage outside your machines, estimated; never added into
+totals):
+
+```
+all usage  $1,240  3.10B
+├─ claude · Max 20x · 1a2b3c4d  $1,180  2.95B    95%  plan 42% wk
+│  ├─ app  $910.40  2.30B    77%
+│  ├─ no project  $190.12  410.2M    16%
+│  ├─ website  $61.03  180.5M     5%
+│  ├─ … 2 more  $18.45
+│  └─ misc  unknown (no calibration)
+└─ codex · Plus · 5e6f7a8b  $60.10  150.3M     5%  plan 130% wk over 2 windows
+   ├─ app  $41.20  98.1M    69%
+   ├─ website  $18.90  52.2M    31%
+   └─ misc (est.)  12% (8–17%)  ≈$6.20  medium confidence
+```
+
+## Documentation
+
+User guides:
+
+- [Install](docs/install.md): building from source, the desktop app, upgrading
+- [Usage](docs/usage.md): the CLI, node ids, plans, forecasts, allocations, tags
+- [Terminal UI](docs/tui.md): views, keys, editing allocations
+- [Desktop app](docs/desktop.md): running it, settings, keys
+- [Several machines](docs/multi-machine.md): peers over SSH, `tracti serve`
+- [Agents](docs/agents.md): the `tracti` skill and session-start hooks
+- [Configuration](docs/configuration.md): the config file, rules, data locations
+- [Privacy](docs/privacy.md): what is stored, what is polled, how to turn it off
+
+For contributors, [docs/README.md](docs/README.md) also lists the developer
+docs: architecture, data sources, UI design and desktop internals.
+
+## Status and future work
+
+`tracti` is pre-1.0. It runs on Linux and macOS; the CLI, the JSON output
+and the database schema may still change. There are no binary
+releases yet: build from source.
+
+Planned:
+
+- Binary releases, and a signed and notarized macOS desktop app.
+- A web UI served by `tracti serve`.
+- Windows support.
+
+## Contributing
+
+Issues and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and propose
+changes, and [AGENTS.md](AGENTS.md) for the repository's rules.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

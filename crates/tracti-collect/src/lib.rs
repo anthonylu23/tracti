@@ -1,0 +1,169 @@
+//! `tracti-collect`: reads what agent tools write locally and turns it into
+//! [`tracti_model::IngestBatch`]es.
+//!
+//! - [`discover`] finds log files per provider.
+//! - [`scan_file`] parses a file *incrementally*: from a byte offset, with a
+//!   small per-file context carried between passes, so re-scans only read
+//!   appended lines.
+//! - [`accounts`] detects logged-in accounts and plans.
+//! - [`plan_meters`] reads plan usage from the providers' endpoints.
+//! - [`project`] maps working directories to canonical projects.
+//!
+//! Collectors never keep prompt or response text: only token counts, ids,
+//! timestamps, models, working directories and (optionally) session titles.
+
+pub mod accounts;
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+mod lines;
+pub mod plan_meters;
+pub mod project;
+pub(crate) mod util;
+
+use std::path::{Path, PathBuf};
+use tracti_model::{IngestBatch, Provider};
+
+/// Where a provider keeps its logs on this machine.
+#[derive(Debug, Clone)]
+pub struct Roots {
+    /// `~/.claude` (or `$CLAUDE_CONFIG_DIR`).
+    pub claude: PathBuf,
+    /// `~/.codex` (or `$CODEX_HOME`).
+    pub codex: PathBuf,
+    /// `~/.gemini/antigravity-cli`.
+    pub antigravity: PathBuf,
+    /// `$HOME`, for files such as `~/.claude.json`.
+    pub home: PathBuf,
+}
+
+impl Roots {
+    /// Default locations, honoring `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
+    pub fn from_env() -> Option<Roots> {
+        let home = dirs::home_dir()?;
+        let env_dir = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Some(Roots {
+            claude: env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
+            codex: env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
+            antigravity: home.join(".gemini").join("antigravity-cli"),
+            home,
+        })
+    }
+
+    /// Roots under one directory, for tests and fixtures.
+    pub fn under(home: &Path) -> Roots {
+        Roots {
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            antigravity: home.join(".gemini").join("antigravity-cli"),
+            home: home.to_path_buf(),
+        }
+    }
+}
+
+/// A log file to scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub provider: Provider,
+    pub path: PathBuf,
+}
+
+/// Find every log file `tracti` knows how to read.
+pub fn discover(roots: &Roots) -> Vec<SourceFile> {
+    let mut out = Vec::new();
+    let mut jsonl_under = |provider, dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        for entry in walkdir::WalkDir::new(&dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "jsonl")
+            {
+                out.push(SourceFile {
+                    provider,
+                    path: entry.into_path(),
+                });
+            }
+        }
+    };
+    jsonl_under(Provider::Claude, roots.claude.join("projects"));
+    jsonl_under(Provider::Codex, roots.codex.join("sessions"));
+    jsonl_under(Provider::Codex, roots.codex.join("archived_sessions"));
+    let index = roots.codex.join(codex::SESSION_INDEX);
+    if index.is_file() {
+        out.push(SourceFile {
+            provider: Provider::Codex,
+            path: index,
+        });
+    }
+    let agy = roots.antigravity.join(antigravity::CONVERSATIONS);
+    if let Ok(entries) = std::fs::read_dir(&agy) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "db") && path.is_file() {
+                out.push(SourceFile {
+                    provider: Provider::Antigravity,
+                    path,
+                });
+            }
+        }
+    }
+    let summaries = roots.antigravity.join(antigravity::SUMMARIES);
+    if summaries.is_file() {
+        out.push(SourceFile {
+            provider: Provider::Antigravity,
+            path: summaries,
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// True for a source that is a SQLite database (in WAL mode, its writes land
+/// in `<path>-wal` first: watch both).
+pub fn is_database(file: &SourceFile) -> bool {
+    file.provider == Provider::Antigravity
+}
+
+/// Result of one incremental pass over one file.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOutput {
+    pub batch: IngestBatch,
+    /// Offset just past the last complete line read.
+    pub end_offset: u64,
+    /// Provider-specific context to pass to the next pass over this file.
+    pub ctx: serde_json::Value,
+}
+
+/// Parse `path` from `offset`, continuing from `ctx` (pass `Value::Null` on
+/// the first pass). Only complete (newline-terminated) lines are consumed.
+/// Databases (Antigravity) ignore `offset` and resume from `ctx`.
+pub fn scan_file(
+    provider: Provider,
+    path: &Path,
+    offset: u64,
+    ctx: serde_json::Value,
+) -> anyhow::Result<ScanOutput> {
+    match provider {
+        Provider::Claude => claude::scan(path, offset, ctx),
+        Provider::Codex if path.file_name().is_some_and(|n| n == codex::SESSION_INDEX) => {
+            codex::scan_index(path, offset)
+        }
+        Provider::Codex => codex::scan(path, offset, ctx),
+        Provider::Antigravity
+            if path
+                .file_name()
+                .is_some_and(|n| n == antigravity::SUMMARIES) =>
+        {
+            antigravity::scan_summaries(path)
+        }
+        Provider::Antigravity => antigravity::scan_conversation(path, ctx),
+    }
+}

@@ -1,0 +1,63 @@
+# The terminal UI
+
+```sh
+tracti tui
+tracti --remote http://desktop:7878 tui     # another machine's `tracti serve`
+```
+
+## Views and keys
+
+`tracti tui` has seven views (`1`–`7` or `Tab`): overview, sessions,
+projects, models, machines, explore and efficiency. `r` cycles the range,
+`R` syncs now (rescans local logs, pulls peers, polls meters), `?` lists
+every key and `q` quits.
+
+Data syncs on a timer (every 30 seconds), on `R` and when a peer brings
+rows. Every view is preloaded after each sync, so switching views shows
+its data at once and never syncs.
+
+- **Overview** shows one card per account with a meter per plan window:
+  the fill is the share used, then the percentage and the pace
+  (`1.5× pace`, yellow above 1.2×; red runs out before the reset). Idle
+  windows (not started) are left out, and a card with only idle windows
+  reads `idle`; a `reset early` line counts the windows reset ahead of
+  schedule in range (`weekly ×3`). Usage without meters (Antigravity) gets
+  a one-line card with its cost. Then usage by provider (sessions, tokens,
+  share, cost) beside daily tokens stacked by provider in its color: hover
+  a column, or walk them with `←`/`→`, to read that day. Then the share of
+  cost by project, machine (each with misc, the estimated use outside local
+  logs, as its own row) and model, and the latest sessions when there is
+  room.
+- **Sessions** is a tree (account → project → session → subagents, with
+  allocations) or, with `v`, a flat list of every session with details on
+  `Enter`.
+- **Models** lists each model's share of cost, requests, cache hit and
+  usage, with the provider it ran through (`via`). A model used through
+  several providers (a Claude model in Claude Code and Antigravity) gets a
+  line per provider below it, and `Enter` explores the line by project.
+- **Explore** shows its filters as a path (`⌫` goes up); `←`/`→` and
+  `space` pick what to group by, and `/` filters by a value of the
+  highlighted dimension, picked from a list.
+
+Every view other than the overview ends its rows with the same
+`sessions  tokens  cost` columns. Usage outside any project reads
+`no project`.
+
+Colors are the terminal's own. Mouse capture is on for the chart: select
+text with shift-drag.
+
+## Editing allocations
+
+Allocations are edited in the **Sessions** tree. The selected node's own
+allocations (window, limit, used, state) show below the tree.
+
+- `a` opens a form on the node: `Tab` or `←`/`→` picks the window (an
+  existing allocation's, else weekly), and the limit is typed as `$50`,
+  `50` (USD) or `20%` (plan percent, `five_hour` and `weekly` only).
+  `Enter` saves and `Esc` cancels.
+- `x` deletes one of the node's allocations after a `y`/`n` prompt (with
+  several, pick the window first).
+
+Edits go through the API, so they work with `tracti --remote URL tui` too.
+See [usage.md](usage.md#plans-forecasts-misc-and-allocations) for what
+allocations measure.

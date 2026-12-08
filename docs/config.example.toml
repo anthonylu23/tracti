@@ -1,0 +1,73 @@
+# tracti configuration: ~/.config/tracti/config.toml (or $TRACTI_CONFIG). Every section is optional.
+# See docs/configuration.md.
+
+[machine]
+# Name usage is recorded under. Default: this machine's Tailscale (MagicDNS)
+# name, else the hostname; detected once and remembered in the database.
+# Give each machine a different name: pulled usage is recorded under the
+# name the peer reports.
+# name = "desktop"
+
+[privacy]
+# Store session titles (Claude AI titles, Codex thread names). They are
+# derived from prompts; set to false to keep only ids.
+session_titles = true
+
+# Map directories to projects when git can't (deleted worktrees, sandboxes).
+# First match wins. `path` is a glob, `~/` expands, and a pattern also matches
+# everything below it. `project` is the project id (normalized remote).
+# Changing rules re-attributes past usage.
+#
+# [[rules]]
+# path = "~/src/myproj-wt-*"
+# project = "github.com/you/myproj"
+# name = "myproj"
+#
+# [[rules]]
+# path = "~/.local/share/myproj-sandbox"
+# project = "github.com/you/myproj"
+
+# Labels for accounts, keyed "<provider>:<account id>" (see `tracti accounts`).
+# [accounts."claude:00000000-0000-0000-0000-000000000000"]
+# label = "personal"
+# Antigravity accounts are a hash of the Google login (`g-…`).
+# [accounts."antigravity:g-0123456789abcdef"]
+# label = "gemini"
+
+# Extra or overriding price tables, same format as pricing/*.toml.
+# [pricing]
+# file = "~/.config/tracti/pricing.toml"
+
+# Machines to pull usage from, over SSH (`tracti sync export` runs there).
+# Read commands and the TUI pull before showing data; see docs/multi-machine.md.
+# [[peers]]
+# ssh = "you@desktop"                    # any ssh destination or ~/.ssh/config host
+#
+# [[peers]]
+# ssh = "tracti-laptop"
+# Command run on the peer. Default: `tracti sync export`, with ~/.cargo/bin,
+# ~/.local/bin and Homebrew added to the PATH.
+# command = "/opt/tracti/bin/tracti sync export"
+#
+# [[rules]] also apply to pulled directories (matched by path only; `~/`
+# expands to this machine's home, so use absolute paths or globs such as
+# "/Users/*/scratch/**" for other machines).
+
+# Polling the providers' plan-usage endpoints (Claude oauth/usage, Codex
+# wham/usage) with the tools' own logins (read-only; never refreshed), and
+# Antigravity's quota by running `agy usage --json`. A machine polls an
+# account only if it has the login (or agy) and the newest reading of that
+# account (from any machine) is older than min_interval_secs.
+# See docs/privacy.md.
+# [meters]
+# claude = true
+# codex = true
+# antigravity = true
+# min_interval_secs = 300
+
+# `tracti serve` (optional HTTP API; read-only except allocations): listen
+# addresses (default: the tailnet addresses and 127.0.0.1, port 7878) and
+# the Tailscale logins allowed to call (default: this node's owner).
+# [serve]
+# listen = ["100.64.0.1:7878", "127.0.0.1:7878"]
+# allow_logins = ["you@github"]

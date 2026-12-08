@@ -1,0 +1,39 @@
+[package]
+name = "tracti"
+description = "Usage tracker and allocator for agentic coding tools (Claude Code, Codex, Antigravity)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive"] }
+comfy-table = "8.0.1"
+schemars = "1.2.3"
+serde = "1.0.229"
+# preserve_order: `tracti hooks install` rewrites the agents' settings files
+# keeping their key order.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracti-collect = { version = "0.1.0", path = "../tracti-collect" }
+tracti-sync = { version = "0.1.0", path = "../tracti-sync" }
+tracti-client = { version = "0.1.0", path = "../tracti-client" }
+tracti-engine = { version = "0.1.0", path = "../tracti-engine" }
+tracti-server = { version = "0.1.0", path = "../tracti-server" }
+tracti-model = { version = "0.1.0", path = "../tracti-model" }
+tracti-tui = { version = "0.1.0", path = "../tracti-tui" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+# Rune needs Rust 1.99 or newer (its own toolchain pin). Only this workspace;
+# the CLI keeps building on stable.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

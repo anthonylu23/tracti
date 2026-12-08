@@ -1,0 +1,11 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+.claude/worktrees/
+/desktop/target
+
+# Private archive notes (committed only in the private repo with git add -f)
+private/
+.claude/settings.local.json

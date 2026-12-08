@@ -1,0 +1,411 @@
+# Architecture
+
+`tracti` tracks and allocates usage of agentic coding tools (Claude Code,
+Codex, Antigravity) across the machines you use. It breaks usage down by
+machine, project and session, and estimates a "misc" share per account for
+usage outside any machine (chat apps, cloud agents).
+
+This is the maintainer's guide to the design and the reasons behind it.
+See also [data-sources.md](data-sources.md) (the log formats parsers rely
+on), [ui.md](ui.md) and [desktop.md](desktop.md).
+
+## Goals and non-goals
+
+- **Track first, allocate optionally.** Budgets are optional at every
+  level; no budget is a valid and default state. Allocations warn, they
+  never block.
+- **Interfaces are clients of one API.** The CLI, TUI, desktop app, HTTP
+  server and agents all go through `TractiApi`. Anything one interface can
+  do, a script can do too.
+- **Metadata only.** Token counts, ids, timestamps, models, working
+  directories and (configurable) session titles. Never prompt or response
+  text, never auth tokens.
+- **Several logins per tool.** Usage is keyed by account, and plans are
+  detected automatically.
+- **No daemon, no central server.** Every machine scans its own logs when
+  `tracti` runs; machines pull from each other over SSH.
+- Non-goals: billing reconciliation against provider invoices, cost per
+  branch or PR, notifications.
+
+## Two kinds of usage
+
+1. **Token usage from local logs.** Exact, and attributable to machine,
+   project, branch, session, subagent and model. Priced at list API rates
+   to give an **API-equivalent cost** that is comparable across providers
+   (cache reads and writes priced separately).
+2. **Plan usage (percent of rolling windows).** Account-wide, including
+   usage outside any tracked machine, but with no attribution. Codex writes
+   these readings into its own logs; the providers' usage endpoints are
+   polled too (see [Plan meters](#plan-meters)).
+
+**Misc = plan % used − % explained by local tokens.** That needs a learned
+cost→% factor per account and window, so misc is an estimate and is shown
+with its uncertainty (see [Misc](#misc)).
+
+## Data flow
+
+```
+ every machine                                  the machine you look from
+┌────────────────────┐   ssh peer               ┌──────────────────────────┐
+│ its own logs       │   tracti sync export     │ tracti <cmd> / tui / app │
+│   → scan (on use)  │ ◀─────────────────────── │ - scan its own logs      │
+│ its own SQLite     │ ───────────────────────▶ │ - pull each [[peers]]    │
+│ (own rows + pulled)│   JSON lines: its rows   │ - merged SQLite, API     │
+└────────────────────┘                          └──────────────────────────┘
+```
+
+Within one machine: **collect** (discover files, parse new complete lines,
+detect accounts and plans, resolve projects) → **store** (idempotent
+ingestion into SQLite) → **engine** (pricing, attribution, aggregation;
+implements `TractiApi`) → **interfaces** (CLI, TUI, `tracti serve`, the
+desktop app, agents through the CLI).
+
+- A machine that lists `[[peers]]` pulls their usage when it needs fresh
+  data: before each CLI answer, and every 30 s in the TUI and desktop app
+  (on a thread with its own connection, so a slow peer never blocks the
+  screen). Any machine can be the one you look from; nothing is relayed.
+- An offline peer keeps the data last pulled from it. Failures are recorded
+  per peer (`tracti status`), and automatic pulls leave a failed peer alone
+  for two minutes so a sleeping laptop does not slow every command.
+- `tracti serve` (optional) serves the same API over HTTP for `tracti
+  --remote` and other clients; it rescans on change and pulls every minute.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `tracti-model` | Types and the `TractiApi` trait: the API contract. Serde + JSON Schema. No I/O. |
+| `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling. |
+| `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
+| `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
+| `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
+| `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
+| `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
+| `tracti-view` | What the TUI and desktop share: plan cards, usage shares, ranges, formatting, the request worker and its cache. |
+| `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
+| `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
+| `desktop/` | The desktop app (Rune), a separate workspace; see [desktop.md](desktop.md). |
+
+**Rule: interfaces never touch the store.** If an interface needs
+something, it becomes a `TractiApi` method (with its types in
+`tracti-model`) first. `tracti-view` exists so the TUI and the desktop agree
+on every number and label; it computes from API responses, never from the
+store.
+
+## Sync protocol
+
+A puller runs `tracti sync export` on the peer over SSH (`BatchMode`, a 5 s
+connect timeout), writes one `ExportRequest` line to its stdin, and reads
+`SyncBatch` lines from its stdout until one says `more: false`.
+
+- Every write transaction takes the next **revision** from a counter and
+  stamps it on each row it writes (`usage_events`, `sessions`,
+  `meter_readings`, `project_map`, launches). Transactions take the write
+  lock up front, so revisions commit in order.
+- The exporter scans its logs first, then pages through each table with a
+  `(rev, rowid)` keyset cursor, **only its own machine's rows**: usage it
+  pulled from elsewhere is never passed on, so every row has one source.
+  The exception is allocations, which have no owning machine: every
+  machine passes on all the allocation edits it knows, and the latest edit
+  of a (node, window) wins wherever it arrives (`updated_at`, then
+  `updated_on`); a deletion is kept as a tombstone so it beats older copies.
+- The puller stores each batch as it arrives, with the peer's new cursor
+  (`peers` table, per SSH destination), so an interrupted pull resumes.
+  Initial backfill, incremental pulls and catching up after sleep are the
+  same loop.
+- Batches carry raw tokens; **the puller prices** with its own tables.
+- Each database has a random id, sent with the cursor. An exporter whose id
+  differs (rebuilt, wiped) ignores the cursor and sends everything, which
+  is safe because ingestion is idempotent. A batch naming the puller's own
+  machine is refused.
+- `SYNC_PROTOCOL` (in `tracti-model/src/sync.rs`) must match on both ends;
+  a mismatch fails with a message to install the same version. Bump it on
+  any incompatible change to `SyncBatch`.
+
+Why pull over SSH: no daemon, no open port, any machine can be the one you
+look from. The cost: an offline peer shows its last-pulled data, and "live"
+is a 30 s poll.
+
+## Identity and access
+
+Pulling is SSH: whoever can run `tracti sync export` on a machine can read
+its usage metadata, and nothing more is exposed. A key restricted to that
+command (`restrict,command="… tracti sync export"` in `authorized_keys`) is
+enough; see [multi-machine.md](../multi-machine.md). Pulled usage is
+recorded under the machine name the peer reports, so names must be unique.
+A machine's name is detected once and remembered in its database.
+
+`tracti serve` resolves every non-loopback caller with `tailscale whois`;
+only nodes owned by an allowed login (default: this node's owner) may call.
+Loopback callers are trusted unless relayed by a proxy (`X-Forwarded-For`,
+`Tailscale-User-Login`, …). The API is read-only except `PUT`/`DELETE
+/v1/allocations`. Browser requests are refused (any `Origin`, a `Host` that
+is not an IP, `localhost` or the machine's own names, a non-JSON `PUT`), so
+a web page can neither read nor write it.
+
+## API
+
+One Rust trait (`tracti_model::TractiApi`), two transports: `Engine`
+(local, in-process) and `HttpClient` (`tracti serve`). The CLI's `--json`
+output is exactly the API response, so the CLI is a scripting interface,
+and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
+`tracti-model/src/api.rs` (`routes`): `usage`, `sessions`, `session`,
+`tree`, `accounts`, `machines`, `projects`, `unresolved`, `meters`,
+`status`, `meter_history`, `forecast`, `resets`, `misc`, `efficiency`,
+`allocations` (`GET`/`PUT`/`DELETE`), `check`, and `GET /v1/events` (SSE,
+`UpdateEvent`).
+
+`GET` and `DELETE` endpoints take their query type as a flat query string
+(lists as repeated keys: `group_by=project&group_by=model`); `PUT` takes
+JSON. Errors are an `ApiError` JSON body with status 400, 403, 404, 503 or
+500. Sync is not part of the HTTP API.
+
+**`usage` is the flexible query.** `group_by` any of `provider`, `account`,
+`machine`, `project`, `session`, `model`, `branch`, `tag`; `filter` by any
+node ids (OR within a kind, AND across kinds; a session filter includes its
+descendants); an optional `bucket` (hour, day, week, aligned to the
+caller's UTC offset); a time range; a limit. Grouping by session groups by
+root session. Most views, scripts and agent questions are this one call.
+Grouped by `tag`, a request counts under *each* tag of its launch
+(untagged usage has the key `""`), so rows can sum to more than `total`,
+which counts every request once (a separate ungrouped query). Efficiency
+cannot be grouped by tag, since its rows must not overlap.
+
+### Node ids
+
+Everything addressable has a typed string id, so any endpoint that takes a
+node accepts any kind:
+
+`acct:<provider>:<id>` · `proj:<id>` · `machine:<name>` ·
+`sess:<provider>:<id>` · `provider:<p>` · `model:<m>` · `tag:<t>` ·
+`misc:<provider>:<account>`
+
+Project ids are the normalized remote (`github.com/owner/repo`) or
+`local:<root>`; `proj:unassigned` selects unattributed usage. A misc node is
+an estimate without per-request rows: `usage` cannot be filtered by it (use
+`tree` or `misc`), but `check` and allocations accept it.
+
+`tag:team` matches the tag `team` and every tag below it (`team/lane-3`),
+by whole `/` segments and case-sensitively (in SQL a range on the binary
+collation, `tag = t OR (tag > 't/' AND tag < 't0')`, so `_` and `%` are
+plain characters).
+
+### Agents: the `tracti` skill
+
+Agents use the CLI rather than a separate protocol: `--json` prints the API
+response. `tracti skill install` writes a stub `SKILL.md` ("run `tracti
+skill guide`") into each agent's user skills folder; the guide is compiled
+into the binary (`crates/tracti/src/skill/guide.md`), so it cannot drift
+from the installed version, and a test checks that every command it names
+exists. A marker line lets install and uninstall touch only tracti's stub.
+
+## Attribution
+
+### Projects
+
+A working directory maps to a project, in order:
+
+1. **Rules**: `[[rules]]` path globs in the config (first match wins).
+2. **Git on disk**: walk up to `.git`; linked worktrees (`.git` file →
+   `gitdir` → `commondir`) fold into the main repository; id from the
+   `origin` remote.
+3. **Deleted directories**: strip known worktree layouts
+   (`…/.claude/worktrees/<x>`, `…/.worktrees/<x>`), else use the nearest
+   existing ancestor if it is inside a repository (never the home directory
+   or a repository rooted at or above it).
+4. **Tool metadata**: e.g. Codex `session_meta.git.repository_url`.
+5. Otherwise **unresolved** (`tracti projects --unresolved`).
+
+Mappings are stored per (machine, directory) and recomputed on every scan,
+so new rules apply to past usage. Each machine resolves its own directories
+and exports the result; a puller applies its own `[[rules]]` on top. A
+mapping backed by evidence (git, tool metadata) is never downgraded once
+the directory is gone. When resolution behavior changes, bump
+`RESOLVER_VERSION` in `tracti-engine/src/lib.rs`.
+
+### Accounts
+
+Claude `session-owner` lines and Codex `creator_account_id` name the
+account per session; Antigravity's comes from its CLI log (see
+[data-sources.md](data-sources.md)). Usage with no recorded owner falls back
+to the machine's only login for that tool, if it has exactly one.
+
+### The session tree
+
+Usage rolls up `account → project → session → child sessions`; each account
+with plan meter readings also gets a `misc` child, which is not part of any
+total. Children are Claude subagents (`…/subagents/agent-<id>.jsonl`),
+Codex threads spawned by `spawn_agent` (`parent_thread_id`), and
+continuations (compaction, resume, fork).
+
+A child session counts toward the project of its **root** session, even if
+it worked in another directory, so `usage`, `projects` and `tree` always
+agree. Each store derives the root itself (`sessions.root_session_id`; not
+synced). Allocations hang on nodes of this tree.
+
+### Launches and tags
+
+So any launcher can place its sessions without integrating with tracti,
+each session start is captured as a **launch**. `tracti hooks install` adds
+a `SessionStart` hook to Claude Code and Codex, `<abs path>/tracti hook
+session-start --tool …` (absolute, since agents started from GUIs may lack
+`~/.cargo/bin` on `PATH`), appended after other hooks because Codex keys
+hook trust by position. Edits keep other keys in order, back the file up
+and write atomically.
+
+The hook reads the tool's stdin JSON (`session_id`, `source`, `cwd`),
+`TRACTI_TAG` (tags, hierarchical by `/`) and the program names of up to 8
+parent processes (never command lines or environments), and appends one
+`SessionLaunch` line to the **launch spool** `launches.jsonl` next to the
+database with a single `O_APPEND` write. It never opens the database for
+writing, so a scan or an old database cannot fail a session start. Scans
+read the spool incrementally (byte offset and inode in `meta`); launches
+are keyed by `(provider, session_id, started_at)` and sync like usage.
+
+**Usage at time t of session S belongs to the launch in effect**: S's
+latest launch at or before t, else S's earliest launch. A session without
+launches of its own (a subagent, a continuation, a session from before the
+hook) uses its root session's launch in effect at t. So resuming with other
+tags splits a session's usage instead of moving all of it. Queries join the
+launch in effect only when they group or filter by tag, so other queries
+cost what they did.
+
+**The over-allocation warning** is the only thing tracti shows inside the
+agents. The hook opens the database read-only (a schema mismatch skips the
+check) and runs `check` on the project and the account; anything at warn or
+over becomes one `{"systemMessage": "…"}` on stdout, which both tools show
+to the user, not the model. It prints nothing else, ever (plain stdout
+becomes model context), and gives up after 1.5 s.
+
+## Plan meters
+
+A meter is one (provider, account, window length, scope). The scope is
+empty for the plan-wide window, `model:<name>` for a model-scoped limit,
+`group:<name>` for a group of models with limits of its own (Antigravity),
+and `surface:<key>` for an app's share of the window (Claude's
+`seven_day_breakdown`). Surface scopes are shares, not limits: forecasts and
+checks skip them.
+
+Readings come from Codex logs (`codex_log`), the providers' usage
+endpoints (`claude_oauth_usage`, `codex_api`) polled with the login each
+tool already has, and `agy usage --json` (`agy_usage`); details in
+[data-sources.md](data-sources.md). Tokens are never refreshed, logged or
+stored: refreshing would rotate them and log the tool out. Any machine
+holding a login polls it, but only when the account's newest reading (any
+machine, any source) is older than `[meters] min_interval_secs` (300);
+since pulls run before polls, one machine's poll suppresses the others'.
+Failures back off in the local `meter_polls` table, with fixed error codes
+that can never quote a header.
+
+**History and forecasts.** Readings of one meter are grouped into *window
+instances* by reset time: resets within 2 minutes are the same instance
+(providers jitter), and a window re-anchored early is marked
+`superseded_at`. An idle window (0% with a reset a full window away, moving
+on every poll) is read as not started: no reset time, no instance
+(`tracti_model::effective_reset_ms`). A forecast uses only the instance
+holding the latest reading. Pace = used / (100 × elapsed fraction), omitted
+before 1% (≥ 5 min) of the window. The burn rate is the change over the
+last fifth of the window (1–24 h), since readings are a step function; with
+too little change it falls back to the window average. Projections
+extrapolate to the reset; a window at 100% reports when it first got there.
+A meter whose window has reset is `stale`: no pace or projection.
+
+**Resets.** `resets` lists each meter's next reset (`scheduled`, `passed`
+or `not_started`) and *unscheduled* resets: a used instance followed by one
+starting at least 10 minutes before its reset time. Drops inside one
+instance are not resets (concurrent Codex sessions interleave snapshots).
+The search starts 8 days before the range, so a weekly window is seen whole.
+
+## Misc
+
+The factor (plan points per USD of API-equivalent cost) is learned per
+account and window length. Within a window, each stretch over which the
+meter rises 5 points (2 for 0.1% readings) is compared with that account's
+local cost on every machine over the same stretch. Untracked usage only
+adds to the meter, so the factor is a low quantile of these ratios: the
+25th percentile on the plan-wide meter, or the median on Claude's
+`surface:claude_code` share when reported. Samples pool over past windows of
+the same plan (4 weeks back, 8 for weekly windows), weighted by recency
+(14-day half-life); at least 3 stretches and $0.50 of local cost are needed.
+Misc is `used − factor × local cost` as of the latest reading, with a band
+from the factor's spread and a confidence.
+
+**Misc over a range** (the tree's `misc:` nodes) uses the account's weekly
+meter: its rise summed over the window instances the range touches, minus
+factor × local cost over the same stretches, never below 0, with an
+estimated $ = misc ÷ factor. The estimate lives in `TreeNode.plan` and is
+never added into totals: it is shown beside measured usage, not inside it.
+
+## Allocations and check
+
+Optional limits on accounts, projects, machines, sessions, providers, tags
+and misc nodes, per window (`five_hour`, `weekly`, `day`, `month`), in
+API-equivalent USD or in plan percent. Track-and-warn: nothing is blocked.
+They live in the database (not the config file), are edited through the API
+and sync with the latest edit winning.
+
+`check` evaluates a node's own allocations and those of every node whose
+usage contains it, nearest first: session → parent sessions → the tags of
+its current launch (each followed by the tags above it) → root session's
+project → account → machine → provider; project → each account it is used
+under → their providers; tag → tags above → accounts → providers; account →
+provider; misc → account → provider. `five_hour` and `weekly` follow a
+*reference account* (the node itself, else the account with most of its
+usage in the last window length): its current plan window, or a rolling
+window when there is no reading. `day`/`month` are the caller's local
+calendar periods. Used % is the meter itself for an account; for other
+nodes it is their cost × the misc factor, and a percent limit without a
+factor is `unknown`. Below 80% is ok, below 100% warn, else over. Local CLI
+read commands print one stderr line per allocation at warn or over.
+
+## Efficiency
+
+`efficiency` groups like `usage` (not by model: each row carries its model
+mix) and reports cache hit ratio, cache savings, subagent cost share and
+output/prompt ratio, from the stored costs so rows agree with `usage`. Cache
+savings are the cost at the uncached input rate minus the actual cost:
+negative when cache writes outweigh the reads.
+
+## Pricing
+
+`pricing/*.toml` holds list prices (USD per 1M tokens, with source and
+date) for uncached input, short- and long-retention cache writes, cache
+reads and output, plus long-context tiers chosen per request. Tables are
+compiled in; a user file can override them. Cost is stored per request and
+repriced when any table's fingerprint changes.
+
+- A cache rate the provider does not publish is omitted, never invented:
+  those tokens are metered at the model's input rate and the cost carries
+  `estimated: true`, which propagates through every sum
+  (`UsageRow.estimated_requests` counts them; the CLI prefixes `~`).
+- Requests for unknown models are counted but reported as unpriced.
+
+## Storage and migrations
+
+SQLite (WAL) at `~/.local/share/tracti/tracti.db` (`$TRACTI_DB` or
+`--db`), the same schema on every machine: its own rows plus those pulled
+from peers. The main tables: `usage_events` (one row per request, keyed;
+duplicates merge field-wise by maximum), `sessions`, `accounts`,
+`meter_readings` (a time series), `project_map` (per machine and
+directory), `files` (incremental cursors and parser context), `peers` (pull
+position), `allocations`, `session_launches`, and `meta` (revision counter,
+database id, machine name).
+
+Schema changes are new entries appended to `MIGRATIONS` in
+`tracti-store/src/schema.rs`; an applied migration is never edited.
+
+## Invariants
+
+- **Idempotent ingestion.** Every record has a stable key (Claude
+  `message.id` + `requestId`, Codex `response_id`, …), so `tracti scan
+  --full` or re-pulling a peer never double counts. Dedup changes need a test.
+- **Incremental parsers.** A parser consumes only complete lines from a
+  byte offset (or, for Antigravity's databases, from the first generation
+  still running) and carries state between passes in its per-file context.
+- **No prompt or response text, no tokens.** Metadata only; tests assert
+  secrets do not leak.
+- **Disjoint token buckets.** `input` is uncached input; cache reads,
+  cache writes and output are separate. Provider semantics (Codex's input
+  includes cached input) are normalized in the collector.
+- **UTC everywhere.** Timestamps are `chrono::DateTime<Utc>`, stored as
+  Unix ms; only bucketing and calendar periods use the caller's offset.

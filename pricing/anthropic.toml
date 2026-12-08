@@ -1,0 +1,105 @@
+# Anthropic API list prices, USD per 1M tokens (standard tier, first-party API).
+#
+# Source: Anthropic model and prompt-caching docs (claude-api reference, cached 2026-11-03);
+# Haiku 5.5 cache reads from https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-05).
+# Cache writes: 5-minute TTL = `cache_write_short`, 1-hour TTL = `cache_write_long`.
+# `match` entries are exact model ids; a trailing `*` matches a prefix.
+# A cache rate may be omitted when it is not published: those tokens are then
+# charged at the model's standard input rate and the cost is flagged as estimated.
+# Update this file when prices change; `tracti` reprices stored usage automatically.
+
+[meta]
+provider = "claude"
+as_of = "2026-11-03"
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+web_search_per_1k = 10.0
+
+[[model]]
+match = ["claude-fable-5-2", "claude-mythos-5-2"]
+input = 8.0
+cache_write_short = 10.0
+cache_write_long = 16.0
+cache_read = 0.20
+output = 40.0
+
+[[model]]
+match = ["claude-fable-5-1", "claude-mythos-5-1"]
+input = 10.0
+cache_write_short = 12.5
+cache_write_long = 20.0
+cache_read = 0.25
+output = 50.0
+
+[[model]]
+match = ["claude-fable-5", "claude-mythos-5"]
+input = 10.0
+cache_write_short = 12.5
+cache_write_long = 20.0
+cache_read = 1.0
+output = 50.0
+
+[[model]]
+match = ["claude-opus-5-5"]
+input = 4.0
+cache_write_short = 5.0
+cache_write_long = 8.0
+cache_read = 0.20
+output = 20.0
+
+[[model]]
+match = ["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5*"]
+input = 5.0
+cache_write_short = 6.25
+cache_write_long = 10.0
+cache_read = 0.50
+output = 25.0
+
+[[model]]
+match = ["claude-sonnet-5-5"]
+input = 2.0
+cache_write_short = 2.5
+cache_write_long = 4.0
+cache_read = 0.10
+output = 10.0
+
+[[model]]
+match = ["claude-sonnet-5"]
+input = 2.0
+cache_write_short = 2.5
+cache_write_long = 4.0
+cache_read = 0.20
+output = 10.0
+
+[[model]]
+match = ["claude-sonnet-4-6", "claude-sonnet-4-5*", "claude-sonnet-4-*"]
+input = 3.0
+cache_write_short = 3.75
+cache_write_long = 6.0
+cache_read = 0.30
+output = 15.0
+
+# Haiku 5.5: prompts above 100K tokens (cache reads and writes included) are
+# billed at the higher rate. Cache reads ("cache hits and refreshes") per the
+# pricing page, checked 2026-12-05.
+[[model]]
+match = ["claude-haiku-5-5"]
+input = 0.10
+cache_write_short = 0.125
+cache_write_long = 0.20
+cache_read = 0.01
+output = 0.50
+[model.long_context]
+above_prompt_tokens = 100000
+input = 0.50
+cache_write_short = 0.625
+cache_write_long = 1.0
+cache_read = 0.05
+output = 2.50
+
+[[model]]
+match = ["claude-haiku-4-5*"]
+input = 1.0
+cache_write_short = 1.25
+cache_write_long = 2.0
+cache_read = 0.10
+output = 5.0

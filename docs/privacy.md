@@ -1,0 +1,86 @@
+# Privacy
+
+`tracti` reads the logs your agents already write, and keeps only the
+metadata needed to count and attribute usage. Everything stays on your
+machines; the only network calls are the plan-usage polls described below
+and the SSH pulls between your own machines.
+
+## What is stored
+
+Per request and session: token counts, ids (request, session, account),
+timestamps, models, the working directory and its project (git remote) and
+branch, and session titles. Session titles (Claude's AI titles, Codex
+thread names) are derived from prompts; set `privacy.session_titles = false`
+in the config to keep only ids.
+
+Per account: its id and the plan name. Antigravity's account is a hash of
+the signed-in Google login (`g-…`); the email itself is never stored.
+
+Plan-meter readings: the percentage used and the reset time of each
+window.
+
+## What is never stored
+
+- **Prompts and responses.** Collectors extract metadata only and never
+  read message text into the database.
+- **Auth tokens.** `tracti` reads the tools' logins only to call their
+  usage endpoints. It never copies, logs, refreshes or stores them.
+
+The test suite checks that secrets in synthetic logs and credentials do not
+reach the database.
+
+## Plan-usage polling
+
+By default, read commands, the TUI and the desktop app poll the providers'
+plan-usage endpoints with the logins the tools already have, when the
+newest reading of an account (from any of your machines) is more than
+5 minutes old:
+
+| Provider | What is called | Login used |
+|---|---|---|
+| Claude | `GET https://api.anthropic.com/api/oauth/usage` | Claude Code's OAuth login (`~/.claude/.credentials.json`) |
+| Codex | `GET https://chatgpt.com/backend-api/wham/usage` | The Codex CLI's ChatGPT login (`~/.codex/auth.json`) |
+| Antigravity | runs `agy usage --json` locally | `agy`'s own login; no prompt is sent |
+
+These calls are read-only. A login that is missing or expired is skipped;
+`tracti` never refreshes it. On macOS Claude Code keeps its login in the
+Keychain, which `tracti` does not read, so Claude is polled from Linux
+machines only.
+
+To turn polling off:
+
+- for one command: `--no-poll`;
+- for good, per provider, in `~/.config/tracti/config.toml`:
+
+  ```toml
+  [meters]
+  claude = false
+  codex = false
+  antigravity = false
+  # min_interval_secs = 300   # or poll less often
+  ```
+
+Without readings, plan meters, forecasts, misc estimates and `--percent`
+allocations have nothing to work from; usage and costs from the logs are
+unaffected.
+
+## The session-start hook
+
+The optional hook (see [agents.md](agents.md#hooks-who-launched-a-session))
+reads only `session_id`, `source`, `cwd`, `transcript_path` and
+`hook_event_name` from the JSON the tool sends, and stores only the first
+two (the working directory is used for the allocation check, not stored).
+From the environment it reads only a few named variables, such as
+`TRACTI_TAG`, never the whole environment. Of other processes it
+reads only program names (`comm`), never their command lines or
+environments, which can contain prompts. The spool file it writes,
+`launches.jsonl`, is created private (`0600`).
+
+## Between machines
+
+Pulls run `tracti sync export` on your peers over your own SSH
+connections; only metadata travels (accounts, usage
+rows, session details, directory-to-project mappings, launches, plan-meter
+readings and allocations). `tracti serve` is off unless you run it, and admits
+only callers on the same machine or nodes owned by your Tailscale login
+(see [multi-machine.md](multi-machine.md#tracti-serve)).

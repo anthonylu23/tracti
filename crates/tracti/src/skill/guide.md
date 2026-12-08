@@ -1,0 +1,82 @@
+# Using tracti from an agent
+
+`tracti` tracks Claude Code, Codex and Antigravity usage across the user's
+machines: tokens, API-equivalent cost, plan windows (5-hour / weekly),
+forecasts and optional allocations. Answer questions about usage, cost,
+plan limits and budgets by running `tracti` commands. This guide matches the
+installed `tracti` version.
+
+## Rules
+
+- Add `--json` when you need to read numbers; the output is the API
+  response unchanged (types: `tracti schema`). Show the user the plain-text
+  output, or a summary of it.
+- Every command below only reads, except `tracti alloc set` and `tracti alloc rm`,
+  which change allocations on every machine. Ask the user before running
+  them, and say exactly what you will set.
+- Reads bring data up to date first (scan local logs, pull other machines,
+  poll plan meters when stale); that can take a few seconds. Add
+  `--no-pull` (or `--no-scan`, `--no-poll`) when the answer may be a
+  little stale.
+- Do not run `tracti tui`, `tracti serve`, `tracti pull` in a loop, `tracti hooks …`,
+  `tracti skill install|uninstall` or `tracti sync …`: they are interactive,
+  long-running or change the user's setup.
+- Costs are API-equivalent list prices, not what a subscription bills.
+  Say "API-equivalent" when you quote them.
+
+## Time ranges
+
+Most reads take `--since 30m|24h|7d|2w|today|all` (default 7d), or
+`--from YYYY-MM-DD [--to YYYY-MM-DD]` (local dates, `--to` exclusive).
+
+## Node ids
+
+Filters, `check` and allocations name nodes by typed id:
+
+| Node | Id |
+|---|---|
+| account | `acct:<provider>:<id>` |
+| project | `proj:github.com/owner/repo`, `proj:local:/path`, `proj:unassigned` |
+| machine | `machine:<name>` |
+| session | `sess:<provider>:<id>` |
+| provider | `provider:claude`, `provider:codex`, `provider:antigravity` |
+| model | `model:<id>` |
+| tag | `tag:<t>` (also matches tags below it: `tag:team` ⊇ `team/lane-3`) |
+| misc estimate | `misc:<provider>:<account>` (tree, check and allocations only) |
+
+Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json`, …).
+
+## Questions and commands
+
+| Question | Command |
+|---|---|
+| How much did I use, where? | `tracti usage --since 7d -b provider,project` |
+| …by model / machine / session / tag / branch | `tracti usage -b model` (any of `provider, account, machine, project, session, model, branch, tag`, comma separated) |
+| …for one project or provider | `tracti usage -f proj:github.com/me/repo -b model` (`-f` repeatable) |
+| …over time | `tracti usage --since 2w --bucket day` |
+| Biggest sessions, with subagents rolled in | `tracti sessions --since 24h` |
+| One session and its subagents | `tracti session sess:claude:<id>` |
+| Account → project → session tree | `tracti tree --since 7d` |
+| Projects | `tracti projects` (directories not mapped to a project: `tracti projects --unresolved`) |
+| Logins and plans | `tracti accounts` |
+| How close am I to my plan limits? | `tracti meters` |
+| When does each window reset? Any bonus (early) resets? | `tracti resets [--since 30d]` |
+| Will I run out before the reset? | `tracti forecast` |
+| Meter history | `tracti meters --history [--provider claude] --since 2d` |
+| Plan use not explained by local logs (chat, cloud, other machines) | `tracti misc` |
+| Cache hit ratio, savings, subagent share, model mix | `tracti efficiency --since 7d` |
+| Is a project/tag/session over its allocation? | `tracti check <node>` |
+| Allocations | `tracti alloc list` |
+| Set an allocation (ask first) | `tracti alloc set <node> weekly --percent 20` or `--usd 50` (windows: `five_hour`, `weekly`, `day`, `month`) |
+| Remove an allocation (ask first) | `tracti alloc rm <node> weekly` |
+| Is the data fresh? Which machines report? | `tracti status`, `tracti machines` |
+| Prices in use | `tracti pricing` |
+
+## Notes
+
+- Grouping by tag counts a request under each of its tags, so tag rows can
+  add up to more than the total; the total row is correct.
+- Antigravity's account is a hash of its Google login (`g-…`). Its plan
+  meters are the Gemini models' windows (`5 hours`, `weekly`) and the
+  Claude and GPT models' (`5 hours 3p`, `weekly 3p`).
+- A misc node is an estimate beside measured usage, never part of totals.

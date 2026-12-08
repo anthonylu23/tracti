@@ -1,0 +1,32 @@
+[package]
+name = "tracti-desktop"
+description = "tracti's desktop app: plan meters, usage and allocations in a window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+rune = { workspace = true }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+tracti-client = { path = "../../crates/tracti-client" }
+tracti-engine = { path = "../../crates/tracti-engine" }
+tracti-model = { path = "../../crates/tracti-model" }
+tracti-sync = { path = "../../crates/tracti-sync" }
+tracti-view = { path = "../../crates/tracti-view" }
+
+[features]
+# Headless flags (--snap, --tree, --script) in release builds too.
+tooling = ["rune/tooling"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tracti-collect = { path = "../../crates/tracti-collect" }

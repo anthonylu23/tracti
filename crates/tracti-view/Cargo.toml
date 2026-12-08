@@ -1,0 +1,20 @@
+[package]
+name = "tracti-view"
+description = "Presentation shared by tracti's TUI and desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+tracti-model = { version = "0.1.0", path = "../tracti-model" }
