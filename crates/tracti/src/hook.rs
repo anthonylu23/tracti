@@ -4,7 +4,9 @@
 //! It records who launched the session and where, as one
 //! [`SessionLaunch`] JSON line appended to the launch spool next to the
 //! database (`tracti scan` ingests it); it never opens the database for
-//! writing. Then, if the session's project or account is at or over an
+//! writing. When the session starts inside a git repository, the line also
+//! carries the working directory and the repository's root, so a worktree
+//! deleted before the next scan still maps to its project. Then, if the session's project or account is at or over an
 //! allocation, it prints one `{"systemMessage": …}` object, which both
 //! tools show to the user only. It never prints anything else on stdout:
 //! plain stdout of a `SessionStart` hook becomes model context.
@@ -13,8 +15,9 @@
 //! silence (one line on stderr with `TRACTI_DEBUG` set).
 //!
 //! Privacy: from the hook's stdin only `session_id`, `source`, `cwd`,
-//! `hook_event_name` and `transcript_path` are read, and only `session_id`
-//! and `source` are stored. From the environment only `TRACTI_TAG` and
+//! `hook_event_name` and `transcript_path` are read, and only `session_id`,
+//! `source` and (inside a repository) `cwd` are stored, `cwd` with its
+//! repository root: paths every session row already has. From the environment only `TRACTI_TAG` and
 //! `REX_BLOCK`. Of other processes only program names (`comm`), never
 //! command lines or environments.
 
@@ -128,12 +131,22 @@ fn session_start(cli: &Cli, tool: Option<&str>) -> Result<Option<String>> {
         Some(p) => p.clone(),
         None => tracti_engine::config::default_db_path().context("no data directory")?,
     };
-    append_spool(&tracti_engine::config::launch_spool_path(&db), &launch)?;
+    let cwd = input.cwd.filter(|c| !c.is_empty());
+    let repo_root = cwd
+        .as_deref()
+        .and_then(|c| tracti_collect::project::repo_root(Path::new(c)))
+        .map(|r| r.display().to_string());
+    let line = tracti_engine::spool::SpoolLine {
+        launch,
+        cwd: repo_root.as_ref().and(cwd.clone()),
+        repo_root,
+    };
+    append_spool(&tracti_engine::config::launch_spool_path(&db), &line)?;
     if std::env::var_os("TRACTI_DEBUG").is_some_and(|v| !v.is_empty()) {
         eprintln!("tracti hook: launch recorded in {:?}", started.elapsed());
     }
 
-    let Some(cwd) = input.cwd.filter(|c| !c.is_empty()) else {
+    let Some(cwd) = cwd else {
         return Ok(None);
     };
     let opts = EngineOptions {
@@ -173,7 +186,7 @@ fn provider(tool: Option<&str>, transcript: Option<&str>) -> Provider {
 
 /// Append one line with one `write` on an `O_APPEND` file, so lines of
 /// concurrent hooks never interleave.
-fn append_spool(path: &Path, launch: &SessionLaunch) -> Result<()> {
+fn append_spool(path: &Path, launch: &tracti_engine::spool::SpoolLine) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }

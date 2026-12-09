@@ -22,6 +22,8 @@ const CARD_MIN_W: f32 = 340.0;
 /// Narrowest share panel.
 const SHARE_MIN_W: f32 = 340.0;
 const RECENT_MAX: usize = 5;
+/// The recent list shows machines from this width.
+const RECENT_MACHINE_FROM: f32 = 560.0;
 const CHART_H: f32 = 132.0;
 const MAX_ALERTS: usize = 3;
 
@@ -621,6 +623,9 @@ fn share_panel(p: Paint, title: &'static str, rows: &[Share], w: f32, go: Option
 
 // --------------------------------------------------------------- recent
 
+/// The latest sessions: live dot, age, provider, project, machine, title,
+/// cost (the order of every session list). Provider and machine show when
+/// the list has more than one; the machine goes first when narrow.
 fn recent(s: &State, c: Ctx, o: &OverviewData) -> El {
     let p = c.p;
     let now = Utc::now();
@@ -628,7 +633,17 @@ fn recent(s: &State, c: Ctx, o: &OverviewData) -> El {
         .key("recent")
         .gap(4.0)
         .child(section(p, "Recent sessions", None).mb(6.0));
-    for (i, sess) in o.recent.iter().take(RECENT_MAX).enumerate() {
+    let shown = &o.recent[..o.recent.len().min(RECENT_MAX)];
+    let distinct = |f: &dyn Fn(&tracti_model::Session) -> String| {
+        shown
+            .iter()
+            .map(f)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let show_provider = distinct(&|x| x.provider.to_string()) > 1;
+    let show_machine = distinct(&|x| x.machine.clone()) > 1 && c.width >= RECENT_MACHINE_FROM;
+    for (i, sess) in shown.iter().enumerate() {
         let live = sess
             .last_at
             .is_some_and(|t| (now - t).num_minutes() < crate::ui::sessions::LIVE_MINUTES);
@@ -641,32 +656,50 @@ fn recent(s: &State, c: Ctx, o: &OverviewData) -> El {
             .as_deref()
             .map(|id| s.project_name(id))
             .unwrap_or_else(|| "no project".into());
+        // A directory outside any repository (or no project) is muted.
+        let quiet = sess.project_id.is_none() || fmt::is_path_name(&project);
         let (provider, id) = (sess.provider, sess.session_id.clone());
+        let mut cells = vec![
+            dot(if live { p.accent } else { Color::TRANSPARENT }),
+            text(fmt::ago_short(sess.last_at, now))
+                .font(theme::SMALL_NUM)
+                .color(p.faint)
+                .w(36.0),
+        ];
+        if show_provider {
+            cells.push(
+                text(sess.provider.short())
+                    .font(theme::BODY)
+                    .color(p.provider(sess.provider))
+                    .w(56.0),
+            );
+        }
+        cells.push(
+            text(fmt::trunc_project(&project, 16))
+                .font(theme::BODY)
+                .color(if quiet { p.muted } else { p.text })
+                .w(150.0)
+                .truncate(),
+        );
+        if show_machine {
+            cells.push(
+                text(fmt::short_machine(&sess.machine))
+                    .font(theme::BODY)
+                    .color(p.muted)
+                    .w(104.0)
+                    .truncate(),
+            );
+        }
+        cells.push(widgets::cell(title, p.muted).grow(1.0));
+        cells.push(num_strong(fmt::cost(&sess.cost), widgets::W_COST, p.text));
         out = out.child(
-            widgets::table_row(
-                p,
-                format!("recent-{i}"),
-                false,
-                vec![
-                    dot(if live { p.accent } else { Color::TRANSPARENT }),
-                    text(fmt::ago_short(sess.last_at, now))
-                        .font(theme::SMALL_NUM)
-                        .color(p.faint)
-                        .w(36.0),
-                    text(project)
-                        .font(theme::BODY)
-                        .color(p.muted)
-                        .w(150.0)
-                        .truncate(),
-                    widgets::cell(title, p.text).grow(1.0),
-                    num_strong(fmt::cost(&sess.cost), widgets::W_COST, p.text),
-                ],
-            )
-            .on_press(move |s: &mut State| {
-                s.flat = true;
-                s.select_session(provider, id.clone());
-                s.set_view(View::Sessions);
-            }),
+            widgets::table_row(p, format!("recent-{i}"), false, cells).on_press(
+                move |s: &mut State| {
+                    s.flat = true;
+                    s.select_session(provider, id.clone());
+                    s.set_view(View::Sessions);
+                },
+            ),
         );
     }
     out

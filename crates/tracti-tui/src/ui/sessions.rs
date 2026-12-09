@@ -50,8 +50,10 @@ const LAST_W: u16 = 6;
 /// Optional columns show while the title keeps this many cells.
 const TITLE_COMFORT: u16 = 32;
 const TITLE_MIN: u16 = 16;
-/// Project names are truncated to no fewer cells than this.
-const PROJECT_MIN: u16 = 18;
+/// Project names are truncated to no fewer cells than this…
+const PROJECT_MIN: u16 = 14;
+/// …and take no more than this (a long directory path keeps its end).
+const PROJECT_MAX: u16 = 28;
 
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let area = super::view_switch(f, area, app);
@@ -78,12 +80,19 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         }
     };
     let w = table_a.width;
-    // last, title (takes the room left), project, [machine], [models],
-    // usage. Machine (with several) then models show while they fit
-    // beside a title of a comfortable width.
-    let machines: std::collections::BTreeSet<&str> =
-        list.iter().map(|s| s.machine.as_str()).collect();
+    // last, [provider], project, [machine], title (takes the room left),
+    // [models], usage: the order of every session list. Provider and
+    // machine show when the list has more than one; machine then models
+    // show while they fit beside a title of a comfortable width.
+    let distinct = |f: &dyn Fn(&Session) -> String| {
+        list.iter()
+            .map(f)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
     let max_of = |f: &dyn Fn(&Session) -> u16| list.iter().map(f).max().unwrap_or(0);
+    let show_provider = distinct(&|s| s.provider.to_string()) > 1;
+    let many_machines = distinct(&|s| s.machine.clone()) > 1;
     let title_want = max_of(&|s| {
         let arrow = s.kind != SessionKind::Main && !session_title(s).is_empty();
         widgets::cells(&title_text(s)) + 2 * u16::from(arrow)
@@ -92,22 +101,25 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let project_want = max_of(&|s| {
         widgets::cells(&app.project_name(s.project_id.as_deref().unwrap_or("unassigned")))
     })
-    .max(7);
-    let machine_want = max_of(&|s| widgets::cells(&s.machine)).max(7);
+    .clamp(7, PROJECT_MAX);
+    // As wide as its header when there is room.
+    let provider_want = max_of(&|s| widgets::cells(s.provider.short())).max(8);
+    let machine_want = max_of(&|s| widgets::cells(fmt::short_machine(&s.machine))).max(7);
     let models_want = max_of(&|s| widgets::cells(&models_text(&s.models))).max(6);
     let usage = widgets::UsageCols::new(w, false);
     // An optional column is tested at its least width, beside the rest at
     // full width.
     let layout = |title: Col, machine: Option<bool>, models: Option<bool>| {
-        let mut c = vec![
-            Col::fixed(LAST_W),
-            title,
-            Col::text(project_want, PROJECT_MIN),
-        ];
+        let mut c = vec![Col::fixed(LAST_W)];
+        if show_provider {
+            c.push(Col::text(provider_want, 2));
+        }
+        c.push(Col::text(project_want, PROJECT_MIN));
         let at = |c: Col, min: bool| if min { c.at_min() } else { c };
         if let Some(min) = machine {
             c.push(at(Col::text(machine_want, 8), min));
         }
+        c.push(title);
         if let Some(min) = models {
             c.push(at(Col::text(models_want, 12), min));
         }
@@ -115,7 +127,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         c
     };
     let comfy = Col::fill(title_want.min(TITLE_COMFORT), TITLE_COMFORT);
-    let show_machine = machines.len() > 1 && widgets::fits(w, &layout(comfy, Some(true), None));
+    let show_machine = many_machines && widgets::fits(w, &layout(comfy, Some(true), None));
     let show_models = widgets::fits(w, &layout(comfy, show_machine.then_some(false), Some(true)));
     let ws = widgets::fit_cols(
         w,
@@ -134,14 +146,17 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             show_models.then_some(false),
         ),
     );
-    let title_w = ws[1] as usize;
-    let proj_w = ws[2] as usize;
-    let machine_w = if show_machine { ws[3] as usize } else { 0 };
-    let models_w = if show_models {
-        ws[3 + usize::from(show_machine)] as usize
-    } else {
-        0
+    let mut i = 1;
+    let mut next = || {
+        let w = ws[i] as usize;
+        i += 1;
+        w
     };
+    let provider_w = if show_provider { next() } else { 0 };
+    let proj_w = next();
+    let machine_w = if show_machine { next() } else { 0 };
+    let title_w = next();
+    let models_w = if show_models { next() } else { 0 };
     let rows: Vec<Row> = list
         .iter()
         .map(|s| {
@@ -162,17 +177,32 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
                     Span::raw(fmt::trunc(&title, title_w.saturating_sub(2))),
                 ]))
             };
-            let mut cells = vec![
-                Cell::from(last),
-                title_cell,
-                left_styled(fmt::trunc(&project, proj_w), theme::text()),
-            ];
+            let mut cells = vec![Cell::from(last)];
+            if show_provider {
+                let label = if provider_w >= s.provider.short().len() {
+                    s.provider.short()
+                } else {
+                    s.provider.abbr()
+                };
+                cells.push(left_styled(label.to_string(), theme::provider(s.provider)));
+            }
+            // A directory outside any repository (or no project) is muted.
+            let project_style = if s.project_id.is_none() || fmt::is_path_name(&project) {
+                theme::muted()
+            } else {
+                theme::text()
+            };
+            cells.push(left_styled(
+                fmt::trunc_project(&project, proj_w),
+                project_style,
+            ));
             if show_machine {
                 cells.push(left_styled(
-                    fmt::trunc(&s.machine, machine_w),
+                    fmt::trunc(fmt::short_machine(&s.machine), machine_w),
                     theme::muted(),
                 ));
             }
+            cells.push(title_cell);
             if show_models {
                 cells.push(left_styled(
                     fmt::trunc(&models_text(&s.models), models_w),
@@ -185,10 +215,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
     let empty = rows.is_empty();
     let widths = widgets::lengths(&ws);
-    let mut hdr = vec![("last", false), ("session", false), ("project", false)];
+    let mut hdr = vec![("last", false)];
+    if show_provider {
+        hdr.push(("provider", false));
+    }
+    hdr.push(("project", false));
     if show_machine {
         hdr.push(("machine", false));
     }
+    hdr.push(("session", false));
     if show_models {
         hdr.push(("models", false));
     }

@@ -123,12 +123,19 @@ impl Engine {
                 tx.insert_meter(m, machine)?;
             }
             for m in &batch.mappings {
-                let rule = resolver.resolve_rule(&m.cwd);
-                let effective = match &rule {
-                    Some(r) => (r.project.as_ref(), r.method),
-                    None => (m.project.as_ref(), m.method),
-                };
-                tx.set_mapping(machine, &m.cwd, (m.project.as_ref(), m.method), effective)?;
+                let effective = crate::effective_mapping(
+                    resolver,
+                    machine,
+                    &m.cwd,
+                    m.project.as_ref(),
+                    m.method,
+                );
+                tx.set_mapping(
+                    machine,
+                    &m.cwd,
+                    (m.project.as_ref(), m.method),
+                    (effective.0.as_ref(), effective.1),
+                )?;
             }
             if !batch.mappings.is_empty() {
                 tx.prune_projects()?;

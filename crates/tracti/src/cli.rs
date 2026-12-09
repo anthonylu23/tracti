@@ -135,7 +135,8 @@ pub enum Command {
     },
     /// Projects by usage.
     Projects {
-        /// List working directories that did not resolve to a project instead.
+        /// List working directories outside any repository instead (each
+        /// is its own `dir:` project until a `[[rules]]` entry maps it).
         #[arg(long)]
         unresolved: bool,
         #[command(flatten)]

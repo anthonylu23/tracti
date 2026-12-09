@@ -235,7 +235,11 @@ the provider legend beside the stacked daily-tokens chart (legend above it
 when they do not fit side by side). Then share panels: projects, machines
 (both with misc) and models, three a row from 120 cells, two from 72,
 else stacked. Recent sessions last, as many as the room left holds (up to
-ten). Each section shows while it fits, in that order.
+ten), one aligned line each: live dot, age, provider (in its color),
+project, machine, title (muted), cost. Provider and machine show only when
+the list has more than one; when narrow the title shrinks first, then the
+machine goes, then the provider shortens to two letters (`cl`, `cx`, `ag`).
+Each section shows while it fits, in that order.
 
 **Sessions.** Two views of the same sessions, switched with `v` and
 remembered: a `VIEW  tree  flat` line on top, the current view reversed
@@ -250,14 +254,22 @@ allocations exist). A misc node without an estimate is not listed
 (unless it has an allocation). Below: the selected node's
 allocations as bars, then the edit form or delete prompt.
 
-*Flat.* Every session in range, latest first. Title first (untitled: provider and a short id, muted), then
-project, machine (only with several), models (wide), tokens, cost. Detail beside
+*Flat.* Every session in range, latest first, in the order of every
+session list: last, provider (only with several), project, machine (only
+with several, while it fits), title (takes the room left; untitled:
+provider and a short id, muted), models (wide), tokens, cost. Detail beside
 (≥140 cells; the list keeps 55%) or below: title, where, models, active, cost and tokens with
 their breakdown muted, cache, launches, children.
 
 **Projects.** Share bar per project, machines, last, sessions, tokens,
-cost (`no project` muted); a warn line for directories matching no
-project (their cost is the `no project` row's), right under the table.
+cost. Directories outside any repository (and `no project`) are muted,
+their paths shortened from the middle (`~/…/RDS/HW3`); a note under the
+table counts them (`tracti projects --unresolved`).
+
+Project names everywhere: a repository's name; a name several projects
+share gains its owner (`me/app`) or machine (`~ (laptop)`). Machine names
+in narrow columns drop the owner of macOS's default hostnames
+(`janes-macbook-pro-2` → `macbook-pro-2`).
 
 **Models.** Share bar per model, `via` (the provider it ran through, its
 dot in the provider color; `2 providers` muted when several, each then on

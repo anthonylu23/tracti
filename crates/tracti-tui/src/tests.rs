@@ -1107,7 +1107,7 @@ fn overview_renders_header_costs_chart_and_gauges() {
     assert_has(alpha, "testbox"); // machines beside projects
     assert_has(alpha, "claude-opus-5-5"); // models beside machines
     assert_has(&s, "RECENT  1 live");
-    assert_has(&s, "alpha · Refactor parser");
+    assert_has(&s, "claude  alpha  testbox  Refactor parser");
     // Narrower: models move under projects.
     let s = render(&mut app, 100, 36);
     let heads = s.lines().find(|l| l.contains("PROJECTS")).expect("panels");
@@ -1375,7 +1375,7 @@ fn projects_render_with_unresolved_hint() {
         assert_has(&s, "$1,201");
         assert_has(
             &s,
-            "▲ 1 directory matched no project   tracti projects --unresolved",
+            "· 1 directory outside any repository   tracti projects --unresolved",
         );
     }
     assert_has(&render(&mut app, 160, 40), "sessions");
@@ -2021,6 +2021,23 @@ fn projects_enter_explores_by_session() {
 
 /// One Sessions tab: the tree by default, `v` flips to the flat list and
 /// back, each loading its own data and keeping its own keys.
+#[test]
+fn flat_sessions_show_provider_project_machine_then_title() {
+    let (mut app, fake) = loaded();
+    ch(&mut app, &fake, '2');
+    ch(&mut app, &fake, 'v');
+    let s = render(&mut app, 140, 30);
+    // Two providers and two machines in the list: both columns, in the
+    // order every session list uses.
+    let hdr = s.lines().find(|l| l.contains("provider")).expect("header");
+    let at = |w: &str| hdr.find(w).unwrap_or_else(|| panic!("{w} in {hdr}"));
+    assert!(at("last") < at("provider"));
+    assert!(at("provider") < at("project"));
+    assert!(at("project") < at("machine"));
+    assert!(at("machine") < at("session"));
+    assert_has(&s, "claude    alpha    testbox  Refactor parser");
+}
+
 #[test]
 fn sessions_tab_switches_between_tree_and_flat() {
     let (mut app, fake) = loaded();
@@ -3141,7 +3158,7 @@ fn the_chart_spans_its_area() {
 fn notes_and_totals_follow_their_table() {
     let (mut app, fake) = loaded();
     for (tab, row, after) in [
-        ('3', " beta ", "matched no project"),
+        ('3', " beta ", "outside any repository"),
         ('6', " codex ", "TOTAL"),
     ] {
         ch(&mut app, &fake, tab);

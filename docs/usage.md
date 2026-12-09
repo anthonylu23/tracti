@@ -20,7 +20,7 @@ tracti sessions --live                        # active in the last 10 minutes
 tracti session sess:claude:<id>               # one session in detail
 tracti tree --depth 3                         # account → project → session (→ subagents), + misc
 tracti projects                               # projects by usage
-tracti projects --unresolved                  # directories not yet mapped to a project
+tracti projects --unresolved                  # directories outside any git repository
 tracti accounts                               # logins and detected plans
 tracti meters                                 # plan windows: latest readings
 tracti meters --refresh                       # poll the usage endpoints now
@@ -57,7 +57,7 @@ typed id:
 | Node | Id |
 |---|---|
 | account | `acct:<provider>:<id>` |
-| project | `proj:github.com/owner/repo`, `proj:local:/path`, `proj:unassigned` |
+| project | `proj:github.com/owner/repo`, `proj:local:<machine>:/path` (a repo without a remote), `proj:dir:<machine>:/path` (a directory outside any repo), `proj:unassigned` |
 | machine | `machine:<name>` |
 | session | `sess:<provider>:<id>` |
 | provider | `provider:claude`, `provider:codex`, `provider:antigravity` |
@@ -77,7 +77,7 @@ Ids appear in `--json` output (`tracti projects --json`,
 all usage  $1,240  3.10B
 ├─ claude · Max 20x · 1a2b3c4d  $1,180  2.95B    95%  plan 42% wk
 │  ├─ app  $910.40  2.30B    77%
-│  ├─ no project  $190.12  410.2M    16%
+│  ├─ ~/scratch  $190.12  410.2M    16%
 │  ├─ website  $61.03  180.5M     5%
 │  ├─ … 2 more  $18.45
 │  └─ misc  unknown (no calibration)
@@ -93,11 +93,17 @@ account's local usage explains; `≈$` converts it back with the account's
 factor.
 
 Subagents and continuations count toward the project of the session that
-started them, everywhere (`usage`, `projects` and `tree` agree). Usage in a
-directory that is not a git repository and matches no rule reads
-`no project`; `tracti projects --unresolved` lists those directories, and
-`[[rules]]` in the config maps them (see
-[configuration.md](configuration.md)).
+started them, everywhere (`usage`, `projects` and `tree` agree).
+
+A project is a git repository, named after it: a session anywhere inside
+a repository (or in one of its worktrees) counts toward it, and the same
+repository on several machines is one project (by its `origin` remote). A
+directory outside any repository is its own project, shown as its path
+(`~/notes`; `~ (laptop)` where the same name appears on several machines),
+muted in the TUI and the app; `tracti projects --unresolved` lists those
+directories, and `[[rules]]` in the config map one into a repository's
+project (see [configuration.md](configuration.md)). `no project` is left
+for usage whose directory is unknown.
 
 ## Plans, forecasts, misc and allocations
 

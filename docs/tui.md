@@ -40,8 +40,10 @@ its data at once and never syncs.
   highlighted dimension, picked from a list.
 
 Every view other than the overview ends its rows with the same
-`sessions  tokens  cost` columns. Usage outside any project reads
-`no project`.
+`sessions  tokens  cost` columns. A directory outside any git repository
+is its own project, shown as its path and muted (a long path keeps its
+end: `~/…/RDS/HW3`). Session lists read last, provider, project, machine,
+title, cost; provider and machine show when the list has more than one.
 
 Colors are the terminal's own. Mouse capture is on for the chart: select
 text with shift-drag.

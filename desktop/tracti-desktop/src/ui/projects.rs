@@ -12,6 +12,9 @@ use tracti_view::fmt;
 use tracti_view::usage::share_pct;
 use tracti_view::worker::Slot;
 
+/// Characters a directory project's path keeps in the name column.
+const PATH_CHARS: usize = 40;
+
 pub fn view(s: &State, c: Ctx) -> El {
     let p = c.p;
     let now = Utc::now();
@@ -45,11 +48,13 @@ pub fn view(s: &State, c: Ctx) -> El {
         } else {
             0.0
         };
-        let quiet = x.project.id == "unassigned";
-        let name = if quiet {
+        // No project, or a directory outside any repository: muted, so
+        // repositories stand out. A long path keeps its end.
+        let quiet = x.project.id == "unassigned" || tracti_model::is_dir_project(&x.project.id);
+        let name = if x.project.id == "unassigned" {
             "no project".to_string()
         } else {
-            x.project.name.clone()
+            fmt::trunc_project(&x.project.name, PATH_CHARS)
         };
         let mut cells = vec![
             widgets::cell(name, if quiet { p.muted } else { p.text }).grow(1.0),
@@ -92,9 +97,10 @@ pub fn view(s: &State, c: Ctx) -> El {
         let sessions: u64 = d.unresolved.iter().map(|u| u.sessions).sum();
         let mut warn = col().gap(6.0).child(widgets::section(
             p,
-            "No project",
+            "Outside any repository",
             Some(format!(
-                "{} directories, {sessions} sessions: map them to projects in config.toml",
+                "{} directories, {sessions} sessions: each is its own project; \
+                 [[rules]] in config.toml map one into a repository's",
                 d.unresolved.len()
             )),
         ));

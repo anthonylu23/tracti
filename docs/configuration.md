@@ -27,10 +27,11 @@ The desktop app keeps its own preferences in `desktop.toml` beside
 
 ## `[[rules]]`: projects git can't resolve
 
-Usage is attributed to a project by the working directory's git remote.
-Directories git can't resolve (deleted worktrees, sandboxes, scratch
-directories) read `no project`; `tracti projects --unresolved` lists them.
-Rules map them:
+Usage is attributed to the git repository the working directory is in (by
+its remote). A directory outside any repository (a sandbox, a scratch
+directory, a worktree deleted before tracti saw it) is its own project,
+shown as its path; `tracti projects --unresolved` lists them. Rules map
+them into a repository's project, and apply to past usage too:
 
 ```toml
 [[rules]]

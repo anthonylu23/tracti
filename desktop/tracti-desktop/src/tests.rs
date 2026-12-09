@@ -39,6 +39,7 @@ fn state() -> (tempfile::TempDir, State) {
     let home = dir.path();
     let repo = home.join("code/repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(
         repo.join(".git/config"),
         "[remote \"origin\"]\n\turl = git@github.com:me/repo.git\n",

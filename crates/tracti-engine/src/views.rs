@@ -136,13 +136,23 @@ impl Engine {
         format!("{} {short}", s.provider)
     }
 
+    /// Every known project by id, with names that tell them apart
+    /// ([`tracti_model::disambiguate_names`]).
     fn project_names(&self) -> ApiResult<HashMap<String, Project>> {
-        Ok(self
-            .store
-            .projects()
-            .map_err(internal)?
+        let projects = self.store.projects().map_err(internal)?;
+        let mut names: BTreeMap<String, String> = projects
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        tracti_model::disambiguate_names(&mut names);
+        Ok(projects
             .into_iter()
-            .map(|p| (p.id.clone(), p))
+            .map(|mut p| {
+                if let Some(n) = names.remove(&p.id) {
+                    p.name = n;
+                }
+                (p.id.clone(), p)
+            })
             .collect())
     }
 }
@@ -476,7 +486,10 @@ impl TractiApi for Engine {
         let mut acc: BTreeMap<(String, String), UnresolvedDir> = BTreeMap::new();
         for (key, t) in &totals {
             let s = &set.by_key[key];
-            if s.project_id.is_some() {
+            if s.project_id
+                .as_deref()
+                .is_some_and(|id| !tracti_model::is_dir_project(id))
+            {
                 continue;
             }
             let cwd = s.cwd.clone().unwrap_or_else(|| "(unknown)".into());

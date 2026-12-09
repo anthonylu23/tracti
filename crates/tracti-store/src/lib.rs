@@ -72,6 +72,7 @@ pub(crate) fn parse_method(s: &str) -> ResolveMethod {
         "git" => ResolveMethod::Git,
         "tool_metadata" => ResolveMethod::ToolMetadata,
         "heuristic" => ResolveMethod::Heuristic,
+        "directory" => ResolveMethod::Directory,
         _ => ResolveMethod::Unresolved,
     }
 }
@@ -82,6 +83,7 @@ pub(crate) fn method_str(m: ResolveMethod) -> &'static str {
         ResolveMethod::Git => "git",
         ResolveMethod::ToolMetadata => "tool_metadata",
         ResolveMethod::Heuristic => "heuristic",
+        ResolveMethod::Directory => "directory",
         ResolveMethod::Unresolved => "unresolved",
     }
 }

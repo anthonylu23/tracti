@@ -123,13 +123,76 @@ pub enum ResolveMethod {
     ToolMetadata,
     /// Heuristic, e.g. stripping `.claude/worktrees/<name>`.
     Heuristic,
-    /// Not resolved; usage counts as unassigned on its machine.
+    /// In no repository: the directory itself is the project
+    /// (`dir:<machine>:<path>`). Never exported: each store derives it from
+    /// an unresolved mapping.
+    Directory,
+    /// Not resolved (no directory known); usage counts as unassigned.
     Unresolved,
+}
+
+/// Prefix of a directory project's id (`dir:<machine>:<path>`).
+pub const DIR_PROJECT_PREFIX: &str = "dir:";
+
+/// The id of the project a directory outside any repository is: scoped by
+/// machine, since the same path on two machines is not the same work.
+pub fn dir_project_id(machine: &str, path: &str) -> String {
+    format!("{DIR_PROJECT_PREFIX}{machine}:{path}")
+}
+
+/// Whether a project id names a directory outside any repository.
+pub fn is_dir_project(id: &str) -> bool {
+    id.starts_with(DIR_PROJECT_PREFIX)
+}
+
+/// The machine a `dir:` or `local:<machine>:<root>` id is scoped to.
+pub fn project_machine(id: &str) -> Option<&str> {
+    let rest = id
+        .strip_prefix(DIR_PROJECT_PREFIX)
+        .or_else(|| id.strip_prefix("local:"))?;
+    let (machine, path) = rest.split_once(':')?;
+    (!machine.is_empty() && !machine.contains('/') && path.starts_with('/')).then_some(machine)
+}
+
+/// Display names that tell projects apart: a name shared by several
+/// projects gains its owner (`owner/repo` for a remote) or, for a
+/// machine-scoped project, its machine (`~ (laptop)`); a name still shared
+/// after that becomes the id. `names` maps id → name and is changed in place.
+pub fn disambiguate_names(names: &mut std::collections::BTreeMap<String, String>) {
+    use std::collections::BTreeMap;
+    let count = |names: &BTreeMap<String, String>| {
+        let mut n: BTreeMap<String, usize> = BTreeMap::new();
+        for v in names.values() {
+            *n.entry(v.clone()).or_default() += 1;
+        }
+        n
+    };
+    let shared = count(names);
+    for (id, name) in names.iter_mut() {
+        if shared[name.as_str()] < 2 {
+            continue;
+        }
+        *name = if let Some(machine) = project_machine(id) {
+            format!("{name} ({machine})")
+        } else if let Some((_, path)) = id.split_once('/').filter(|_| !id.contains(':')) {
+            path.to_string()
+        } else {
+            id.clone()
+        };
+    }
+    let shared = count(names);
+    for (id, name) in names.iter_mut() {
+        if shared[name.as_str()] > 1 {
+            *name = id.clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Project {
-    /// Canonical id: normalized remote (`github.com/owner/repo`) or `local:<root>`.
+    /// Canonical id: normalized remote (`github.com/owner/repo`), a
+    /// repository without a remote (`local:<machine>:<root>`), or a
+    /// directory outside any repository (`dir:<machine>:<path>`).
     pub id: String,
     pub name: String,
     pub root: Option<String>,
@@ -148,7 +211,8 @@ pub struct ProjectSummary {
     pub last_active: Option<DateTime<Utc>>,
 }
 
-/// A working directory that did not resolve to a project, with its usage.
+/// A working directory outside any repository (its own `dir:` project, or
+/// none when unknown), with its usage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UnresolvedDir {
     pub cwd: String,
@@ -235,4 +299,42 @@ pub struct MeterWindow {
     /// Where the reading came from (`codex_log`, `claude_oauth_usage`, …).
     pub source: String,
     pub machine: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn project_machine_of_scoped_ids() {
+        assert_eq!(project_machine("dir:laptop:/home/me/x"), Some("laptop"));
+        assert_eq!(project_machine("local:pc:/srv/repo"), Some("pc"));
+        // A filesystem remote (`local:<path>`) is not machine-scoped.
+        assert_eq!(project_machine("local:/srv/git/repo.git"), None);
+        assert_eq!(project_machine("github.com/me/repo"), None);
+        assert!(is_dir_project(&dir_project_id("pc", "/tmp/x")));
+    }
+
+    #[test]
+    fn shared_names_are_told_apart() {
+        let mut names: BTreeMap<String, String> = [
+            ("github.com/me/app", "app"),
+            ("github.com/you/app", "app"),
+            ("github.com/me/tool", "tool"),
+            ("dir:pc:/home/me", "~"),
+            ("dir:mac:/Users/me", "~"),
+            ("dir:pc:/srv/x", "/srv/x"),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        disambiguate_names(&mut names);
+        assert_eq!(names["github.com/me/app"], "me/app");
+        assert_eq!(names["github.com/you/app"], "you/app");
+        assert_eq!(names["github.com/me/tool"], "tool");
+        assert_eq!(names["dir:pc:/home/me"], "~ (pc)");
+        assert_eq!(names["dir:mac:/Users/me"], "~ (mac)");
+        assert_eq!(names["dir:pc:/srv/x"], "/srv/x");
+    }
 }

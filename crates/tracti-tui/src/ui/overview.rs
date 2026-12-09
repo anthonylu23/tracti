@@ -852,7 +852,10 @@ fn share_panels(app: &App, o: &OverviewData) -> Vec<SharePanel> {
 
 // ---------------------------------------------------------------- recent
 
-/// The latest sessions, one line each: live dot, age, project · title, cost.
+/// The latest sessions, one aligned line each: live dot, age, provider,
+/// project, machine, title, cost. Provider and machine show only when the
+/// list has more than one; when the line is narrow the title shrinks
+/// first, then the machine goes, then the provider shortens to two letters.
 fn draw_recent(f: &mut Frame, area: Rect, app: &App, o: &OverviewData, now: DateTime<Utc>) {
     if area.height == 0 {
         return;
@@ -863,39 +866,113 @@ fn draw_recent(f: &mut Frame, area: Rect, app: &App, o: &OverviewData, now: Date
     if o.recent.is_empty() {
         lines.push(Line::from(Span::styled("none in range", theme::muted())));
     }
-    let w = area.width as usize;
     const COST_W: usize = 9;
-    let what_w = w.saturating_sub(2 + 4 + 2 + COST_W);
+    const GAP: usize = 2;
+    const TITLE_MIN: usize = 12;
+    const PROJECT_MAX: usize = 24;
+    const MACHINE_MAX: usize = 14;
     let n = (area.height.saturating_sub(1) as usize).min(RECENT_MAX);
-    for s in o.recent.iter().take(n) {
+    let shown = &o.recent[..n.min(o.recent.len())];
+    let rows: Vec<_> = shown
+        .iter()
+        .map(|s| {
+            let project = app.project_name(s.project_id.as_deref().unwrap_or("unassigned"));
+            (s, project)
+        })
+        .collect();
+    let distinct = |f: &dyn Fn(&tracti_model::Session) -> String| {
+        shown
+            .iter()
+            .map(f)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let max_w =
+        |f: &dyn Fn(&tracti_model::Session) -> usize| shown.iter().map(f).max().unwrap_or(0);
+    let mut prov_w = if distinct(&|s| s.provider.to_string()) > 1 {
+        max_w(&|s| s.provider.short().len())
+    } else {
+        0
+    };
+    let mut mach_w = if distinct(&|s| s.machine.clone()) > 1 {
+        max_w(&|s| fmt::short_machine(&s.machine).chars().count()).min(MACHINE_MAX)
+    } else {
+        0
+    };
+    let proj_want = rows
+        .iter()
+        .map(|(_, p)| p.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(PROJECT_MAX);
+    // Room between the age and the cost.
+    let rest = (area.width as usize).saturating_sub(2 + 4 + GAP + COST_W);
+    let col = |w: usize| if w > 0 { w + GAP } else { 0 };
+    let others = |p: usize, m: usize| col(p) + col(m);
+    if others(prov_w, mach_w) + col(proj_want) + TITLE_MIN > rest {
+        mach_w = 0;
+    }
+    if prov_w > 0 && others(prov_w, mach_w) + col(proj_want) + TITLE_MIN > rest {
+        prov_w = 2;
+    }
+    let proj_w = proj_want.min(rest.saturating_sub(others(prov_w, mach_w) + GAP));
+    let title_w = rest.saturating_sub(others(prov_w, mach_w) + col(proj_w));
+    let pad = |t: String, w: usize| {
+        let n = t.chars().count();
+        t + &" ".repeat(w.saturating_sub(n))
+    };
+    for (s, project) in &rows {
         let is_live = s
             .last_at
             .is_some_and(|t| now - t <= chrono::Duration::minutes(LIVE_MINUTES));
-        let project = app.project_name(s.project_id.as_deref().unwrap_or("unassigned"));
-        let title = sessions::session_title(s);
-        let mut what = vec![Span::raw(project.clone())];
-        if !title.is_empty() {
-            let room = what_w.saturating_sub(project.chars().count() + 3);
-            what.push(Span::styled(
-                format!(" {} {}", glyph::SEP, fmt::trunc(&title, room)),
-                theme::muted(),
-            ));
-        }
-        let pad = what_w.saturating_sub(widgets::spans_width(&what));
         let mut spans = vec![
             widgets::live_dot(is_live),
             Span::styled(
                 format!("{:<4}", fmt::ago_short(s.last_at, now)),
                 theme::muted(),
             ),
-            Span::raw("  "),
+            Span::raw(" ".repeat(GAP)),
         ];
-        if project.chars().count() > what_w {
-            spans.push(Span::raw(fmt::trunc(&project, what_w)));
-        } else {
-            spans.extend(what);
-            spans.push(Span::raw(" ".repeat(pad)));
+        let mut used = 0;
+        if prov_w > 0 {
+            let label = if prov_w >= s.provider.short().len() {
+                s.provider.short()
+            } else {
+                s.provider.abbr()
+            };
+            spans.push(Span::styled(
+                pad(label.to_string(), prov_w + GAP),
+                theme::provider(s.provider),
+            ));
+            used += prov_w + GAP;
         }
+        let project_style = if fmt::is_path_name(project) || s.project_id.is_none() {
+            theme::muted()
+        } else {
+            theme::text()
+        };
+        spans.push(Span::styled(
+            pad(fmt::trunc_project(project, proj_w), col(proj_w)),
+            project_style,
+        ));
+        used += col(proj_w);
+        if mach_w > 0 {
+            spans.push(Span::styled(
+                pad(
+                    fmt::trunc(fmt::short_machine(&s.machine), mach_w),
+                    mach_w + GAP,
+                ),
+                theme::muted(),
+            ));
+            used += mach_w + GAP;
+        }
+        let title = sessions::session_title(s);
+        spans.push(Span::styled(
+            pad(fmt::trunc(&title, title_w), title_w),
+            theme::muted(),
+        ));
+        used += title_w;
+        spans.push(Span::raw(" ".repeat(rest.saturating_sub(used))));
         spans.push(Span::styled(
             format!("{:>COST_W$}", fmt::cost(&s.cost)),
             theme::strong(),

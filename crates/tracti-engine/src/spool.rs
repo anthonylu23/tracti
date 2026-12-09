@@ -6,12 +6,33 @@
 //! under this machine's name. Only complete lines are read; malformed lines
 //! are skipped and counted. Re-reading is harmless: a launch's key
 //! `(provider, session_id, started_at)` makes repeats no-ops.
+//!
+//! A line may also carry the session's working directory and the root of
+//! the repository it was in ([`SpoolLine`]): a worktree deleted before the
+//! next scan still maps to its repository, resolved from that root (for a
+//! linked worktree, the main checkout, which outlives it). Older scanners
+//! ignore the extra fields.
 
 use crate::{Engine, config};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
-use tracti_model::{SessionLaunch, normalize_tags};
+use tracti_model::{ResolveMethod, SessionLaunch, normalize_tags};
+
+/// One spool line: a launch, and where it started when that was inside a
+/// git repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpoolLine {
+    #[serde(flatten)]
+    pub launch: SessionLaunch,
+    /// The session's working directory, when it was in a repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The root of that repository (a linked worktree's main checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+}
 
 const CURSOR_KEY: &str = "launch_spool_cursor";
 /// Most ancestry entries kept per launch.
@@ -78,16 +99,24 @@ impl Engine {
         let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let mut pass = SpoolPass::default();
         let mut launches = Vec::new();
+        let mut repos: BTreeMap<String, String> = BTreeMap::new();
         for line in buf[..end].split(|&b| b == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            match serde_json::from_slice::<SessionLaunch>(line) {
-                Ok(mut l) if !l.session_id.is_empty() => {
+            match serde_json::from_slice::<SpoolLine>(line) {
+                Ok(SpoolLine {
+                    launch: mut l,
+                    cwd,
+                    repo_root,
+                }) if !l.session_id.is_empty() => {
                     // The spool is a plain file: hold it to the hook's rules.
                     l.tags = normalize_tags(&l.tags.join(","));
                     l.ancestry.truncate(MAX_ANCESTRY);
                     launches.push(l);
+                    if let (Some(cwd), Some(root)) = (cwd, repo_root) {
+                        repos.insert(cwd, root);
+                    }
                 }
                 _ => pass.malformed += 1,
             }
@@ -104,7 +133,41 @@ impl Engine {
             }
             tx.meta_set(CURSOR_KEY, &cursor)
         })?;
+        self.map_launch_dirs(&repos)?;
         Ok(pass)
+    }
+
+    /// Map launch directories to the repositories they were in, where no
+    /// stronger mapping exists. Resolved before the write transaction (see
+    /// [`Engine::reresolve`]).
+    fn map_launch_dirs(&mut self, repos: &BTreeMap<String, String>) -> Result<()> {
+        if repos.is_empty() {
+            return Ok(());
+        }
+        let machine = self.machine.clone();
+        let previous = self.store.project_mappings(&machine)?;
+        let git = crate::rank(ResolveMethod::Git);
+        let found: Vec<_> = repos
+            .iter()
+            .filter(|(cwd, _)| {
+                previous
+                    .get(*cwd)
+                    .is_none_or(|(_, m)| crate::rank(*m) < git)
+            })
+            .filter_map(|(cwd, root)| {
+                let r = self.resolver.resolve(root, None);
+                (r.method == ResolveMethod::Git).then_some((cwd, r.project?))
+            })
+            .collect();
+        if found.is_empty() {
+            return Ok(());
+        }
+        self.store.tx(|tx| {
+            for (cwd, p) in &found {
+                tx.set_project_map(&machine, cwd, Some(p), ResolveMethod::Git)?;
+            }
+            Ok(())
+        })
     }
 }
 

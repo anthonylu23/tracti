@@ -95,7 +95,8 @@ pub trait TractiApi {
     fn machines(&self) -> ApiResult<Vec<Machine>>;
     /// `GET /v1/projects`.
     fn projects(&self, q: &RangeQuery) -> ApiResult<Vec<ProjectSummary>>;
-    /// `GET /v1/projects/unresolved`: working directories with no project yet.
+    /// `GET /v1/projects/unresolved`: working directories outside any
+    /// repository (each its own `dir:` project), and usage with none known.
     fn unresolved(&self, q: &RangeQuery) -> ApiResult<Vec<UnresolvedDir>>;
     /// `GET /v1/meters`: latest reading of every plan window.
     fn meters(&self) -> ApiResult<Vec<MeterWindow>>;

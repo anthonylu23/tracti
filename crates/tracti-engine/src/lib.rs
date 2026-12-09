@@ -66,7 +66,7 @@ const PRICING_FP_KEY: &str = "pricing_fingerprint";
 const RULES_FP_KEY: &str = "rules_fingerprint";
 const MACHINE_KEY: &str = "machine_name";
 /// Bump when project resolution logic changes, to re-resolve stored directories.
-const RESOLVER_VERSION: u32 = 2;
+const RESOLVER_VERSION: u32 = 3;
 
 /// What an engine is built from besides its store.
 struct Parts {
@@ -134,7 +134,7 @@ impl Parts {
             config: self.config,
             pricing: self.pricing,
             roots: self.roots,
-            resolver: self.resolver,
+            resolver: self.resolver.with_machine(&machine),
             machine,
             hostname: self.hostname,
             db_path: self.db_path,
@@ -315,6 +315,23 @@ impl Engine {
         let previous = self.store.project_mappings(&machine)?;
         let remote = self.store.reported_mappings(&machine)?;
         let resolver = &self.resolver;
+        // Evidence the disk now contradicts: a repository without a remote
+        // (`local:[<machine>:]<root>`, this machine's) whose root still
+        // exists but is in no repository (an empty `.git` once taken for one).
+        let refuted = |id: &str| {
+            let Some(rest) = id.strip_prefix("local:") else {
+                return false;
+            };
+            let root = match tracti_model::project_machine(id) {
+                Some(m) if m == machine => &rest[m.len() + 1..],
+                Some(_) => return false,
+                None => rest,
+            };
+            let root = std::path::Path::new(root);
+            root.is_absolute()
+                && root.exists()
+                && tracti_collect::project::repo_root(root).is_none()
+        };
         // Resolve first, outside the write transaction: resolving reads git
         // configs, and a file open can block (a network mount, or a macOS
         // privacy prompt for a folder), which must not hold the database
@@ -327,26 +344,33 @@ impl Engine {
                     && !std::path::Path::new(cwd).exists()
                     && matches!(
                         previous.get(cwd),
-                        Some((Some(_), m)) if *m != ResolveMethod::Rule && rank(*m) > rank(r.method)
+                        Some((Some(id), m)) if *m != ResolveMethod::Rule
+                            && rank(*m) > rank(r.method)
+                            && !refuted(id)
                     );
                 (!keep_previous).then_some((cwd, r))
             })
             .collect();
         self.store.tx(|tx| {
             for (cwd, r) in &local {
-                tx.set_project_map(&machine, cwd, r.project.as_ref(), r.method)?;
+                // A directory project is derived, not evidence: it is
+                // reported (exported) as unresolved, and each store derives
+                // it again.
+                let reported = if r.method == ResolveMethod::Directory {
+                    (None, ResolveMethod::Unresolved)
+                } else {
+                    (r.project.as_ref(), r.method)
+                };
+                tx.set_mapping(&machine, cwd, reported, (r.project.as_ref(), r.method))?;
             }
             for m in &remote {
-                let rule = resolver.resolve_rule(&m.cwd);
-                let effective = match &rule {
-                    Some(r) => (r.project.as_ref(), r.method),
-                    None => (m.project.as_ref(), m.method),
-                };
+                let effective =
+                    effective_mapping(resolver, &m.machine, &m.cwd, m.project.as_ref(), m.method);
                 tx.set_mapping(
                     &m.machine,
                     &m.cwd,
                     (m.project.as_ref(), m.method),
-                    effective,
+                    (effective.0.as_ref(), effective.1),
                 )?;
             }
             tx.prune_projects()?;
@@ -364,13 +388,36 @@ impl Engine {
 }
 
 /// How much evidence a resolution method carries (higher is stronger).
-fn rank(m: ResolveMethod) -> u8 {
+pub(crate) fn rank(m: ResolveMethod) -> u8 {
     match m {
-        ResolveMethod::Rule => 4,
-        ResolveMethod::Git => 3,
-        ResolveMethod::ToolMetadata => 2,
-        ResolveMethod::Heuristic => 1,
+        ResolveMethod::Rule => 5,
+        ResolveMethod::Git => 4,
+        ResolveMethod::ToolMetadata => 3,
+        ResolveMethod::Heuristic => 2,
+        ResolveMethod::Directory => 1,
         ResolveMethod::Unresolved => 0,
+    }
+}
+
+/// The mapping this store uses for another machine's directory: a rule of
+/// this store's if one matches, else what that machine reported, else (in
+/// no repository there) the directory itself.
+pub(crate) fn effective_mapping(
+    resolver: &Resolver,
+    machine: &str,
+    cwd: &str,
+    reported: Option<&tracti_model::Project>,
+    method: ResolveMethod,
+) -> (Option<tracti_model::Project>, ResolveMethod) {
+    if let Some(r) = resolver.resolve_rule(cwd) {
+        return (r.project, r.method);
+    }
+    if let Some(p) = reported {
+        return (Some(p.clone()), method);
+    }
+    match tracti_collect::project::directory_project(machine, cwd, None) {
+        Some(p) => (Some(p), ResolveMethod::Directory),
+        None => (None, ResolveMethod::Unresolved),
     }
 }
 

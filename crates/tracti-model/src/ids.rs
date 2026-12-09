@@ -47,6 +47,23 @@ impl Provider {
             Provider::Antigravity => "antigravity",
         }
     }
+
+    /// A short label for narrow columns (`agy` for Antigravity, as its CLI).
+    pub fn short(self) -> &'static str {
+        match self {
+            Provider::Antigravity => "agy",
+            p => p.as_str(),
+        }
+    }
+
+    /// Two letters, for the narrowest columns.
+    pub fn abbr(self) -> &'static str {
+        match self {
+            Provider::Claude => "cl",
+            Provider::Codex => "cx",
+            Provider::Antigravity => "ag",
+        }
+    }
 }
 
 impl fmt::Display for Provider {

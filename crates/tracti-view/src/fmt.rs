@@ -183,6 +183,81 @@ pub fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// Whether a project name is a directory path (a directory outside any
+/// repository: `~/…` or `/…`), as opposed to a repository's name.
+pub fn is_path_name(name: &str) -> bool {
+    name == "~" || name.starts_with("~/") || name.starts_with("~ (") || name.starts_with('/')
+}
+
+/// A path in at most `n` characters, keeping its end, the informative
+/// part: `~/Documents/DS/RDS/HW3` → `~/…/RDS/HW3`, else `…S/HW3`.
+pub fn trunc_path(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len <= n {
+        return s.to_string();
+    }
+    if n == 0 {
+        return String::new();
+    }
+    let head = if s.starts_with('~') { "~" } else { "" };
+    let segs: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
+    // Whole trailing segments after `<head>/…`, as many as fit.
+    let mut tail = String::new();
+    for seg in segs.iter().skip(usize::from(!head.is_empty())).rev() {
+        let next = if tail.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{seg}/{tail}")
+        };
+        if head.chars().count() + 3 + next.chars().count() > n {
+            break;
+        }
+        tail = next;
+    }
+    if !tail.is_empty() {
+        return format!("{head}/…/{tail}");
+    }
+    let keep: String = s.chars().skip(len - (n - 1)).collect();
+    format!("…{keep}")
+}
+
+/// A project name in at most `n` characters: a path keeps its end, a
+/// repository name its start.
+pub fn trunc_project(name: &str, n: usize) -> String {
+    if !is_path_name(name) || name.chars().count() <= n {
+        return trunc(name, n);
+    }
+    // A machine suffix (`~/x (laptop)`, from telling names apart) stays;
+    // the path before it gives way.
+    if let Some(i) = name.rfind(" (").filter(|_| name.ends_with(')')) {
+        let (path, suffix) = name.split_at(i);
+        let room = n.saturating_sub(suffix.chars().count());
+        return if path.chars().count() <= room {
+            name.to_string()
+        } else if room >= 5 {
+            format!("{}{suffix}", trunc_path(path, room))
+        } else {
+            trunc(name, n)
+        };
+    }
+    trunc_path(name, n)
+}
+
+/// A machine name for narrow columns: macOS's default `<owner>s-MacBook-Pro`
+/// style names lose the owner (`janes-macbook-pro-2` → `macbook-pro-2`).
+pub fn short_machine(name: &str) -> &str {
+    if let Some((owner, rest)) = name.split_once("s-") {
+        let r = rest.to_ascii_lowercase();
+        let mac = ["macbook", "imac", "mac-", "mac"]
+            .iter()
+            .any(|m| r.starts_with(m));
+        if mac && !owner.is_empty() && !owner.contains(['-', '.']) {
+            return rest;
+        }
+    }
+    name
+}
+
 /// First line of a title, whitespace collapsed.
 pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -228,6 +303,35 @@ pub fn misc_label(p: Option<&PlanShare>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_keep_their_end() {
+        let p = "~/Documents/DS/RDS/HW3";
+        assert_eq!(trunc_path(p, 40), p);
+        assert_eq!(trunc_path(p, 11), "~/…/RDS/HW3");
+        assert_eq!(trunc_path(p, 8), "~/…/HW3");
+        assert_eq!(trunc_path(p, 5), "…/HW3");
+        assert_eq!(trunc_path("/private/tmp/claude-501/x", 12), "/…/x");
+        assert_eq!(
+            trunc_path("/private/tmp/claude-501/x", 17),
+            "/…/claude-501/x"
+        );
+        assert_eq!(trunc_project("weather-station", 8), "weather…");
+        assert_eq!(trunc_project("~/a/b/c", 6), "~/…/c");
+        assert!(is_path_name("~") && is_path_name("~ (pc)") && !is_path_name("tracti"));
+        assert_eq!(trunc_project("~ (workstation)", 12), "~ (workstat…");
+        assert_eq!(trunc_project("~/a/b/notes (pc)", 14), "~/…/notes (pc)");
+    }
+
+    #[test]
+    fn mac_default_hostnames_lose_their_owner() {
+        assert_eq!(short_machine("janes-macbook-pro-2"), "macbook-pro-2");
+        assert_eq!(short_machine("Johns-MacBook-Air"), "MacBook-Air");
+        assert_eq!(short_machine("Janes-iMac"), "iMac");
+        assert_eq!(short_machine("devbox"), "devbox");
+        assert_eq!(short_machine("builds-server"), "builds-server");
+        assert_eq!(short_machine("my-boxs-mac"), "my-boxs-mac");
+    }
 
     #[test]
     fn formats() {

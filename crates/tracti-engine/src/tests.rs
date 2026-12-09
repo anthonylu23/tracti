@@ -47,6 +47,7 @@ fn fixture() -> Fixture {
     let home = dir.path().to_path_buf();
     let repo = home.join("code/repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(
         repo.join(".git/config"),
         "[remote \"origin\"]\n\turl = git@github.com:me/repo.git\n",
@@ -354,6 +355,173 @@ fn deleted_worktree_keeps_its_project() {
     );
 }
 
+#[test]
+fn worktree_deleted_before_any_scan_maps_through_the_launch_spool() {
+    let f = fixture();
+    let wt = f.home.join("code/repo-wt-quick");
+    let admin = f.repo.join(".git/worktrees/quick");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    // The SessionStart hook ran in the worktree: it spooled the directory
+    // and the repository's root (the main checkout).
+    let root = tracti_collect::project::repo_root(&wt).unwrap();
+    assert_eq!(root, f.repo);
+    let line = crate::spool::SpoolLine {
+        launch: tracti_model::SessionLaunch {
+            provider: Provider::Claude,
+            session_id: "S6".into(),
+            started_at: "2026-12-03T00:00:00Z".parse().unwrap(),
+            source: None,
+            tags: vec![],
+            rex_block: None,
+            rex_label: None,
+            rex_session: None,
+            ancestry: vec![],
+        },
+        cwd: Some(wt.display().to_string()),
+        repo_root: Some(root.display().to_string()),
+    };
+    std::fs::write(
+        f.home.join(crate::config::LAUNCH_SPOOL),
+        serde_json::to_string(&line).unwrap() + "\n",
+    )
+    .unwrap();
+    append(
+        &f.home.join(".claude/projects/-code-repo-wt-quick/S6.jsonl"),
+        &[claude_line(
+            "S6",
+            wt.to_str().unwrap(),
+            "m6",
+            "2026-12-03T00:00:00Z",
+            10,
+            None,
+        )],
+    );
+    // Removed before tracti ever scanned it.
+    std::fs::remove_dir_all(&wt).unwrap();
+    std::fs::remove_dir_all(&admin).unwrap();
+
+    let mut e = engine(&f);
+    e.scan(false).unwrap();
+    let project = |e: &Engine| {
+        e.usage(&UsageQuery {
+            filter: vec!["sess:claude:S6".parse().unwrap()],
+            group_by: vec![Dim::Project],
+            ..Default::default()
+        })
+        .unwrap()
+        .rows[0]
+            .key[&Dim::Project]
+            .clone()
+    };
+    assert_eq!(project(&e), "github.com/me/repo");
+    e.reresolve().unwrap();
+    assert_eq!(project(&e), "github.com/me/repo", "and stays there");
+}
+
+#[test]
+fn directory_outside_any_repository_is_its_own_project_but_exported_unresolved() {
+    let f = fixture();
+    let notes = f.home.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    append(
+        &f.home.join(".claude/projects/-notes/S7.jsonl"),
+        &[claude_line(
+            "S7",
+            notes.to_str().unwrap(),
+            "m7",
+            "2026-12-03T00:00:00Z",
+            10,
+            None,
+        )],
+    );
+    let mut agent = engine(&f);
+    agent.scan(false).unwrap();
+    let id = format!("dir:testbox:{}", notes.display());
+    let summary = agent
+        .projects(&RangeQuery::default())
+        .unwrap()
+        .into_iter()
+        .find(|p| p.project.id == id)
+        .expect("a directory project");
+    assert_eq!(summary.project.name, "~/notes");
+    // `--unresolved` lists directories outside any repository.
+    let unresolved = agent.unresolved(&RangeQuery::default()).unwrap();
+    assert!(unresolved.iter().any(|d| d.cwd == notes.to_str().unwrap()));
+
+    // Exported as unresolved: the directory project is derived, not evidence…
+    let batch = agent.export(&Default::default(), 10_000).unwrap();
+    let m = batch
+        .mappings
+        .iter()
+        .find(|m| m.cwd == notes.to_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        (m.project.as_ref(), m.method),
+        (None, ResolveMethod::Unresolved)
+    );
+    // …and the puller derives the same project.
+    let hub_dir = tempfile::tempdir().unwrap();
+    let mut hub = other_engine(hub_dir.path(), "");
+    pull(&agent, &mut hub, Default::default(), 10_000);
+    assert!(
+        hub.projects(&RangeQuery::default())
+            .unwrap()
+            .iter()
+            .any(|p| p.project.id == id)
+    );
+}
+
+#[test]
+fn kept_evidence_the_disk_refutes_is_dropped() {
+    let f = fixture();
+    // A deleted scratch directory under a directory with an empty `.git`,
+    // once (wrongly) mapped to a repository rooted there.
+    let tmp = f.home.join("tmp");
+    std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    let gone = tmp.join("scratch/gone");
+    append(
+        &f.home.join(".claude/projects/-tmp-scratch-gone/S8.jsonl"),
+        &[claude_line(
+            "S8",
+            gone.to_str().unwrap(),
+            "m8",
+            "2026-12-03T00:00:00Z",
+            10,
+            None,
+        )],
+    );
+    let mut e = engine(&f);
+    e.scan(false).unwrap();
+    let wrong = tracti_model::Project {
+        id: format!("local:{}", tmp.display()),
+        name: "tmp".into(),
+        root: Some(tmp.display().to_string()),
+        remote: None,
+    };
+    e.store_mut()
+        .tx(|tx| {
+            tx.set_project_map(
+                "testbox",
+                gone.to_str().unwrap(),
+                Some(&wrong),
+                ResolveMethod::Heuristic,
+            )
+        })
+        .unwrap();
+    e.reresolve().unwrap();
+    let mapped = e.store().project_mappings("testbox").unwrap();
+    assert_eq!(
+        mapped[gone.to_str().unwrap()],
+        (
+            Some(format!("dir:testbox:{}", gone.display())),
+            ResolveMethod::Directory
+        )
+    );
+}
+
 // ---- machine-to-machine sync ----
 
 fn other_engine(dir: &std::path::Path, config: &str) -> Engine {
@@ -550,7 +718,8 @@ fn same_path_on_two_machines_maps_separately_and_hub_rules_override() {
     };
     let reported: std::collections::BTreeSet<String> = [
         "desktop=github.com/me/fork",
-        "desktop=unassigned",
+        // In no repository there: the directory itself, scoped by machine.
+        "desktop=dir:desktop:/w/scratch",
         "laptop=github.com/me/app",
     ]
     .map(String::from)
@@ -663,6 +832,7 @@ fn subagents_count_toward_their_parent_sessions_project() {
     // A subagent of S1 working in another repository.
     let side = f.home.join("code/side");
     std::fs::create_dir_all(side.join(".git")).unwrap();
+    std::fs::write(side.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(
         side.join(".git/config"),
         "[remote \"origin\"]\n\turl = git@github.com:me/side.git\n",

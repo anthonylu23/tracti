@@ -56,6 +56,7 @@ fn line(session: &str, cwd: &Path, msg: &str, agent: Option<&str>, r: Req<'_>) -
 fn repo(home: &Path, name: &str) -> PathBuf {
     let dir = home.join("code").join(name);
     std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(
         dir.join(".git/config"),
         format!("[remote \"origin\"]\n\turl = git@github.com:me/{name}.git\n"),

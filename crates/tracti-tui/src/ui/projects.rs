@@ -1,5 +1,5 @@
 //! Projects: cost share, sessions and activity per project; a note about
-//! directories that resolved to no project.
+//! directories outside any repository (each its own project, muted).
 
 use super::theme::{self, glyph};
 use super::widgets::{self, Col, hbar, left_styled, right_styled};
@@ -15,6 +15,8 @@ use ratatui::widgets::{Cell, Paragraph, Row};
 /// The share bar: its width with room to spare, least and most.
 const SHARE: (u16, u16, u16) = (14, 8, 32);
 const LAST_W: u16 = 5;
+/// The name column wants no more than this (a long path keeps its end).
+const NAME_MAX: u16 = 40;
 
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(data) = &app.projects.data else {
@@ -41,7 +43,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|p| widgets::cells(&p.project.name))
         .max()
         .unwrap_or(0)
-        .max(7);
+        .clamp(7, NAME_MAX);
     let name = Col::fill(name_want, name_want.min(20));
     let share = Col::bar(SHARE.0, SHARE.1, SHARE.2);
     let machines = Col::text(
@@ -75,11 +77,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 0.0
             };
-            let name = if p.project.id == "unassigned" {
-                left_styled(fmt::trunc(&p.project.name, name_w), theme::muted())
-            } else {
-                Cell::from(fmt::trunc(&p.project.name, name_w))
-            };
+            // No project, or a directory outside any repository: muted, so
+            // repositories stand out.
+            let name =
+                if p.project.id == "unassigned" || tracti_model::is_dir_project(&p.project.id) {
+                    left_styled(fmt::trunc_project(&p.project.name, name_w), theme::muted())
+                } else {
+                    Cell::from(fmt::trunc(&p.project.name, name_w))
+                };
             let mut cells = vec![
                 name,
                 Cell::from(Line::from(hbar(share, share_w, theme::accent()))),
@@ -126,12 +131,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
     if !data.unresolved.is_empty() {
-        // (Their cost is the `no project` row's.)
+        // (Their rows are the muted ones; a `[[rules]]` entry moves one
+        // into a repository's project.)
         let n = data.unresolved.len();
         let line = Line::from(vec![
-            Span::styled(format!("{} ", glyph::ALERT), theme::warn()),
+            Span::styled(format!("{} ", glyph::SEP), theme::muted()),
             Span::raw(format!(
-                "{n} director{} matched no project",
+                "{n} director{} outside any repository",
                 if n == 1 { "y" } else { "ies" },
             )),
             Span::styled("   tracti projects --unresolved", theme::muted()),

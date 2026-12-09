@@ -60,7 +60,7 @@ totals):
 all usage  $1,240  3.10B
 ├─ claude · Max 20x · 1a2b3c4d  $1,180  2.95B    95%  plan 42% wk
 │  ├─ app  $910.40  2.30B    77%
-│  ├─ no project  $190.12  410.2M    16%
+│  ├─ ~/scratch  $190.12  410.2M    16%
 │  ├─ website  $61.03  180.5M     5%
 │  ├─ … 2 more  $18.45
 │  └─ misc  unknown (no calibration)

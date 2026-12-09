@@ -180,8 +180,10 @@ node accepts any kind:
 `sess:<provider>:<id>` · `provider:<p>` · `model:<m>` · `tag:<t>` ·
 `misc:<provider>:<account>`
 
-Project ids are the normalized remote (`github.com/owner/repo`) or
-`local:<root>`; `proj:unassigned` selects unattributed usage. A misc node is
+Project ids are the normalized remote (`github.com/owner/repo`),
+`local:<machine>:<root>` for a repository without a remote, or
+`dir:<machine>:<path>` for a directory outside any repository;
+`proj:unassigned` selects usage with no known directory. A misc node is
 an estimate without per-request rows: `usage` cannot be filtered by it (use
 `tree` or `misc`), but `check` and allocations accept it.
 
@@ -203,24 +205,38 @@ exists. A marker line lets install and uninstall touch only tracti's stub.
 
 ### Projects
 
-A working directory maps to a project, in order:
+A project is a git repository. A working directory maps to one, in order:
 
 1. **Rules**: `[[rules]]` path globs in the config (first match wins).
-2. **Git on disk**: walk up to `.git`; linked worktrees (`.git` file →
-   `gitdir` → `commondir`) fold into the main repository; id from the
-   `origin` remote.
+2. **Git on disk**: walk up to `.git` (a directory with a `HEAD`, or a
+   `.git` file); linked worktrees (`.git` file → `gitdir` → `commondir`)
+   fold into the main repository; id from the `origin` remote.
 3. **Deleted directories**: strip known worktree layouts
    (`…/.claude/worktrees/<x>`, `…/.worktrees/<x>`), else use the nearest
    existing ancestor if it is inside a repository (never the home directory
    or a repository rooted at or above it).
 4. **Tool metadata**: e.g. Codex `session_meta.git.repository_url`.
-5. Otherwise **unresolved** (`tracti projects --unresolved`).
+5. Otherwise **the directory itself** (`dir:<machine>:<path>`, method
+   `directory`, named by its path with `~` for a home directory), listed by
+   `tracti projects --unresolved`. It is derived, not evidence: exported to
+   peers as unresolved, and each store derives the same id from the
+   machine and path.
+
+Names that collide are told apart where projects are listed (the engine's
+project names): a remote's owner (`me/app`), else a machine-scoped id's
+machine (`~ (laptop)`).
 
 Mappings are stored per (machine, directory) and recomputed on every scan,
 so new rules apply to past usage. Each machine resolves its own directories
 and exports the result; a puller applies its own `[[rules]]` on top. A
 mapping backed by evidence (git, tool metadata) is never downgraded once
-the directory is gone. When resolution behavior changes, bump
+the directory is gone, unless the disk refutes it (a `local:` repository
+whose root still exists but is in no repository).
+
+A worktree can be created and deleted between two scans. So the
+`SessionStart` hook spools the session's directory and its repository's
+root (for a linked worktree, the main checkout, which outlives it); the
+scan resolves that root and stores the directory's mapping as `git`. When resolution behavior changes, bump
 `RESOLVER_VERSION` in `tracti-engine/src/lib.rs`.
 
 ### Accounts

@@ -444,19 +444,29 @@ fn flat(s: &State, c: Ctx) -> El {
     }
     let side = c.width >= 900.0;
     let list_w = if side { c.width * 0.58 } else { c.width };
-    let many_machines = s
-        .header
-        .as_ref()
-        .is_some_and(|h| !h.status.peers.is_empty());
+    // Provider, project, machine, then the title: the order of every
+    // session list. Provider and machine show when the list has more than
+    // one; the machine only when wide (the detail pane names it too), so
+    // the title is not squeezed first.
+    let distinct = |f: &dyn Fn(&Session) -> String| {
+        list.iter()
+            .map(f)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    let show_provider = distinct(&|x| x.provider.to_string()) > 1;
+    let many_machines = distinct(&|x| x.machine.clone()) > 1;
     let wide = list_w >= widgets::NARROW * 0.8;
-    let mut hdr = vec![
-        el().w(8.0),
-        head("Session", 0.0, p, false).min_w(widgets::NAME_MIN_W),
-        head("Project", 120.0, p, false).shrink().min_w(64.0),
-    ];
-    if many_machines && wide {
-        hdr.push(head("Machine", 90.0, p, false).shrink().min_w(56.0));
+    let machine_col = many_machines && list_w >= widgets::NARROW;
+    let mut hdr = vec![el().w(8.0)];
+    if show_provider {
+        hdr.push(head("Provider", 56.0, p, false));
     }
+    hdr.push(head("Project", 120.0, p, false).shrink().min_w(64.0));
+    if machine_col {
+        hdr.push(head("Machine", 96.0, p, false).shrink().min_w(56.0));
+    }
+    hdr.push(head("Session", 0.0, p, false).min_w(widgets::NAME_MIN_W));
     if wide {
         hdr.push(head("Tokens", widgets::W_TOKENS, p, true));
     }
@@ -470,34 +480,45 @@ fn flat(s: &State, c: Ctx) -> El {
             .as_deref()
             .map(|id| s.project_name(id))
             .unwrap_or_else(|| "no project".into());
-        let mut cells = vec![
-            widgets::dot(if is_live(sess, now) {
-                p.accent
-            } else {
-                Color::TRANSPARENT
-            }),
-            widgets::cell(session_title(sess), if untitled { p.muted } else { p.text })
-                .grow(1.0)
-                .min_w(widgets::NAME_MIN_W),
-            text(project)
+        let quiet = sess.project_id.is_none() || fmt::is_path_name(&project);
+        let mut cells = vec![widgets::dot(if is_live(sess, now) {
+            p.accent
+        } else {
+            Color::TRANSPARENT
+        })];
+        if show_provider {
+            cells.push(
+                text(sess.provider.short())
+                    .font(theme::BODY)
+                    .color(p.provider(sess.provider))
+                    .w(56.0),
+            );
+        }
+        cells.push(
+            text(fmt::trunc_project(&project, 12))
                 .font(theme::BODY)
-                .color(p.muted)
+                .color(if quiet { p.muted } else { p.text })
                 .w(120.0)
                 .shrink()
                 .min_w(64.0)
                 .truncate(),
-        ];
-        if many_machines && wide {
+        );
+        if machine_col {
             cells.push(
-                text(sess.machine.clone())
+                text(fmt::short_machine(&sess.machine))
                     .font(theme::BODY)
                     .color(p.muted)
-                    .w(90.0)
+                    .w(96.0)
                     .shrink()
                     .min_w(56.0)
                     .truncate(),
             );
         }
+        cells.push(
+            widgets::cell(session_title(sess), if untitled { p.muted } else { p.text })
+                .grow(1.0)
+                .min_w(widgets::NAME_MIN_W),
+        );
         if wide {
             cells.push(num(
                 fmt::tokens(sess.tokens.total()),

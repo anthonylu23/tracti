@@ -36,7 +36,7 @@ Filters, `check` and allocations name nodes by typed id:
 | Node | Id |
 |---|---|
 | account | `acct:<provider>:<id>` |
-| project | `proj:github.com/owner/repo`, `proj:local:/path`, `proj:unassigned` |
+| project | `proj:github.com/owner/repo`, `proj:local:<machine>:/path` (repo without a remote), `proj:dir:<machine>:/path` (directory outside any repo), `proj:unassigned` (no directory known) |
 | machine | `machine:<name>` |
 | session | `sess:<provider>:<id>` |
 | provider | `provider:claude`, `provider:codex`, `provider:antigravity` |
@@ -57,7 +57,7 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Biggest sessions, with subagents rolled in | `tracti sessions --since 24h` |
 | One session and its subagents | `tracti session sess:claude:<id>` |
 | Account → project → session tree | `tracti tree --since 7d` |
-| Projects | `tracti projects` (directories not mapped to a project: `tracti projects --unresolved`) |
+| Projects | `tracti projects` (a git repo is a project; a directory outside any repo is its own `dir:` project; list those with `tracti projects --unresolved`) |
 | Logins and plans | `tracti accounts` |
 | How close am I to my plan limits? | `tracti meters` |
 | When does each window reset? Any bonus (early) resets? | `tracti resets [--since 30d]` |

@@ -3,13 +3,15 @@
 //! The same repository must become one project whether it was used from the
 //! main checkout, a `git worktree`, a `.claude/worktrees/<name>` checkout or
 //! another machine. The canonical id is the normalized remote URL
-//! (`github.com/owner/repo`), falling back to `local:<root>`.
+//! (`github.com/owner/repo`), falling back to `local:<machine>:<root>` for a
+//! repository without a remote.
 //!
 //! Order of precedence:
 //! 1. user rules (`[[rules]]` path globs in the config);
 //! 2. git on disk (worktrees folded into their main repository);
 //! 3. git metadata the tool recorded (e.g. Codex `session_meta.git`);
-//! 4. unresolved.
+//! 4. the directory itself (`dir:<machine>:<path>`), when it is in no
+//!    repository; unresolved only when the machine is unknown.
 //!
 //! When the directory no longer exists (deleted worktrees are common), known
 //! worktree layouts are stripped first (`…/.claude/worktrees/<x>`); failing
@@ -18,7 +20,7 @@
 
 use globset::{Glob, GlobMatcher};
 use std::path::{Path, PathBuf};
-use tracti_model::{Project, ResolveMethod};
+use tracti_model::{Project, ResolveMethod, dir_project_id};
 
 #[derive(Debug, Clone)]
 pub struct Rule {
@@ -67,11 +69,23 @@ pub struct Resolver {
     pub rules: Vec<Rule>,
     /// The home directory: never used as a fallback ancestor.
     pub home: Option<PathBuf>,
+    /// The machine whose directories this resolves: scopes `local:` and
+    /// `dir:` ids. Without one, a directory in no repository is unresolved.
+    pub machine: Option<String>,
 }
 
 impl Resolver {
     pub fn new(rules: Vec<Rule>, home: Option<PathBuf>) -> Resolver {
-        Resolver { rules, home }
+        Resolver {
+            rules,
+            home,
+            machine: None,
+        }
+    }
+
+    pub fn with_machine(mut self, machine: &str) -> Resolver {
+        self.machine = Some(machine.to_string());
+        self
     }
 
     /// The first `[[rules]]` entry matching `cwd`, if any. Needs no
@@ -116,7 +130,7 @@ impl Resolver {
                 ResolveMethod::Git
             };
             return Resolution {
-                project: Some(repo.into_project()),
+                project: Some(repo.into_project(self.machine.as_deref())),
                 method,
             };
         }
@@ -132,11 +146,73 @@ impl Resolver {
                 method: ResolveMethod::ToolMetadata,
             };
         }
+        let dir = self
+            .machine
+            .as_deref()
+            .and_then(|m| directory_project(m, cwd, self.home.as_deref()));
         Resolution {
-            project: None,
-            method: ResolveMethod::Unresolved,
+            method: if dir.is_some() {
+                ResolveMethod::Directory
+            } else {
+                ResolveMethod::Unresolved
+            },
+            project: dir,
         }
     }
+}
+
+/// The project a directory in no repository is: the directory itself,
+/// scoped by `machine`, named by its path (`~/…` under a home directory).
+/// `None` for a path that is not absolute.
+pub fn directory_project(machine: &str, cwd: &str, home: Option<&Path>) -> Option<Project> {
+    let path = match cwd.trim_end_matches(['/', '\\']) {
+        "" if cwd.starts_with('/') => "/",
+        p => p,
+    };
+    let absolute = path.starts_with('/') || path.get(1..3).is_some_and(|s| s == ":\\");
+    if !absolute || machine.is_empty() {
+        return None;
+    }
+    Some(Project {
+        id: dir_project_id(machine, path),
+        name: display_dir(path, home),
+        root: Some(path.to_string()),
+        remote: None,
+    })
+}
+
+/// `path` with a home directory shown as `~`: `home` if given, else (for
+/// another machine's paths) `/home/<user>`, `/Users/<user>` or `/root`.
+pub fn display_dir(path: &str, home: Option<&Path>) -> String {
+    let tilde = |rest: &str| {
+        if rest.is_empty() {
+            Some("~".to_string())
+        } else {
+            rest.starts_with('/').then(|| format!("~{rest}"))
+        }
+    };
+    if let Some(h) = home
+        .and_then(|h| h.to_str())
+        .map(|h| h.trim_end_matches('/'))
+        && !h.is_empty()
+        && let Some(t) = path.strip_prefix(h).and_then(tilde)
+    {
+        return t;
+    }
+    for base in ["/home/", "/Users/"] {
+        if let Some(rest) = path.strip_prefix(base) {
+            let (user, rest) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            if !user.is_empty()
+                && let Some(t) = tilde(rest)
+            {
+                return t;
+            }
+        }
+    }
+    if let Some(t) = path.strip_prefix("/root").and_then(tilde) {
+        return t;
+    }
+    path.to_string()
 }
 
 impl Resolver {
@@ -172,7 +248,7 @@ struct Repo {
 }
 
 impl Repo {
-    fn into_project(self) -> Project {
+    fn into_project(self, machine: Option<&str>) -> Project {
         let root = self.root.display().to_string();
         match self.remote {
             Some(r) => Project {
@@ -187,12 +263,21 @@ impl Repo {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| root.clone()),
-                id: format!("local:{root}"),
+                id: match machine {
+                    Some(m) => format!("local:{m}:{root}"),
+                    None => format!("local:{root}"),
+                },
                 root: Some(root),
                 remote: None,
             },
         }
     }
+}
+
+/// The root of the repository containing `dir` (for a linked worktree, its
+/// main checkout's), if any. Reads `.git` files only.
+pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    inspect_git(dir).map(|r| r.root)
 }
 
 /// Find the repository containing `dir`, folding linked worktrees into the
@@ -201,7 +286,9 @@ fn inspect_git(dir: &Path) -> Option<Repo> {
     let mut cur = Some(dir);
     while let Some(d) = cur {
         let dotgit = d.join(".git");
-        if dotgit.is_dir() {
+        // A real repository has a HEAD; an empty `.git` directory (left by
+        // a tool or a test) is not one.
+        if dotgit.is_dir() && dotgit.join("HEAD").is_file() {
             return Some(Repo {
                 root: d.to_path_buf(),
                 remote: remote_from_config(&dotgit.join("config")),
@@ -355,6 +442,7 @@ mod tests {
             None => "[core]\n\tbare = false\n".into(),
         };
         std::fs::write(root.join(".git/config"), cfg).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     }
 
     #[test]
@@ -462,5 +550,66 @@ mod tests {
                 method: ResolveMethod::Unresolved
             }
         );
+    }
+
+    #[test]
+    fn empty_dot_git_directory_is_not_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.join("work")).unwrap();
+        let r = Resolver::default().with_machine("pc");
+        let res = r.resolve(tmp.join("work").to_str().unwrap(), None);
+        assert_eq!(res.method, ResolveMethod::Directory);
+        let p = res.project.unwrap();
+        assert_eq!(p.id, format!("dir:pc:{}", tmp.join("work").display()));
+    }
+
+    #[test]
+    fn directory_outside_any_repository_is_its_own_project() {
+        let home = Path::new("/home/me");
+        let r = Resolver::new(vec![], Some(home.to_path_buf())).with_machine("pc");
+        let res = r.resolve("/nonexistent/home/me/notes/", None);
+        assert_eq!(res.method, ResolveMethod::Directory);
+        let p = res.project.unwrap();
+        assert_eq!(p.id, "dir:pc:/nonexistent/home/me/notes");
+        assert_eq!(p.name, "/nonexistent/home/me/notes");
+        assert_eq!(p.root.as_deref(), Some("/nonexistent/home/me/notes"));
+
+        // Tool metadata still wins over the directory.
+        let res = r.resolve("/nonexistent/x", Some("git@github.com:me/r.git"));
+        assert_eq!(res.method, ResolveMethod::ToolMetadata);
+        // A relative path is no directory project.
+        assert_eq!(
+            r.resolve("relative/x", None).method,
+            ResolveMethod::Unresolved
+        );
+    }
+
+    #[test]
+    fn local_repository_ids_are_scoped_by_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("scratch");
+        init_repo(&main, None);
+        let r = Resolver::default().with_machine("pc");
+        let p = r.resolve(main.to_str().unwrap(), None).project.unwrap();
+        assert_eq!(p.id, format!("local:pc:{}", main.display()));
+        assert_eq!(p.name, "scratch");
+    }
+
+    #[test]
+    fn home_directories_display_as_tilde() {
+        let home = Path::new("/home/me");
+        assert_eq!(display_dir("/home/me", Some(home)), "~");
+        assert_eq!(display_dir("/home/me/a/b", Some(home)), "~/a/b");
+        assert_eq!(display_dir("/home/meow/a", Some(home)), "~/a");
+        assert_eq!(display_dir("/Users/them/DS/HW3", Some(home)), "~/DS/HW3");
+        assert_eq!(display_dir("/Users/them", None), "~");
+        assert_eq!(display_dir("/root/x", None), "~/x");
+        assert_eq!(display_dir("/rootless", None), "/rootless");
+        assert_eq!(display_dir("/tmp/x", Some(home)), "/tmp/x");
+        assert_eq!(display_dir("/home/", None), "/home/");
+        let p = directory_project("pc", "/", None).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str()), ("dir:pc:/", "/"));
     }
 }
