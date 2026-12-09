@@ -221,6 +221,23 @@ pub fn trunc_path(s: &str, n: usize) -> String {
     format!("…{keep}")
 }
 
+/// A project id in at most `n` characters: a machine-scoped id keeps its
+/// `dir:<machine>:` prefix and the end of its path, any other id its start.
+pub fn trunc_id(id: &str, n: usize) -> String {
+    if id.chars().count() <= n {
+        return id.to_string();
+    }
+    if let Some(machine) = tracti_model::project_machine(id) {
+        let at = id.find(machine).unwrap_or(0) + machine.len() + 1;
+        let (prefix, path) = id.split_at(at);
+        let room = n.saturating_sub(prefix.chars().count());
+        if room >= 8 {
+            return format!("{prefix}{}", trunc_path(path, room));
+        }
+    }
+    trunc(id, n)
+}
+
 /// A project name in at most `n` characters: a path keeps its end, a
 /// repository name its start.
 pub fn trunc_project(name: &str, n: usize) -> String {
@@ -321,6 +338,19 @@ mod tests {
         assert!(is_path_name("~") && is_path_name("~ (pc)") && !is_path_name("tracti"));
         assert_eq!(trunc_project("~ (workstation)", 12), "~ (workstat…");
         assert_eq!(trunc_project("~/a/b/notes (pc)", 14), "~/…/notes (pc)");
+    }
+
+    #[test]
+    fn ids_keep_their_machine_and_the_end_of_their_path() {
+        assert_eq!(trunc_id("github.com/me/app", 40), "github.com/me/app");
+        assert_eq!(
+            trunc_id("github.com/me/a-long-name", 16),
+            "github.com/me/a…"
+        );
+        assert_eq!(
+            trunc_id("dir:box:/home/me/Documents/notes", 24),
+            "dir:box:/…/notes"
+        );
     }
 
     #[test]

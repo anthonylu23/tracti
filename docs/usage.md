@@ -103,7 +103,8 @@ directory outside any repository is its own project, shown as its path
 muted in the TUI and the app; `tracti projects --unresolved` lists those
 directories, and `[[rules]]` in the config map one into a repository's
 project (see [configuration.md](configuration.md)). `no project` is left
-for usage whose directory is unknown.
+for usage whose directory is unknown. Tables shorten a long path to its
+end (`~/…/RDS/HW3`); `--json` has it whole.
 
 ## Plans, forecasts, misc and allocations
 

@@ -12,6 +12,10 @@ use tracti_model::{
     Status, TractiApi, TreeNode, TreeNodeKind, UnresolvedDir, UsageTable,
 };
 
+/// The most characters a project name or id takes in a table; a directory
+/// path keeps its end. `--json` has them whole.
+const PROJECT_CHARS: usize = 40;
+
 pub(crate) fn table(headers: &[&str]) -> Table {
     let mut t = Table::new();
     t.load_style(NOTHING);
@@ -62,11 +66,10 @@ impl Names {
     pub(crate) fn dim(&self, d: Dim, v: &str) -> String {
         match d {
             Dim::Project if v == "unassigned" => "no project".into(),
-            Dim::Project => self
-                .projects
-                .get(v)
-                .cloned()
-                .unwrap_or_else(|| v.to_string()),
+            Dim::Project => self.projects.get(v).map_or_else(
+                || tracti_view::fmt::trunc_id(v, PROJECT_CHARS),
+                |name| tracti_view::fmt::trunc_project(name, PROJECT_CHARS),
+            ),
             Dim::Account => self
                 .accounts
                 .get(v)
@@ -472,8 +475,8 @@ pub fn projects(projects: &[ProjectSummary]) {
     ]);
     for p in projects {
         tab.add_row(vec![
-            p.project.name.clone(),
-            p.project.id.clone(),
+            tracti_view::fmt::trunc_project(&p.project.name, PROJECT_CHARS),
+            tracti_view::fmt::trunc_id(&p.project.id, PROJECT_CHARS + 8),
             p.sessions.to_string(),
             p.machines.join(","),
             fmt::tokens(p.tokens.total()),
