@@ -394,6 +394,13 @@ repriced when any table's fingerprint changes.
   those tokens are metered at the model's input rate and the cost carries
   `estimated: true`, which propagates through every sum
   (`UsageRow.estimated_requests` counts them; the CLI prefixes `~`).
+- A model id is matched exactly, then by prefix (a trailing `*`), after
+  dropping a date suffix (`-20251001`); an id with no match is tried again
+  without a reasoning-effort suffix (`-high`, as Antigravity names Claude
+  models).
+- A provider that serves other makers' models (Antigravity: Claude and GPT)
+  lists their providers in its table's `[meta] priced_from`; models it does
+  not price itself are priced from those tables, at the makers' list prices.
 - Requests for unknown models are counted but reported as unpriced.
 
 ## Storage and migrations
@@ -416,8 +423,12 @@ Schema changes are new entries appended to `MIGRATIONS` in
   `message.id` + `requestId`, Codex `response_id`, …), so `tracti scan
   --full` or re-pulling a peer never double counts. Dedup changes need a test.
 - **Incremental parsers.** A parser consumes only complete lines from a
-  byte offset (or, for Antigravity's databases, from the first generation
-  still running) and carries state between passes in its per-file context.
+  byte offset (or, for Antigravity's databases, the generations after the
+  last one read plus those not final yet) and carries state between passes
+  in its per-file context. A parser fix that means files already read must
+  be read again bumps that provider's `tracti_collect::parser_version`: the
+  engine then drops the provider's cursors once (meta key
+  `parser_version:<provider>`), and stable keys keep the re-read exact.
 - **No prompt or response text, no tokens.** Metadata only; tests assert
   secrets do not leak.
 - **Disjoint token buckets.** `input` is uncached input; cache reads,

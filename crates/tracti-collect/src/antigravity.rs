@@ -21,15 +21,18 @@
 //!   assigned to it. Plan quota comes from `agy usage --json`
 //!   ([`crate::plan_meters::antigravity`]).
 //!
-//! Databases are read-only here, and are re-read from the first generation
-//! that had no usage yet (kept in the per-file context): rows are updated
-//! in place, so there is no byte offset to resume from.
+//! Databases are read-only here. Rows are updated in place, so there is no
+//! byte offset to resume from: a pass reads the generations after the last
+//! one seen, plus every generation not yet final (kept in the per-file
+//! context). A generation shows status 8 with no usage for a moment before
+//! it completes (status 3, with usage), and a failed one stays at 8: neither
+//! can be told apart when read, so both are re-read until final.
 
 use crate::util::{max_ts, min_ts};
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tracti_model::{
     IngestBatch, Provider, SessionKind, SessionObservation, TokenCounts, UsageEvent,
@@ -43,12 +46,26 @@ pub const CONVERSATIONS: &str = "conversations";
 /// `steps.step_type` of a model generation.
 const GENERATION_STEP: i64 = 15;
 
+/// Most generations re-read on every pass while not final. Failed
+/// generations stay pending for good; past this many, the oldest are dropped.
+const MAX_PENDING: usize = 64;
+
+/// `steps.status` values after which a generation with usage is complete:
+/// 3 (done) and 6 (seen once, with usage). Running (0–2) and 8 (briefly
+/// before done; also failed) are not.
+fn is_final(status: i64) -> bool {
+    matches!(status, 3..=7)
+}
+
 /// Per-file state carried between passes.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Ctx {
-    /// First step index to read on the next pass.
+    /// First step index not read yet.
     #[serde(default)]
     next_idx: i64,
+    /// Generations read before but not final yet: read again each pass.
+    #[serde(default)]
+    pending: BTreeSet<i64>,
     /// Model enum → model id, learned from `gen_metadata`.
     #[serde(default)]
     models: BTreeMap<u64, String>,
@@ -135,32 +152,41 @@ pub(crate) fn scan_conversation(
     }
 
     let mut batch = IngestBatch::default();
-    let mut first_pending: Option<i64> = None;
     let mut last_idx = ctx.next_idx - 1;
-    let mut stmt = conn.prepare(
-        "SELECT idx, status, metadata FROM steps WHERE step_type = ?1 AND idx >= ?2 ORDER BY idx",
-    )?;
-    let rows = stmt.query_map((GENERATION_STEP, ctx.next_idx), |r| {
+    let row = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, Option<Vec<u8>>>(2)?,
         ))
-    })?;
-    for row in rows {
-        let (idx, status, blob) = row?;
+    };
+    let mut rows = Vec::new();
+    {
+        let mut one = conn
+            .prepare("SELECT idx, status, metadata FROM steps WHERE step_type = ?1 AND idx = ?2")?;
+        for &idx in ctx.pending.range(..ctx.next_idx) {
+            rows.extend(one.query_row((GENERATION_STEP, idx), row).optional()?);
+        }
+        let mut after = conn.prepare(
+            "SELECT idx, status, metadata FROM steps WHERE step_type = ?1 AND idx >= ?2 ORDER BY idx",
+        )?;
+        for r in after.query_map((GENERATION_STEP, ctx.next_idx), row)? {
+            rows.push(r?);
+        }
+    }
+    let mut pending = BTreeSet::new();
+    for (idx, status, blob) in rows {
         last_idx = last_idx.max(idx);
         let md = pb::Msg::new(blob.as_deref().unwrap_or_default());
         let usage = md.msg(9);
-        let (Some(usage), Some(ts)) = (usage, md.msg(1).and_then(|t| timestamp(&t))) else {
-            // Still generating (status 0–2): read it again next time. A
-            // generation that ended without usage (failed, cancelled) is skipped.
-            if status <= 2 && first_pending.is_none() {
-                first_pending = Some(idx);
-            }
-            continue;
-        };
-        let Some(resp) = usage.str(7).filter(|r| !r.is_empty()) else {
+        let resp = usage.and_then(|u| u.str(7)).filter(|r| !r.is_empty());
+        let ts = md.msg(1).and_then(|t| timestamp(&t));
+        if !(resp.is_some() && ts.is_some() && is_final(status)) {
+            // Not final: read it again next pass. If it has usage already,
+            // it is emitted now too (the store merges repeats).
+            pending.insert(idx);
+        }
+        let (Some(usage), Some(resp), Some(ts)) = (usage, resp, ts) else {
             continue;
         };
         let model = by_response
@@ -191,7 +217,11 @@ pub(crate) fn scan_conversation(
             tokens,
         });
     }
-    ctx.next_idx = first_pending.unwrap_or(last_idx + 1);
+    while pending.len() > MAX_PENDING {
+        pending.pop_first();
+    }
+    ctx.pending = pending;
+    ctx.next_idx = last_idx + 1;
     batch.sessions.push(obs);
     Ok(crate::ScanOutput {
         batch,
@@ -544,9 +574,52 @@ mod tests {
 
         let u2 = usage("R2", 1427, 50, 100, 0, 5);
         add_step(&c, 1, 15, 3, step_md(1_796_000_002, Some(&u2)));
+        add_step(&c, 3, 15, 8, step_md(1_796_000_004, None)); // about to complete
         let out2 = scan_conversation(&p, out.ctx).unwrap();
         assert_eq!(out2.batch.events.len(), 1);
         assert_eq!(out2.batch.events[0].key, "antigravity:C1:R2");
+
+        // Status 8 without usage is how every generation looks for a moment
+        // before it completes: it is not given up on.
+        let u3 = usage("R3", 1427, 70, 0, 0, 7);
+        add_step(&c, 3, 15, 3, step_md(1_796_000_004, Some(&u3)));
+        add_step(&c, 4, 132, 3, step_md(1_796_000_005, None));
+        let out3 = scan_conversation(&p, out2.ctx).unwrap();
+        let keys: Vec<_> = out3.batch.events.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["antigravity:C1:R3"]);
+
+        // A failed generation (8 for good) stays pending; completed ones do not.
+        let ctx: Ctx = serde_json::from_value(out3.ctx.clone()).unwrap();
+        assert_eq!(ctx.pending, BTreeSet::from([2]));
+        assert_eq!(ctx.next_idx, 4);
+        let out4 = scan_conversation(&p, out3.ctx).unwrap();
+        assert!(out4.batch.events.is_empty());
+    }
+
+    #[test]
+    fn a_generation_with_usage_but_not_final_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, c) = conversation(dir.path());
+        add_step(
+            &c,
+            0,
+            15,
+            2,
+            step_md(1_796_000_001, Some(&usage("R1", 1, 10, 0, 0, 1))),
+        );
+        let out = scan_conversation(&p, serde_json::Value::Null).unwrap();
+        assert_eq!(out.batch.events[0].tokens.output, 1);
+        add_step(
+            &c,
+            0,
+            15,
+            3,
+            step_md(1_796_000_001, Some(&usage("R1", 1, 10, 0, 0, 9))),
+        );
+        let out2 = scan_conversation(&p, out.ctx).unwrap();
+        assert_eq!(out2.batch.events[0].tokens.output, 9);
+        let out3 = scan_conversation(&p, out2.ctx).unwrap();
+        assert!(out3.batch.events.is_empty());
     }
 
     #[test]

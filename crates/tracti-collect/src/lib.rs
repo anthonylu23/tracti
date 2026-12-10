@@ -142,6 +142,18 @@ pub struct ScanOutput {
     pub ctx: serde_json::Value,
 }
 
+/// Version of a provider's parsers. Bump it when a fix means files already
+/// read must be read again (e.g. records were missed): the engine then drops
+/// that provider's scan cursors once, and ingestion's stable keys keep the
+/// re-read from double counting. A version never recorded counts as 1.
+pub fn parser_version(provider: Provider) -> u32 {
+    match provider {
+        Provider::Claude | Provider::Codex => 1,
+        // 2: generations seen at status 8 before completing were dropped.
+        Provider::Antigravity => 2,
+    }
+}
+
 /// Parse `path` from `offset`, continuing from `ctx` (pass `Value::Null` on
 /// the first pass). Only complete (newline-terminated) lines are consumed.
 /// Databases (Antigravity) ignore `offset` and resume from `ctx`.

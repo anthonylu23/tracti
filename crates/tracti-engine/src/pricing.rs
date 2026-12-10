@@ -5,6 +5,11 @@
 //! override models. Cost is computed per request because long-context tiers
 //! depend on each request's prompt size.
 //!
+//! A model id may carry a reasoning-effort suffix (Antigravity's
+//! `claude-opus-5-5-high`); it is ignored when the id itself has no price.
+//! A provider that serves other makers' models names their tables in
+//! `priced_from`, and those models are priced at their makers' list prices.
+//!
 //! A cache rate may be omitted when the provider does not publish one. Those
 //! tokens are then charged at the standard input rate and the cost is marked
 //! `estimated`, so interfaces can flag it.
@@ -58,6 +63,10 @@ pub struct Meta {
     pub source: Option<String>,
     #[serde(default)]
     pub web_search_per_1k: f64,
+    /// Providers whose tables price the models this file does not list
+    /// (e.g. Antigravity serving Claude and GPT models).
+    #[serde(default)]
+    pub priced_from: Vec<Provider>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -100,9 +109,33 @@ impl PriceBook {
         &self.files
     }
 
-    /// The price entry and provider metadata for a model.
+    /// The price entry and provider metadata for a model: from the
+    /// provider's own tables, else from those its tables name in
+    /// `priced_from`. An id with no price of its own is tried again without
+    /// a reasoning-effort suffix.
     pub fn lookup(&self, provider: Provider, model: &str) -> Option<(&Meta, &ModelPrice)> {
         let model = strip_date_suffix(model);
+        let mut providers = vec![provider];
+        for f in self
+            .files
+            .iter()
+            .rev()
+            .filter(|f| f.meta.provider == provider)
+        {
+            for p in &f.meta.priced_from {
+                if !providers.contains(p) {
+                    providers.push(*p);
+                }
+            }
+        }
+        let ids = [Some(model), strip_effort_suffix(model)];
+        providers
+            .iter()
+            .find_map(|&p| ids.iter().flatten().find_map(|id| self.lookup_in(p, id)))
+    }
+
+    /// [`PriceBook::lookup`] in one provider's tables, for an exact id.
+    fn lookup_in(&self, provider: Provider, model: &str) -> Option<(&Meta, &ModelPrice)> {
         for file in self
             .files
             .iter()
@@ -163,6 +196,16 @@ impl PriceBook {
             estimated,
         })
     }
+}
+
+/// `claude-opus-5-5-high` → `claude-opus-5-5`. The suffixes are agy's
+/// `--effort` levels.
+fn strip_effort_suffix(model: &str) -> Option<&str> {
+    const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+    model
+        .rsplit_once('-')
+        .filter(|(_, tail)| EFFORTS.contains(tail))
+        .map(|(head, _)| head)
 }
 
 /// `claude-3-5-sonnet-20241022` → `claude-3-5-sonnet`.
@@ -252,6 +295,34 @@ mod tests {
         // `claude-opus-5` must not swallow `claude-opus-5-5`.
         let (_, p) = book.lookup(Provider::Claude, "claude-opus-5-5").unwrap();
         assert!(close(p.rates.input, 4.0));
+    }
+
+    #[test]
+    fn antigravity_prices_third_party_models_at_their_makers_rates() {
+        let book = PriceBook::builtin();
+        // As agy names it: the effort level is part of the id.
+        let (meta, p) = book
+            .lookup(Provider::Antigravity, "claude-opus-5-5-high")
+            .unwrap();
+        assert_eq!(meta.provider, Provider::Claude);
+        assert!(close(p.rates.input, 4.0));
+        let (meta, _) = book.lookup(Provider::Antigravity, "gpt-6.2-sol").unwrap();
+        assert_eq!(meta.provider, Provider::Codex);
+        // Its own models still come from its own table.
+        let (meta, _) = book.lookup(Provider::Antigravity, "gemini-4-neon").unwrap();
+        assert_eq!(meta.provider, Provider::Antigravity);
+        // Fallbacks are one-way, and an unknown id stays unpriced.
+        assert!(book.lookup(Provider::Claude, "gemini-4-neon").is_none());
+        assert!(
+            book.lookup(Provider::Antigravity, "claude-unknown-high")
+                .is_none()
+        );
+        // Only effort words are stripped.
+        assert_eq!(
+            strip_effort_suffix("claude-opus-5-5-xhigh"),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(strip_effort_suffix("gpt-6-luna"), None);
     }
 
     #[test]

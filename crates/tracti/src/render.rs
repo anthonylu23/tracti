@@ -669,6 +669,7 @@ pub fn pricing(book: &PriceBook, json: bool) -> Result<()> {
                     "provider": f.meta.provider,
                     "as_of": f.meta.as_of,
                     "source": f.meta.source,
+                    "priced_from": f.meta.priced_from,
                     "models": f.models.iter().map(|m| serde_json::json!({
                         "match": m.patterns,
                         "input": m.rates.input,
@@ -715,6 +716,18 @@ pub fn pricing(book: &PriceBook, json: bool) -> Result<()> {
         }
     }
     println!("{tab}");
+    for f in book
+        .files()
+        .iter()
+        .filter(|f| !f.meta.priced_from.is_empty())
+    {
+        let from: Vec<String> = f.meta.priced_from.iter().map(|p| p.to_string()).collect();
+        println!(
+            "{}: other models priced from the {} tables (a trailing effort level such as -high is ignored).",
+            f.meta.provider,
+            from.join(", ")
+        );
+    }
     println!("~ not published: metered at the input rate and flagged as estimated.");
     println!(
         "USD per 1M tokens. Tables: pricing/*.toml (compiled in); override with [pricing] file = … in the config."

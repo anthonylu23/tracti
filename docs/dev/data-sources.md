@@ -222,7 +222,8 @@ redirects to <https://learn.chatgpt.com/docs/hooks>):
 ## Antigravity CLI
 
 Observed on a Linux machine, 2026-12-06, with `agy` (models
-`gemini-4-neon` and `gemini-4-carbon`).
+`gemini-4-neon` and `gemini-4-carbon`); Claude models through agy and the
+life of a generation step observed 2026-12-09.
 
 Location: `~/.gemini/antigravity-cli/`. Everything is SQLite in WAL mode,
 so new rows land in `<db>-wal` until a checkpoint: the scanner watches the
@@ -246,13 +247,29 @@ wire format and cross-checked across every conversation.
   tokens. Input (2) and cached input (5) are disjoint: a follow-up turn
   shows `2 = 2253, 5 = 12687` after a first turn of `2 = 12954`.
   `status` 3 is done; one generation with status 8 had no usage (failed),
-  one with status 6 had usage. Steps are updated in place, so a parser
-  re-reads from the first generation still running (status 0–2).
+  one with status 6 had usage. **Status 8 is also transient**: polling a
+  conversation every 10 ms while `agy -p` ran, the generation step appeared
+  as status 8 with no usage message (metadata fields 1, 3, 6, 11, 12, 20,
+  26, 35) and 70 ms later was status 3 with usage (adding 7, 8, 9, 32); no
+  0–2 state was seen. A scan landing in that window cannot tell it from a
+  failure, so the parser re-reads every generation without usage and a
+  final status (3, 6) on each pass. Before that fix, about 8% of
+  generations on one machine (179 of 2,126) had been read at status 8 and
+  dropped.
 - `gen_metadata`: one row per generation attempt; field 1.4 repeats the
   usage message, field 1.19 the model id (`gemini-4-neon`), 1.21 a display
   name (`Gemini 4 Neon (High)`), 1.20 key/value pairs (`cascade_id`,
   `used_claude`, …). Rows that never got usage carry only field 1.4.1.
   Joined to steps by response id; usage per response matched exactly.
+- Claude through agy (three conversations, 2026-12-09): model id
+  `claude-opus-5-5-high`, display name `Claude Opus 5.5 (High)`: unlike
+  Gemini's, the id carries the effort level. Enum `1402`; 1.20 has
+  `used_claude`, `used_non_gemini_model` = `true` and `model_enum` =
+  `MODEL_PLACEHOLDER_M402`. Response ids look like `req_vrtx_…` (unique);
+  usage fields 11 and 12 repeat the response id, 6 is 26, and there is no
+  thinking field (9) and no cache-write count: 3 = 10, with 2 and 5 as for
+  Gemini. Priced at Anthropic's list price (`priced_from` in
+  `pricing/google.toml`).
 - `parent_references`, `executor_metadata`, `battle_mode_infos` were empty
   everywhere.
 

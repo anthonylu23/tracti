@@ -256,6 +256,30 @@ fn rescans_are_incremental_and_idempotent() {
 }
 
 #[test]
+fn a_parser_version_change_rereads_that_providers_files_once() {
+    let f = fixture();
+    let mut e = engine(&f);
+    e.scan(false).unwrap();
+    let before = e.usage(&UsageQuery::default()).unwrap().total.requests;
+    // Cursors made by an older Codex parser.
+    e.store_mut().meta_set("parser_version:codex", "0").unwrap();
+    drop(e);
+
+    let mut e = engine(&f);
+    let r = e.scan(false).unwrap();
+    assert_eq!(
+        (r.files_scanned, r.events),
+        (1, 1),
+        "only Codex's file is read again"
+    );
+    let t = e.usage(&UsageQuery::default()).unwrap();
+    assert_eq!(t.total.requests, before, "re-reading does not double count");
+    drop(e);
+    let mut e = engine(&f);
+    assert_eq!(e.scan(false).unwrap().files_scanned, 0, "and only once");
+}
+
+#[test]
 fn rules_and_reresolution() {
     let f = fixture();
     {

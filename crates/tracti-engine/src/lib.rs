@@ -67,6 +67,8 @@ const RULES_FP_KEY: &str = "rules_fingerprint";
 const MACHINE_KEY: &str = "machine_name";
 /// Bump when project resolution logic changes, to re-resolve stored directories.
 const RESOLVER_VERSION: u32 = 3;
+/// Meta key prefix of the parser version a provider's cursors were made with.
+const PARSER_VERSION_KEY: &str = "parser_version:";
 
 /// What an engine is built from besides its store.
 struct Parts {
@@ -257,6 +259,22 @@ impl Engine {
     /// Reprice or re-resolve stored data when price tables or rules changed.
     fn refresh_derived(&mut self) -> Result<()> {
         self.store.tx(|tx| tx.update_session_roots())?;
+        // A parser fix re-reads that provider's files on the next scan.
+        for p in tracti_model::Provider::ALL {
+            let key = format!("{PARSER_VERSION_KEY}{p}");
+            let want = tracti_collect::parser_version(p);
+            let have: u32 = self
+                .store
+                .meta_get(&key)?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            if have != want {
+                self.store.tx(|tx| {
+                    tx.clear_provider_cursors(p)?;
+                    tx.meta_set(&key, &want.to_string())
+                })?;
+            }
+        }
         let fp = self.pricing.fingerprint();
         if self.store.meta_get(PRICING_FP_KEY)?.as_deref() != Some(fp.as_str()) {
             self.reprice()?;

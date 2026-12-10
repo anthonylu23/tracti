@@ -823,6 +823,15 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Forget one provider's scan cursors: its files are read from the start.
+    pub fn clear_provider_cursors(&self, provider: Provider) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM files WHERE provider = ?1",
+            [provider_col(provider)],
+        )?;
+        Ok(())
+    }
+
     /// [`Store::meta_set`] inside this transaction.
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(

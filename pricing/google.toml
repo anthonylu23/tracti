@@ -9,11 +9,17 @@
 #   https://cloud.google.com/model-garden/pricing (global endpoint, from 2026-12-01).
 # The Developer API publishes no cache-write rate (Antigravity reports no cache writes),
 # so none is set. Thinking tokens are billed as output.
+#
+# Antigravity also serves Claude and GPT models (ids such as `claude-opus-5-5-high`, the
+# effort level appended; seen 2026-12-09). Those are priced at their makers' list prices,
+# from anthropic.toml and openai.toml (`priced_from`), so no rates are copied here.
+# agy reports no cache writes for these either, so none are charged.
 
 [meta]
 provider = "antigravity"
 as_of = "2026-12-06"
 source = "https://ai.google.dev/gemini-api/docs/latest-model"
+priced_from = ["claude", "codex"]
 
 [[model]]
 match = ["gemini-4-neon"]
