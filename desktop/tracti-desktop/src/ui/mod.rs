@@ -92,11 +92,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(PAD)
-                .pt(6.0)
-                .pb(PAD)
                 .items_center()
-                .child(col().w(c.width).gap(28.0).child(body)),
+                // The margins sit on the content, not the scroll view: a
+                // scroll view's own padding is not part of what it scrolls,
+                // so the last row would stop flush with the window's edge.
+                .child(
+                    col()
+                        .px(PAD)
+                        .pt(6.0)
+                        .pb(PAD)
+                        .child(col().w(c.width).gap(28.0).child(body)),
+                ),
         );
     if let Some(m) = message(s, p) {
         main = main.child(m);

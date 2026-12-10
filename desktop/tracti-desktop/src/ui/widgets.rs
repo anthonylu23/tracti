@@ -361,12 +361,18 @@ pub fn head(s: &str, w: f32, p: Paint, right: bool) -> El {
     }
 }
 
+/// How far a row's fill reaches past its text on each side. Rows bleed
+/// into the margin by as much, so their text lines up with the titles and
+/// controls above them rather than sitting indented.
+pub const ROW_INSET: f32 = 8.0;
+
 /// A table row: cells with gaps, selection filled, hover tinted.
 pub fn table_row(p: Paint, key: String, selected: bool, cells: Vec<El>) -> El {
     row()
         .key(key)
         .h(28.0)
-        .px(8.0)
+        .px(ROW_INSET)
+        .mx(-ROW_INSET)
         .gap(12.0)
         .items_center()
         .radius(6.0)
@@ -382,7 +388,8 @@ pub fn table_row(p: Paint, key: String, selected: bool, cells: Vec<El>) -> El {
 pub fn header_row(cells: Vec<El>) -> El {
     row()
         .h(22.0)
-        .px(8.0)
+        .px(ROW_INSET)
+        .mx(-ROW_INSET)
         .gap(12.0)
         .items_center()
         .children(cells)

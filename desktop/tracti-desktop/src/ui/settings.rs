@@ -169,11 +169,6 @@ fn group(p: Paint, title: &str, rows: Vec<El>) -> El {
     }
     col()
         .gap(8.0)
-        .child(
-            text(title.to_string())
-                .font(theme::HEADING)
-                .color(p.muted)
-                .ml(4.0),
-        )
+        .child(text(title.to_string()).font(theme::HEADING).color(p.muted))
         .child(card)
 }

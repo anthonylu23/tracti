@@ -176,6 +176,10 @@ colors, and uses the room a window has:
 - Layout follows the window, by rules rather than sizes:
   - the content is at most 1320 pt wide and centres past that (toolbar
     included), so rows stay readable end to end;
+  - one left and one right edge: titles, controls and every row's text
+    start and end on the content's edges; a row's hover and selection
+    fill reaches 8 pt past them into the margin, and the margin stays
+    below the last row when scrolled to the end;
   - plan cards and share panels fill as many columns as fit (cards at
     least 340 pt, panels 340 pt, three at most), each block going to the
     shortest column, so a tall card never leaves a row-sized hole; blocks
