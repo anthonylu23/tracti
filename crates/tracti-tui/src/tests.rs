@@ -1182,7 +1182,16 @@ fn overview_renders_header_costs_chart_and_gauges() {
         assert_has(claude, "1 sess");
         assert_has(claude, "97%");
         assert_has(claude, "$1,201");
-        assert_has(&s, "Overview  Sessions  Projects");
+        let tabs = s
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tabs.join(" "),
+            "Overview Sessions Projects Models Machines Explore Efficiency Compute Usage"
+        );
         // Global keys moved to the help; the footer keeps range and help.
         assert_has(&s, "r range   ? help");
         assert!(!s.contains("api-equiv"), "{s}");
@@ -1654,13 +1663,17 @@ fn tab_switching_requests_the_view() {
     let reqs = app.on_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
     assert_eq!(app.tab, Tab::Efficiency);
     assert_eq!(slots(&reqs), vec![vec![Slot::Efficiency]]);
+    let reqs = app.switch_tab(Tab::Machines);
+    assert_eq!(slots(&reqs), vec![vec![Slot::Machines]]);
+    let reqs = app.on_key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE));
+    assert_eq!(slots(&reqs), vec![vec![Slot::Compute]]);
     app.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.tab, Tab::Projects);
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert_eq!(app.tab, Tab::Efficiency, "wraps around");
+    assert_eq!(app.tab, Tab::Compute, "wraps around");
     app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.tab, Tab::Overview);
     let reqs = app.on_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
@@ -1672,7 +1685,7 @@ fn tab_switching_requests_the_view() {
 #[test]
 fn switching_tabs_after_load_sends_no_request() {
     let (mut app, _fake) = loaded();
-    for c in ['2', '3', '4', '5', '6', '7', '1'] {
+    for c in ['2', '3', '4', '5', '6', '7', '8', '1'] {
         let reqs = app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         assert!(reqs.is_empty(), "tab {c} asked for {:?}", slots(&reqs));
     }
@@ -1714,6 +1727,7 @@ fn a_scan_reloads_the_tab_and_preloads_the_rest() {
         Slot::Tree,
         Slot::Models,
         Slot::Machines,
+        Slot::Compute,
         Slot::Explore,
         Slot::Efficiency,
     ] {
@@ -3076,17 +3090,23 @@ fn cards_show_idle_windows_early_resets_and_unmetered_usage() {
     assert_has(&s, "none on disk");
 }
 
-/// Machines & compute: a row per machine with its resources, a row per
+/// Compute Usage has a row per machine with its resources, a row per
 /// extra GPU, and a note for a machine whose tracti reports none; columns
 /// give way on a narrow terminal; the section reloads on its timer.
 #[test]
-fn compute_section_shows_each_machines_resources() {
+fn compute_usage_shows_each_machines_resources() {
     let (mut app, fake) = loaded();
     ch(&mut app, &fake, '5');
     assert_eq!(app.tab, Tab::Machines);
     let s = render(&mut app, 200, 40);
-    assert_has(&s, "Machines & compute");
+    assert_has(&s, "ACCOUNTS");
+    assert!(!s.contains("last hour"));
+    ch(&mut app, &fake, '8');
+    assert_eq!(app.tab, Tab::Compute);
+    let s = render(&mut app, 200, 40);
+    assert_has(&s, "Compute Usage");
     assert_has(&s, "COMPUTE");
+    assert!(!s.contains("ACCOUNTS"));
     let row = s
         .lines()
         .find(|l| l.contains("testbox") && l.contains('%'))
@@ -3128,13 +3148,13 @@ fn compute_section_shows_each_machines_resources() {
 
 /// An older server without `GET /v1/system`: the section says so.
 #[test]
-fn compute_section_against_an_old_server() {
+fn compute_usage_against_an_old_server() {
     let mut fake = Fake::new();
     fake.phase3 = false;
     let mut app = App::new(false);
     let first = app.startup();
     pump(&mut app, &fake, first);
-    ch(&mut app, &fake, '5');
+    ch(&mut app, &fake, '8');
     assert!(app.compute.as_ref().is_some_and(|c| c.unsupported));
     let s = render(&mut app, 160, 40);
     assert_has(&s, "too old to report resources");
@@ -3237,7 +3257,7 @@ fn tables_end_at_the_right_edge() {
 fn wide_terminals_center_the_max_width_screen() {
     use crate::ui::MAX_WIDTH;
     let (mut app, fake) = loaded();
-    for tab in ['1', '2', '3', '4', '5', '6', '7'] {
+    for tab in ['1', '2', '3', '4', '5', '6', '7', '8'] {
         ch(&mut app, &fake, tab);
         let at_max = render(&mut app, MAX_WIDTH, 40);
         let wide = render(&mut app, MAX_WIDTH + 80, 40);

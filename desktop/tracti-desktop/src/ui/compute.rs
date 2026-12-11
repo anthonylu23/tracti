@@ -1,4 +1,4 @@
-//! The compute section of Machines & compute: a card per machine with
+//! Compute Usage shows a card per machine with
 //! meters for CPU, memory, swap, GPUs and disk, temperatures, load and
 //! uptime, and an hour of CPU and GPU use.
 
@@ -38,7 +38,7 @@ pub fn view(s: &State, c: Ctx) -> El {
     let mut out = col().key("compute").gap(12.0);
     let Some(data) = &s.compute else {
         return out
-            .child(section(p, "Compute", None))
+            .child(section(p, "Resources", None))
             .child(if s.is_pending(Slot::Compute) {
                 widgets::loading(p)
             } else {
@@ -48,9 +48,9 @@ pub fn view(s: &State, c: Ctx) -> El {
     let aside = if data.unsupported {
         "the server's tracti is too old to report resources"
     } else {
-        "sampled every few seconds; peers as of their last pull"
+        "Last hour · Local samples every 5s · Peers as of their last pull"
     };
-    out = out.child(section(p, "Compute", Some(aside.to_string())));
+    out = out.child(section(p, "Resources", Some(aside.to_string())));
     if data.machines.is_empty() {
         return out.child(note(p, "No machines"));
     }

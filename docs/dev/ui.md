@@ -210,7 +210,7 @@ colors, and uses the room a window has:
 
 ```
  tracti   $4,229.00* · 7d                 ▲ 1 over   ● 3 machines · 7s
-  Overview  Sessions  Projects  Models  Machines & compute  Explore  Efficiency
+  Overview  Sessions  Projects  Models  Machines  Explore  Efficiency  Compute Usage
 
  …body, one cell of margin each side…
 
@@ -227,8 +227,9 @@ colors, and uses the room a window has:
   count (or `via host` for a remote server), and freshness: `syncing`
   while a sync (a rescan) runs, else the age of the data. Views loading
   never show here.
-- **Tabs.** Names only; the active one in accent and bold. Abbreviated to
-  four letters when they do not fit. Keys `1`–`7` are in the help.
+- **Tabs.** The active name is bold in the accent color. Narrow terminals
+  reduce spacing first, then abbreviate inactive names to four letters.
+  Keys `1`–`8` are in the help.
 - **Footer.** The current view's keys on the left, `r range` and `? help`
   on the right. Messages replace it for a few seconds (errors in danger).
 - **Loading.** Data syncs on the timer, on `R` (which also pulls peers and
@@ -290,7 +291,7 @@ they fit beside the longest name), last, sessions, tokens, cost. `⏎`
 explores the line by project (filtered by model, and by provider on a
 provider's line or when there is one).
 
-**Machines & compute.** First a `COMPUTE` section: one row per machine
+**Compute Usage.** The TUI shows one row per machine
 with a dot (accent when every reading is fine, warn or danger for the
 worst one, warn when the sample is stale), seen, CPU %, an hour of CPU as
 a sparkline, CPU temperature, load, memory, swap, the main GPU's use,
@@ -302,10 +303,12 @@ minutes is muted, and machines that never reported are named on a muted
 line under the table. The section reloads every 10 s while shown
 (samples send no update events). The desktop shows a card per machine
 instead: a meter per resource and two hour-long column charts.
-Below the narrow width the desktop's machines table drops the version
-column and the accounts table the account id, so names keep 96 pt.
+The desktop hides the range selector here because the charts cover a
+fixed hour.
 
-Then the machines: each machine with a status dot (accent fresh, warn lagging
+**Machines.** At narrow widths the desktop's machines table drops the
+version column and the accounts table drops the account id, so names keep
+96 pt. Each machine has a status dot (accent fresh, warn lagging
 or unreachable), os, version, last seen, lag, then its usage in range;
 peers that failed to pull on warn lines below. The section aside says
 whose database it is and how many peers it pulls. The detected accounts,

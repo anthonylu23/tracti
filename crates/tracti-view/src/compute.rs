@@ -1,12 +1,11 @@
-//! The compute section of the Machines & compute view: how the TUI and the
-//! desktop read a machine's resource sample (levels, staleness, labels,
-//! sparkline series), so both agree.
+//! Shared levels, staleness, labels and sparkline series for Compute Usage
+//! in the TUI and desktop app.
 
 use chrono::{DateTime, Duration, Utc};
 use std::time::Duration as StdDuration;
 use tracti_model::{LoadAvg, MachineSystem, SystemPoint, SystemSample};
 
-/// How often a client reloads the compute section while it is shown.
+/// How often a client reloads Compute Usage while it is shown.
 pub const RELOAD_EVERY: StdDuration = StdDuration::from_secs(10);
 
 /// The span the sparklines cover.

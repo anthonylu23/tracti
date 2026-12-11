@@ -94,7 +94,8 @@ the app migrates and scans the database it opens. `cargo test` in
 `desktop/` runs the views on Rune's test runtime over an engine fed
 synthetic logs (`src/tests.rs`).
 
-The `update` scene shows a synthetic newer release in the sidebar.
+The `compute` scene shows the resource cards and `machines` shows sync status,
+usage and accounts. The `update` scene shows a synthetic newer release in the sidebar.
 Interactive runs pick up the one-shot check on the regular UI tick.
 Headless runs never fetch release metadata.
 

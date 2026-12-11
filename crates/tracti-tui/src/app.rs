@@ -35,10 +35,11 @@ pub enum Tab {
     Machines,
     Explore,
     Efficiency,
+    Compute,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Sessions,
         Tab::Projects,
@@ -46,6 +47,7 @@ impl Tab {
         Tab::Machines,
         Tab::Explore,
         Tab::Efficiency,
+        Tab::Compute,
     ];
 
     pub fn title(self) -> &'static str {
@@ -54,7 +56,8 @@ impl Tab {
             Tab::Sessions => "Sessions",
             Tab::Projects => "Projects",
             Tab::Models => "Models",
-            Tab::Machines => "Machines & compute",
+            Tab::Machines => "Machines",
+            Tab::Compute => "Compute Usage",
             Tab::Explore => "Explore",
             Tab::Efficiency => "Efficiency",
         }
@@ -675,7 +678,7 @@ pub struct App {
     pub projects: ProjectsView,
     pub models: ModelsView,
     pub machines: Option<MachinesData>,
-    /// Each machine's resources (Machines & compute), reloaded on a timer.
+    /// Each machine's resources (Compute Usage), reloaded on a timer.
     pub compute: Option<ComputeData>,
     /// When `compute` last arrived.
     compute_at: Option<Instant>,
@@ -839,6 +842,8 @@ impl App {
             Tab::Models => self.want(&mut out, range.into(), Job::Models { from }, promote),
             Tab::Machines => {
                 self.want(&mut out, range.into(), Job::Machines { from }, promote);
+            }
+            Tab::Compute => {
                 let job = Job::Compute {
                     history_secs: tracti_view::compute::HISTORY_SECS,
                 };
@@ -898,10 +903,10 @@ impl App {
         self.load(true)
     }
 
-    /// Reload the compute section every [`tracti_view::compute::RELOAD_EVERY`]
+    /// Reload Compute Usage every [`tracti_view::compute::RELOAD_EVERY`]
     /// while it is shown (resource samples send no update events).
     pub fn compute_tick(&mut self) -> Vec<Request> {
-        if self.tab != Tab::Machines || self.is_pending(Slot::Compute) {
+        if self.tab != Tab::Compute || self.is_pending(Slot::Compute) {
             return Vec::new();
         }
         // Timed from the last answer or attempt, so a failing server is
@@ -1366,7 +1371,7 @@ impl App {
                 self.show_help = true;
                 return Vec::new();
             }
-            KeyCode::Char(c @ '1'..='7') => {
+            KeyCode::Char(c @ '1'..='8') => {
                 let tab = Tab::ALL[(c as usize) - ('1' as usize)];
                 return self.switch_tab(tab);
             }
@@ -1389,7 +1394,7 @@ impl App {
         }
         match self.tab {
             Tab::Overview => self.on_overview_key(key),
-            Tab::Machines => Vec::new(),
+            Tab::Machines | Tab::Compute => Vec::new(),
             Tab::Sessions if key.code == KeyCode::Char('v') => self.toggle_sessions_view(),
             Tab::Sessions if self.sessions.flat => self.on_sessions_key(key),
             Tab::Sessions => self.on_tree_key(key),

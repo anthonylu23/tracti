@@ -1,6 +1,4 @@
-//! Machines & compute: each machine's resources (see [`super::compute`]),
-//! status, version, freshness and usage in range; failed pulls; the
-//! detected logins with their usage.
+//! Machine status, sync and usage by machine and account.
 
 use super::Ctx;
 use super::overview::title_case;
@@ -27,15 +25,7 @@ fn account_usage<'a>(m: &'a MachinesData, p: Provider, id: &str) -> Option<&'a U
     })
 }
 
-/// Compute on top, then machines and accounts.
 pub fn view(s: &State, c: Ctx) -> El {
-    col()
-        .gap(26.0)
-        .child(super::compute::view(s, c))
-        .child(machines(s, c))
-}
-
-fn machines(s: &State, c: Ctx) -> El {
     let p = c.p;
     let now = Utc::now();
     let Some(m) = &s.machines else {
@@ -81,7 +71,7 @@ fn machines(s: &State, c: Ctx) -> El {
     let mut table = col()
         .key("machines")
         .gap(1.0)
-        .child(section(p, "Machines", None).mb(6.0))
+        .child(section(p, "Status and usage", None).mb(6.0))
         .child(header_row(hdr));
     for (i, mm) in st.machines.iter().enumerate() {
         let synced = mm.last_sync.unwrap_or(mm.last_seen);

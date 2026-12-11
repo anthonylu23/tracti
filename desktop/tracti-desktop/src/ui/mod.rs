@@ -65,7 +65,7 @@ const MAX_CONTENT: f32 = 1320.0;
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.dark.unwrap_or_else(|| cx.system_dark());
     let p = Paint::new(dark, cx.accent());
-    let (w, _) = cx.window_size();
+    let (w, h) = cx.window_size();
     let c = Ctx {
         p,
         chrome: cx.chrome_insets(),
@@ -77,6 +77,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         View::Projects => projects::view(s, c),
         View::Models => models::view(s, c),
         View::Machines => machines::view(s, c),
+        View::Compute => compute::view(s, c),
         View::Explore => explore::view(s, c),
         View::Efficiency => efficiency::view(s, c),
         View::Settings => settings::view(s, c),
@@ -113,18 +114,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(p.bg)
-        .child(sidebar(s, c))
+        .child(sidebar(s, c, h))
         .child(main)
 }
 
-fn nav_row(s: &State, p: Paint, v: View) -> El {
+fn nav_row(s: &State, p: Paint, v: View, height: f32) -> El {
     let active = s.view == v;
     row()
         .key(format!("nav-{}", v.key()))
         .role("tab")
         .label(v.title())
         .checked(active)
-        .h(30.0)
+        .h(height)
         .px(10.0)
         .items_center()
         .radius(7.0)
@@ -142,15 +143,19 @@ fn nav_row(s: &State, p: Paint, v: View) -> El {
         )
 }
 
-fn sidebar(s: &State, c: Ctx) -> El {
+fn sidebar(s: &State, c: Ctx, height: f32) -> El {
     let p = c.p;
+    // Leave room for the update prompt, peer errors and Settings below eight tabs.
+    let compact = height - c.chrome.height < 490.0;
+    let gap = if compact { 8.0 } else { 18.0 };
+    let tab_height = if compact { 26.0 } else { 30.0 };
     let mut nav = col().key("nav").gap(2.0).px(10.0);
     for v in View::ALL {
-        nav = nav.child(nav_row(s, p, v));
+        nav = nav.child(nav_row(s, p, v, tab_height));
     }
     let mut bottom = col().gap(8.0);
     if let Some(release) = &s.update {
-        bottom = bottom.child(update_button(release, p));
+        bottom = bottom.child(update_button(release, p).key("update"));
     }
     col()
         .key("sidebar")
@@ -158,10 +163,10 @@ fn sidebar(s: &State, c: Ctx) -> El {
         .h_full()
         .fill(p.sidebar)
         .pb(12.0)
-        .gap(18.0)
+        .gap(gap)
         // Under the traffic lights: a band that moves the window.
         .child(
-            el().h(c.chrome.height.max(18.0) - 18.0)
+            el().h(c.chrome.height.max(gap) - gap)
                 .w_full()
                 .window_drag(),
         )
@@ -178,7 +183,7 @@ fn sidebar(s: &State, c: Ctx) -> El {
         .child(
             bottom
                 .child(machines_line(s, p))
-                .child(col().px(10.0).child(nav_row(s, p, View::Settings))),
+                .child(col().px(10.0).child(nav_row(s, p, View::Settings, 30.0))),
         )
 }
 
@@ -285,7 +290,7 @@ fn toolbar(s: &State, c: Ctx) -> El {
         left = left.child(a);
     }
     let mut right = row().gap(10.0).items_center();
-    if s.view != View::Settings {
+    if !matches!(s.view, View::Settings | View::Compute) {
         let ranges = crate::settings::RANGES;
         let labels: Vec<&str> = ranges.iter().map(|r| range_short(*r)).collect();
         let at = ranges.iter().position(|r| *r == s.range);

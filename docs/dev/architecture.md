@@ -491,7 +491,7 @@ repriced when any table's fingerprint changes.
 
 ## System resources
 
-The Machines & compute view, `tracti compute` and `GET /v1/system` show
+The Compute Usage view, `tracti compute` and `GET /v1/system` show
 each machine's CPU, memory, swap, GPUs, temperatures, disk, load and
 uptime. With no daemon, each machine samples itself
 (`tracti_collect::system::Sampler`; sources in
@@ -515,7 +515,7 @@ never passed on: `system_latest` keeps each machine's newest full sample
 `system_points` keeps compact points (CPU, memory and main-GPU use, CPU and
 GPU temperature) keyed by (machine, time), pruned after 24 hours. A stored
 sample is not counted as a pulled row, so it sends no `UpdateEvent` and
-does not reload every view; clients reload the compute section on their
+does not reload every view; clients reload Compute Usage on their
 own 10 s timer while it is shown. Sparklines average the points into time
 slots over the last hour, leaving slots without points empty (no client
 was sampling, or the peer was unreachable).

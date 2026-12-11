@@ -7,8 +7,8 @@ tracti --remote http://desktop:7878 tui     # another machine's `tracti serve`
 
 ## Views and keys
 
-`tracti tui` has seven views (`1`–`7` or `Tab`): overview, sessions,
-projects, models, machines & compute, explore and efficiency. `r` cycles the range,
+Use `1`–`8` or `Tab` to switch between Overview, Sessions, Projects, Models,
+Machines, Explore, Efficiency and Compute Usage. `r` cycles the range,
 `R` syncs now (rescans local logs, pulls peers, polls meters), `?` lists
 every key and `q` quits.
 
@@ -44,20 +44,21 @@ restarting the TUI ([multi-machine.md](multi-machine.md#adding-machines)).
   usage, with the provider it ran through (`via`). A model used through
   several providers (a Claude model in Claude Code and Antigravity) gets a
   line per provider below it, and `Enter` explores the line by project.
-- **Machines & compute** starts with each machine's resources: CPU use
+- **Machines** (`5`) lists each machine's version, sync status and usage,
+  followed by accounts and plan history.
+- **Compute Usage** (`8`) shows each machine's CPU use
   (with the last hour as a sparkline) and temperature, load, memory, swap,
   the GPU's use, memory and temperature (another GPU gets a row of its
   own), disk and uptime; yellow from 85 % (or 85 °C), red from 95. This
   machine is sampled every 5 seconds, peers when they are pulled (every 30
   seconds), so a peer is as current as its `seen` column; the section
   reloads every 10 seconds while shown. A machine whose `tracti` is older
-  than this feature is listed as reporting nothing. Then each machine's
-  version, freshness and usage, and the accounts.
+  than this feature is listed as reporting nothing.
 - **Explore** shows its filters as a path (`⌫` goes up); `←`/`→` and
   `space` pick what to group by, and `/` filters by a value of the
   highlighted dimension, picked from a list.
 
-Every view other than the overview ends its rows with the same
+The detailed usage tables end their rows with the same
 `sessions  tokens  cost` columns. A directory outside any git repository
 is its own project, shown as its path and muted (a long path keeps its
 end: `~/…/RDS/HW3`). Session lists read last, provider, project, machine,

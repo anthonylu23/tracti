@@ -141,7 +141,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('q') => tx.quit(),
         Key::Command('r') => s.sync_now(),
         Key::Command(',') => s.set_view(View::Settings),
-        Key::Command(c @ '1'..='7') => {
+        Key::Command(c @ '1'..='8') => {
             s.set_view(View::ALL[(*c as u8 - b'1') as usize]);
         }
         Key::Escape => {
@@ -156,7 +156,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Text(t) => match t.as_str() {
-            d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7") => {
+            d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") => {
                 s.set_view(View::ALL[(d.as_bytes()[0] - b'1') as usize]);
             }
             "r" => s.set_range(s.range.next()),
@@ -268,6 +268,9 @@ fn scene_explore(s: &mut State) {
 fn scene_efficiency(s: &mut State) {
     scene(View::Efficiency, false, None)(s)
 }
+fn scene_compute(s: &mut State) {
+    scene(View::Compute, false, None)(s)
+}
 fn scene_settings(s: &mut State) {
     scene(View::Settings, false, None)(s)
 }
@@ -372,6 +375,7 @@ const SCENES: &[Scene] = &[
     ("machines", scene_machines),
     ("explore", scene_explore),
     ("efficiency", scene_efficiency),
+    ("compute", scene_compute),
     ("settings", scene_settings),
     ("peers", scene_peers),
     ("update", scene_update),

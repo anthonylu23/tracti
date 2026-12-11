@@ -24,7 +24,7 @@ use tracti_view::worker::{
     ModelsData, OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
 };
 
-/// The views, in sidebar order (⌘1–⌘7), and Settings (⌘,).
+/// The views, in sidebar order (⌘1–⌘8), and Settings (⌘,).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Overview,
@@ -34,11 +34,12 @@ pub enum View {
     Machines,
     Explore,
     Efficiency,
+    Compute,
     Settings,
 }
 
 impl View {
-    pub const ALL: [View; 7] = [
+    pub const ALL: [View; 8] = [
         View::Overview,
         View::Sessions,
         View::Projects,
@@ -46,6 +47,7 @@ impl View {
         View::Machines,
         View::Explore,
         View::Efficiency,
+        View::Compute,
     ];
 
     pub fn title(self) -> &'static str {
@@ -54,7 +56,8 @@ impl View {
             View::Sessions => "Sessions",
             View::Projects => "Projects",
             View::Models => "Models",
-            View::Machines => "Machines & compute",
+            View::Machines => "Machines",
+            View::Compute => "Compute Usage",
             View::Explore => "Explore",
             View::Efficiency => "Efficiency",
             View::Settings => "Settings",
@@ -68,6 +71,7 @@ impl View {
             View::Projects => "projects",
             View::Models => "models",
             View::Machines => "machines",
+            View::Compute => "compute",
             View::Explore => "explore",
             View::Efficiency => "efficiency",
             View::Settings => "settings",
@@ -675,16 +679,14 @@ impl State {
             }
             View::Projects => vec![(Slot::Projects, r, Job::Projects { from })],
             View::Models => vec![(Slot::Models, r, Job::Models { from })],
-            View::Machines => vec![
-                (Slot::Machines, r, Job::Machines { from }),
-                (
-                    Slot::Compute,
-                    String::new(),
-                    Job::Compute {
-                        history_secs: tracti_view::compute::HISTORY_SECS,
-                    },
-                ),
-            ],
+            View::Machines => vec![(Slot::Machines, r, Job::Machines { from })],
+            View::Compute => vec![(
+                Slot::Compute,
+                String::new(),
+                Job::Compute {
+                    history_secs: tracti_view::compute::HISTORY_SECS,
+                },
+            )],
             View::Explore => {
                 let query = self.explore.query(from, tz);
                 let key = format!(
@@ -1496,7 +1498,7 @@ impl State {
         }
         // Resource samples send no events: reload them on a timer while
         // they are shown.
-        if self.view == View::Machines
+        if self.view == View::Compute
             && !self.is_pending(Slot::Compute)
             && t - self.compute_at >= tracti_view::compute::RELOAD_EVERY.as_secs_f64()
         {

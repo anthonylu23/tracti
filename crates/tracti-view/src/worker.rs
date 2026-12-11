@@ -51,7 +51,7 @@ pub enum Slot {
     /// Usage per model, and per provider under each model.
     Models,
     Machines,
-    /// Each machine's resources (the compute section), reloaded on a timer.
+    /// Each machine's resources (Compute Usage), reloaded on a timer.
     Compute,
     Explore,
     /// The values Explore's filter picker lists.
@@ -304,7 +304,7 @@ pub struct MachinesData {
     pub by_account: UsageTable,
 }
 
-/// The compute section: every machine's latest resource sample.
+/// Compute Usage includes every machine's latest resource sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputeData {
     pub machines: Vec<MachineSystem>,

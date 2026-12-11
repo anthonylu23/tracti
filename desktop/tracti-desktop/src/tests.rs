@@ -263,6 +263,7 @@ fn switching_views_after_a_load_asks_for_nothing_until_new_data() {
         "nav-projects",
         "nav-models",
         "nav-machines",
+        "nav-compute",
         "nav-sessions",
         "nav-overview",
     ] {
@@ -385,10 +386,17 @@ fn refresh_reads_syncing_and_turns_its_icon_while_a_sync_runs() {
 }
 
 #[test]
-fn machines_and_compute_shows_a_card_per_machine_and_reloads_on_a_timer() {
+fn compute_usage_is_separate_from_machines_and_reloads_only_while_visible() {
     let (_d, mut s) = state();
     s.view = View::Machines;
     let mut rt = runtime(s);
+    assert!(rt.find("accounts").is_some());
+    assert!(rt.find("range-2").is_some());
+    assert!(rt.find("compute-cards").is_none());
+    click(&mut rt, "nav-compute");
+    assert_eq!(rt.state.view, View::Compute);
+    assert!(rt.find("accounts").is_none());
+    assert!(rt.find("range-2").is_none());
     let c = rt.state.compute.as_ref().expect("compute loaded");
     let me = c.machines.iter().find(|m| m.machine == "testbox").unwrap();
     assert_eq!(me.latest.as_ref().unwrap().cpu.usage_pct, Some(42.0));
@@ -408,7 +416,7 @@ fn machines_and_compute_shows_a_card_per_machine_and_reloads_on_a_timer() {
         s.poll(11.0);
     });
     assert!(rt.state.jobs_sent() > sent, "reloaded");
-    click(&mut rt, "nav-overview");
+    click(&mut rt, "nav-machines");
     let sent = rt.state.jobs_sent();
     rt.update(|s, _| {
         s.poll(60.0);
@@ -470,7 +478,20 @@ fn update_appears_once_and_stays_visible_across_views() {
     });
     rt.frame(0.1);
     assert!(rt.find("update-available").is_some());
+    // All eight tabs, the update and Settings fit below the macOS titlebar.
+    rt.set_viewport((720.0, 480.0), 1.0);
+    let mut insets = rt.chrome_insets();
+    insets.height = ui::TITLEBAR_H;
+    rt.set_chrome_insets(insets);
+    rt.frame(0.1);
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "nav-compute");
+    assert_eq!(rt.state.view, View::Compute);
+    let (_, y) = rt.find("nav-settings").unwrap();
+    assert!(y + 15.0 <= 480.0, "Settings centered at {y}");
     click(&mut rt, "nav-settings");
+    assert_eq!(rt.state.view, View::Settings);
     assert!(rt.take_url_requests().is_empty());
     click(&mut rt, "update-available");
     assert_eq!(

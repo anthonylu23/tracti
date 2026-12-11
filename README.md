@@ -38,7 +38,7 @@ Nothing runs in the background.
   demand, incrementally and idempotently.
 - **Compute per machine**: CPU, memory, swap, GPUs, temperatures, disk,
   load and uptime of every machine, with the last hour as sparklines
-  (`tracti compute`, and the Machines & compute view).
+  (`tracti compute` and the **Compute Usage** tab).
 - **A terminal UI** (`tracti tui`) and a desktop app, both over the same API.
 - **An agent skill**, so Claude Code, Codex and Antigravity can answer
   "how much of my weekly window is left?" by running `tracti`.

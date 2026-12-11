@@ -76,6 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Projects => projects::draw(f, body, app),
         Tab::Models => models::draw(f, body, app),
         Tab::Machines => machines::draw(f, body, app),
+        Tab::Compute => compute::draw(f, body, app),
         Tab::Explore => explore::draw(f, body, app),
         Tab::Efficiency => efficiency::draw(f, body, app),
     }
@@ -234,7 +235,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     let full: usize = Tab::ALL.iter().map(|t| t.title().len() + 2).sum::<usize>() + 1;
-    let short = full > area.width as usize;
+    // Keep all eight names on an 80-column terminal by dropping one
+    // padding cell per tab before abbreviating inactive names.
+    let compact = full > area.width as usize;
+    let short = full - Tab::ALL.len() > area.width as usize;
     let mut spans = vec![Span::raw(" ")];
     for t in Tab::ALL {
         let name = if short && t != app.tab {
@@ -247,7 +251,8 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         } else {
             theme::muted()
         };
-        spans.push(Span::styled(format!(" {name} "), style));
+        let pad = if compact && !short { "" } else { " " };
+        spans.push(Span::styled(format!(" {name}{pad}"), style));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -296,7 +301,7 @@ pub fn view_switch(f: &mut Frame, area: Rect, app: &App) -> Rect {
 fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     match app.tab {
         Tab::Overview => vec![("← →", "inspect a day")],
-        Tab::Machines => vec![],
+        Tab::Machines | Tab::Compute => vec![],
         Tab::Sessions if !app.sessions.flat => match &app.tree.edit {
             Some(TreeEdit::Form(_)) => vec![
                 ("tab", "window"),
@@ -395,7 +400,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 fn draw_help(f: &mut Frame, area: Rect) {
     let lines: Vec<(&str, &str)> = vec![
         ("", "everywhere"),
-        ("1–7  tab", "switch view (shift-tab back)"),
+        ("1–8  tab", "switch view (shift-tab back)"),
         ("r", "range: 24h → 7d → 30d → all"),
         ("R", "sync now: logs, peers, plan meters"),
         ("j k ↑ ↓", "move · PgUp PgDn · g G ends"),

@@ -1,4 +1,4 @@
-//! The compute section of Machines & compute: one row per machine with
+//! Compute Usage shows one row per machine with
 //! its CPU, memory, GPU, temperatures, disk, load and uptime, and an hour
 //! of CPU and GPU use as sparklines. Extra GPUs get a row of their own.
 
@@ -15,19 +15,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row};
 use tracti_model::{GpuStats, MachineSystem};
 use tracti_view::compute::{self as cv, Freshness, Level};
-
-/// Lines the section takes for `app`'s data (label, header, rows).
-pub fn height(app: &App) -> u16 {
-    let rows = match &app.compute {
-        Some(c) if !c.machines.is_empty() => c
-            .machines
-            .iter()
-            .map(|m| 1 + m.latest.as_ref().map_or(0, |s| s.other_gpus().count()))
-            .sum::<usize>(),
-        _ => 1,
-    };
-    2 + rows as u16 + u16::from(missing_note(app).is_some())
-}
 
 /// Machines that never reported resources (an older tracti there).
 fn missing_note(app: &App) -> Option<String> {

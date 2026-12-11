@@ -1,8 +1,12 @@
 # The desktop app
 
-`tracti-desktop` shows the same seven views as the [terminal UI](tui.md)
-in a window: overview, sessions, projects, models, machines & compute,
-explore and efficiency. macOS is the main target; it also runs on Linux.
+`tracti-desktop` has the same eight views as the [terminal UI](tui.md).
+It runs on macOS and Linux.
+
+**Machines** (⌘5) shows sync status, usage and accounts. **Compute Usage**
+(⌘8) shows live resource cards and the last hour of CPU and GPU activity.
+The cards refresh every 10 seconds while visible. The time range selector
+applies to usage reports and is hidden on Compute Usage.
 
 [install.md](install.md#the-desktop-app-optional) covers building it.
 
@@ -70,7 +74,7 @@ machine, and the config file.
 Everything is clickable; keys are shortcuts and are not shown in the
 window.
 
-- `1`–`7` (or ⌘1–⌘7) switch views, `r` cycles the range, ⌘R refreshes,
+- `1`–`8` (or ⌘1–⌘8) switch views, `r` cycles the range, ⌘R refreshes,
   ⌘, opens Settings, ⌘W closes the window.
 - Sessions: `v` switches between tree and list, arrows move, `a` sets an
   allocation on the selected node (or use the button below the tree), `⏎`

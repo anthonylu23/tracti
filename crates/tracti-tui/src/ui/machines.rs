@@ -1,6 +1,4 @@
-//! Machines & compute: each machine's resources (see [`super::compute`]),
-//! where the data comes from, each machine's freshness and usage in range,
-//! and the detected accounts with theirs.
+//! Machine status, sync and usage by machine and account.
 
 use super::theme::{self, glyph};
 use super::widgets::{self, Col, left_styled, right_styled, section};
@@ -45,19 +43,7 @@ fn account_usage<'a>(
     )
 }
 
-/// Compute on top, then machines and accounts.
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
-    let [compute, _, rest] = Layout::vertical([
-        Constraint::Length(super::compute::height(app).min(area.height)),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .areas(area);
-    super::compute::draw(f, compute, app);
-    draw_machines(f, rest, app);
-}
-
-fn draw_machines(f: &mut Frame, area: Rect, app: &App) {
     let Some(m) = &app.machines else {
         return widgets::loading(f, area, app, Slot::Machines);
     };
