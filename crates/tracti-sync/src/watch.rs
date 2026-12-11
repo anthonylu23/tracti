@@ -232,8 +232,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("projects");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("old.jsonl"), "{}\n").unwrap();
         let mut w = Watcher::new(vec![root.clone()]);
+        // FSEvents can deliver a setup write after the watch starts. Observe
+        // and debounce that write before timing the quiet period.
+        std::fs::write(root.join("old.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            w.wait(Duration::from_millis(200), Duration::from_secs(15)),
+            Wake::Changed
+        );
         // Other files and reads of log files are not new data.
         let t = write_later(root.join("notes.txt"), Duration::from_millis(100));
         let _ = std::fs::read(root.join("old.jsonl")).unwrap();
