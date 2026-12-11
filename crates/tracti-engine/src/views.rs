@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracti_model::api::{ApiResult, RangeQuery};
 use tracti_model::{
     Account, Allocation, AllocationInput, AllocationKey, ApiError, CheckQuery, CheckResult, Cost,
-    EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MeterHistoryQuery, MeterSeries,
-    MeterWindow, MiscEstimate, MiscQuery, NodeId, PlanShare, Project, ProjectSummary, Provider,
-    Session, SessionKind, SessionQuery, Status, TokenCounts, TractiApi, TreeNode, TreeNodeKind,
-    TreeQuery, UnresolvedDir, UsageQuery, UsageTable, WindowForecast,
+    EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MachineSystem, MeterHistoryQuery,
+    MeterSeries, MeterWindow, MiscEstimate, MiscQuery, NodeId, PlanShare, Project, ProjectSummary,
+    Provider, Session, SessionKind, SessionQuery, Status, SystemQuery, TokenCounts, TractiApi,
+    TreeNode, TreeNodeKind, TreeQuery, UnresolvedDir, UsageQuery, UsageTable, WindowForecast,
 };
 use tracti_store::usage::{SessionTotals, UNASSIGNED};
 
@@ -589,5 +589,30 @@ impl TractiApi for Engine {
 
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
         self.check_impl(q)
+    }
+
+    fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
+        let mut samples = self
+            .store
+            .system(q.machine.as_deref(), q.history_from)
+            .map_err(internal)?;
+        // Every known machine, in `machines` order; those that never
+        // reported (an older tracti) without a sample.
+        let mut out = Vec::new();
+        for m in self.store.machines().map_err(internal)? {
+            if q.machine.as_ref().is_some_and(|w| *w != m.name) {
+                continue;
+            }
+            match samples.iter().position(|s| s.machine == m.name) {
+                Some(i) => out.push(samples.remove(i)),
+                None => out.push(MachineSystem {
+                    machine: m.name,
+                    latest: None,
+                    history: Vec::new(),
+                }),
+            }
+        }
+        out.extend(samples);
+        Ok(out)
     }
 }

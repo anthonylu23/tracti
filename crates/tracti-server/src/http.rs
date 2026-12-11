@@ -125,6 +125,7 @@ pub fn router(state: ServerState) -> Router {
         .route(routes::RESETS, get(resets))
         .route(routes::MISC, get(misc))
         .route(routes::EFFICIENCY, get(efficiency))
+        .route(routes::SYSTEM, get(system))
         .route(
             routes::ALLOCATIONS,
             get(allocations)
@@ -426,6 +427,13 @@ async fn efficiency(
     Qs(q): Qs<EfficiencyQuery>,
 ) -> Result<impl IntoResponse, Failure> {
     s.call(move |e| e.efficiency(&q)).await
+}
+
+async fn system(
+    State(s): State<ServerState>,
+    Qs(q): Qs<tracti_model::SystemQuery>,
+) -> Result<impl IntoResponse, Failure> {
+    s.call(move |e| e.system(&q)).await
 }
 
 async fn allocations(State(s): State<ServerState>) -> Result<impl IntoResponse, Failure> {

@@ -71,6 +71,36 @@ fn state() -> (tempfile::TempDir, State) {
     })
     .unwrap();
     engine.scan(false).unwrap();
+    // A resource sample of this machine (synthetic, like the logs).
+    engine
+        .record_system(&tracti_model::SystemSample {
+            at: Utc::now(),
+            cpu: tracti_model::CpuStats {
+                model: Some("Test CPU".into()),
+                cores: 8,
+                usage_pct: Some(42.0),
+                load: None,
+                temp_c: Some(60.0),
+            },
+            memory: tracti_model::MemStats {
+                used: 2 << 30,
+                total: 8 << 30,
+                swap_used: 0,
+                swap_total: 0,
+            },
+            disk: None,
+            gpus: vec![tracti_model::GpuStats {
+                name: "Test GPU".into(),
+                vendor: tracti_model::GpuVendor::Nvidia,
+                usage_pct: Some(90.0),
+                mem_used: Some(1 << 30),
+                mem_total: Some(4 << 30),
+                temp_c: Some(70.0),
+                power_w: None,
+            }],
+            uptime_secs: Some(3600),
+        })
+        .unwrap();
     let api: Arc<dyn TractiApi + Send + Sync> = Arc::new(SharedEngine::new(engine));
     let mut s = State::new(Some(Backend {
         api,
@@ -301,6 +331,38 @@ fn refresh_reads_syncing_and_turns_its_icon_while_a_sync_runs() {
         !rt.state.spinning(),
         "no turn was started, so none to finish"
     );
+}
+
+#[test]
+fn machines_and_compute_shows_a_card_per_machine_and_reloads_on_a_timer() {
+    let (_d, mut s) = state();
+    s.view = View::Machines;
+    let mut rt = runtime(s);
+    let c = rt.state.compute.as_ref().expect("compute loaded");
+    let me = c.machines.iter().find(|m| m.machine == "testbox").unwrap();
+    assert_eq!(me.latest.as_ref().unwrap().cpu.usage_pct, Some(42.0));
+    assert!(rt.find("compute-cards").is_some());
+    assert!(rt.find("compute-0").is_some());
+    // Samples send no events: the section reloads every few seconds while
+    // it is shown.
+    rt.update(|s, _| {
+        s.poll(0.0);
+    });
+    let sent = rt.state.jobs_sent();
+    rt.update(|s, _| {
+        s.poll(5.0);
+    });
+    assert_eq!(rt.state.jobs_sent(), sent, "not yet");
+    rt.update(|s, _| {
+        s.poll(11.0);
+    });
+    assert!(rt.state.jobs_sent() > sent, "reloaded");
+    click(&mut rt, "nav-overview");
+    let sent = rt.state.jobs_sent();
+    rt.update(|s, _| {
+        s.poll(60.0);
+    });
+    assert_eq!(rt.state.jobs_sent(), sent, "not while hidden");
 }
 
 #[test]

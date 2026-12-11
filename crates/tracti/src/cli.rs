@@ -146,6 +146,17 @@ pub enum Command {
     Accounts,
     /// Machines that reported usage.
     Machines,
+    /// Each machine's resources: CPU, memory, swap, GPUs, temperatures,
+    /// disk, load and uptime (peers as of their last pull).
+    Compute {
+        /// Only this machine.
+        #[arg(long)]
+        machine: Option<String>,
+        /// Also show the last hour as sparklines (with --json: history
+        /// points this far back, e.g. 1h, 24h; kept for 24 hours).
+        #[arg(long, num_args = 0..=1, default_missing_value = "1h")]
+        history: Option<String>,
+    },
     /// Latest plan-window readings (5-hour and weekly limits).
     Meters {
         /// Show every reading in the range instead of the latest.
@@ -337,11 +348,18 @@ fn connect(cli: &Cli, fresh: bool) -> Result<Backend> {
         let client = tracti_client::HttpClient::new(url).map_err(api_err)?;
         return Ok(Backend::Remote(client));
     }
+    // `tracti compute`: sample this machine while the rest is brought up
+    // to date (CPU usage needs an interval to measure).
+    let sampler = matches!(cli.command, Command::Compute { .. })
+        .then(|| std::thread::spawn(|| tracti_collect::system::Sampler::new().sample()));
     let mut engine = open(cli)?;
     if fresh {
         auto_scan(cli, &mut engine)?;
         auto_pull(cli, &mut engine)?;
         auto_poll(cli, &mut engine)?;
+    }
+    if let Some(Ok(sample)) = sampler.map(|t| t.join()) {
+        engine.record_system(&sample)?;
     }
     Ok(Backend::Local(Box::new(engine)))
 }
@@ -460,11 +478,20 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Sync {
             action: SyncAction::Export,
         } => {
+            // Sample this machine's resources while the logs are scanned
+            // (CPU usage needs an interval to measure).
+            let sampler = std::thread::spawn(|| tracti_collect::system::Sampler::new().sample());
             let mut engine = open(&cli)?;
             engine.scan(false)?;
+            let system = sampler.join().ok();
+            if let Some(s) = &system
+                && let Err(e) = engine.record_system(s)
+            {
+                tracing::debug!("storing this machine's resource sample: {e:#}");
+            }
             let stdin = std::io::stdin().lock();
             let stdout = std::io::BufWriter::new(std::io::stdout().lock());
-            tracti_sync::export(&engine, stdin, stdout)?;
+            tracti_sync::export(&engine, stdin, stdout, system)?;
             Ok(())
         }
         Command::Tui => run_tui(&cli),
@@ -601,6 +628,23 @@ fn read(cli: &Cli, engine: &dyn TractiApi) -> Result<()> {
                 return print_json(&accounts);
             }
             render::accounts(&accounts);
+        }
+        Command::Compute { machine, history } => {
+            let now = chrono::Utc::now();
+            let history_from = history
+                .as_deref()
+                .map(|h| time::parse_since(h, now))
+                .transpose()?
+                .flatten();
+            let q = tracti_model::SystemQuery {
+                machine: machine.clone(),
+                history_from,
+            };
+            let machines = engine.system(&q).map_err(api)?;
+            if cli.json {
+                return print_json(&machines);
+            }
+            crate::render_compute::compute(&machines, history.is_some());
         }
         Command::Machines => {
             let machines = engine.machines().map_err(api)?;
@@ -856,6 +900,7 @@ fn run_tui(cli: &Cli) -> Result<()> {
         pull: !cli.no_pull,
         poll: !cli.no_poll,
         every: tracti_sync::background::PULL_EVERY,
+        sample: true,
     };
     let shared = tracti_engine::SharedEngine::new(engine);
     let scanner = shared.clone();

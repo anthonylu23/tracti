@@ -84,4 +84,7 @@ impl TractiApi for SharedEngine {
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
         self.lock().check(q)
     }
+    fn system(&self, q: &tracti_model::SystemQuery) -> ApiResult<Vec<tracti_model::MachineSystem>> {
+        self.lock().system(q)
+    }
 }

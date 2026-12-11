@@ -75,13 +75,13 @@ desktop app, agents through the CLI).
 | Crate | Role |
 |---|---|
 | `tracti-model` | Types and the `TractiApi` trait: the API contract. Serde + JSON Schema. No I/O. |
-| `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling. |
+| `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
 | `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
-| `tracti-view` | What the TUI and desktop share: plan cards, usage shares, ranges, formatting, the request worker and its cache. |
+| `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
 | `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
 | `desktop/` | The desktop app (Rune), a separate workspace; see [desktop.md](desktop.md). |
@@ -152,7 +152,7 @@ and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
 `tracti-model/src/api.rs` (`routes`): `usage`, `sessions`, `session`,
 `tree`, `accounts`, `machines`, `projects`, `unresolved`, `meters`,
 `status`, `meter_history`, `forecast`, `resets`, `misc`, `efficiency`,
-`allocations` (`GET`/`PUT`/`DELETE`), `check`, and `GET /v1/events` (SSE,
+`allocations` (`GET`/`PUT`/`DELETE`), `check`, `system`, and `GET /v1/events` (SSE,
 `UpdateEvent`).
 
 `GET` and `DELETE` endpoints take their query type as a flat query string
@@ -403,6 +403,37 @@ repriced when any table's fingerprint changes.
   not price itself are priced from those tables, at the makers' list prices.
 - Requests for unknown models are counted but reported as unpriced.
 
+## System resources
+
+The Machines & compute view, `tracti compute` and `GET /v1/system` show
+each machine's CPU, memory, swap, GPUs, temperatures, disk, load and
+uptime. With no daemon, each machine samples itself
+(`tracti_collect::system::Sampler`; sources in
+[data-sources.md](data-sources.md#system-resources)):
+
+- the background loop of the TUI and the desktop app every 5 s
+  (`SAMPLE_EVERY`), between its pulls; `tracti serve` likewise;
+- `tracti sync export`, once per export, on a thread while it scans; the
+  sample goes in the **first batch** (`SyncBatch::system`);
+- `tracti compute`, once before it answers.
+
+So a peer is as current as its last pull (every 30 s while a client is
+open), and the view shows each sample's age, muted after 2 minutes.
+`SyncBatch::system` is optional in both directions (serde ignores unknown
+fields), so it needed no `SYNC_PROTOCOL` bump: an older peer neither sends
+nor reads it and shows as reporting nothing.
+
+Samples are a local cache, outside the revision-stamped sync tables and
+never passed on: `system_latest` keeps each machine's newest full sample
+(JSON; an older sample arriving late does not replace it), and
+`system_points` keeps compact points (CPU, memory and main-GPU use, CPU and
+GPU temperature) keyed by (machine, time), pruned after 24 hours. A stored
+sample is not counted as a pulled row, so it sends no `UpdateEvent` and
+does not reload every view; clients reload the compute section on their
+own 10 s timer while it is shown. Sparklines average the points into time
+slots over the last hour, leaving slots without points empty (no client
+was sampling, or the peer was unreachable).
+
 ## Storage and migrations
 
 SQLite (WAL) at `~/.local/share/tracti/tracti.db` (`$TRACTI_DB` or
@@ -411,8 +442,9 @@ from peers. The main tables: `usage_events` (one row per request, keyed;
 duplicates merge field-wise by maximum), `sessions`, `accounts`,
 `meter_readings` (a time series), `project_map` (per machine and
 directory), `files` (incremental cursors and parser context), `peers` (pull
-position), `allocations`, `session_launches`, and `meta` (revision counter,
-database id, machine name).
+position), `allocations`, `session_launches`, `system_latest` and
+`system_points` (resource samples, see below), and `meta` (revision
+counter, database id, machine name).
 
 Schema changes are new entries appended to `MIGRATIONS` in
 `tracti-store/src/schema.rs`; an applied migration is never edited.

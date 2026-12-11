@@ -19,8 +19,8 @@ use tracti_sync::background::SyncNow;
 use tracti_view::cache::Freshness;
 use tracti_view::nav::{Range, explore_group_for, next_dim, node_for};
 use tracti_view::worker::{
-    self, AlertsData, EfficiencyData, ExploreData, HeaderData, Job, MachinesData, ModelsData,
-    OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
+    self, AlertsData, ComputeData, EfficiencyData, ExploreData, HeaderData, Job, MachinesData,
+    ModelsData, OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
 };
 
 /// The views, in sidebar order (⌘1–⌘7), and Settings (⌘,).
@@ -53,7 +53,7 @@ impl View {
             View::Sessions => "Sessions",
             View::Projects => "Projects",
             View::Models => "Models",
-            View::Machines => "Machines",
+            View::Machines => "Machines & compute",
             View::Explore => "Explore",
             View::Efficiency => "Efficiency",
             View::Settings => "Settings",
@@ -429,6 +429,10 @@ pub struct State {
     pub projects: Option<ProjectsData>,
     pub models: Option<ModelsData>,
     pub machines: Option<MachinesData>,
+    /// Each machine's resources, reloaded every few seconds while shown.
+    pub compute: Option<ComputeData>,
+    /// Frame time of the last compute request.
+    compute_at: f64,
     pub explore: Explore,
     pub efficiency_group: Dim,
     pub efficiency: Option<EfficiencyData>,
@@ -494,6 +498,8 @@ impl State {
             projects: None,
             models: None,
             machines: None,
+            compute: None,
+            compute_at: 0.0,
             explore: Explore::default(),
             efficiency_group: Dim::Project,
             efficiency: None,
@@ -637,7 +643,16 @@ impl State {
             }
             View::Projects => vec![(Slot::Projects, r, Job::Projects { from })],
             View::Models => vec![(Slot::Models, r, Job::Models { from })],
-            View::Machines => vec![(Slot::Machines, r, Job::Machines { from })],
+            View::Machines => vec![
+                (Slot::Machines, r, Job::Machines { from }),
+                (
+                    Slot::Compute,
+                    String::new(),
+                    Job::Compute {
+                        history_secs: tracti_view::compute::HISTORY_SECS,
+                    },
+                ),
+            ],
             View::Explore => {
                 let query = self.explore.query(from, tz);
                 let key = format!(
@@ -857,6 +872,7 @@ impl State {
             Payload::Projects(p) => self.projects = Some(*p),
             Payload::Models(m) => self.models = Some(*m),
             Payload::Machines(m) => self.machines = Some(*m),
+            Payload::Compute(c) => self.compute = Some(*c),
             Payload::Explore(e) => self.explore.data = Some(*e),
             Payload::ExploreValues(e) => self.explore.picker_data = Some(*e),
             Payload::Efficiency(e) => {
@@ -1283,6 +1299,17 @@ impl State {
                     }
                 }
             }
+        }
+        // Resource samples send no events: reload them on a timer while
+        // they are shown.
+        if self.view == View::Machines
+            && !self.is_pending(Slot::Compute)
+            && t - self.compute_at >= tracti_view::compute::RELOAD_EVERY.as_secs_f64()
+        {
+            self.compute_at = t;
+            self.fresh.forget(Slot::Compute);
+            self.load();
+            changed = true;
         }
         if self.tx.is_some() {
             // Rows a pull or poll stored: reload, unless a scan will.

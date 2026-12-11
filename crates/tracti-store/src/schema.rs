@@ -267,6 +267,27 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX launch_tags_tag ON launch_tags(tag);
     "#,
+    // 8: machines' resource samples (local cache, not synchronized): the
+    // newest per machine, and compact history points kept for 24 hours.
+    r#"
+    CREATE TABLE system_latest (
+        machine TEXT PRIMARY KEY,
+        at_ms INTEGER NOT NULL,
+        sample TEXT NOT NULL
+    );
+
+    CREATE TABLE system_points (
+        machine TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        cpu_pct REAL,
+        mem_pct REAL,
+        gpu_pct REAL,
+        cpu_temp REAL,
+        gpu_temp REAL,
+        PRIMARY KEY (machine, at_ms)
+    );
+    CREATE INDEX system_points_at ON system_points(at_ms);
+    "#,
 ];
 
 /// The schema version this build expects (`PRAGMA user_version`).

@@ -9,6 +9,7 @@
 //! [`TractiApi`]: tracti_model::TractiApi
 
 pub mod cache;
+pub mod compute;
 pub mod fmt;
 pub mod nav;
 pub mod plan;

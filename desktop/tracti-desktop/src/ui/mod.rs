@@ -4,6 +4,7 @@
 //! Roles follow docs/dev/ui.md; the layout is the desktop's own (docs/dev/ui.md
 //! "Desktop").
 
+mod compute;
 mod efficiency;
 mod explore;
 mod machines;

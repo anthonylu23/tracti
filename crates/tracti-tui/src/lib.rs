@@ -210,6 +210,11 @@ where
             dirty = true;
         }
 
+        let r = app.compute_tick();
+        if !r.is_empty() {
+            send(app, req_tx, r);
+        }
+
         if last_poll.elapsed() >= refresh_every {
             last_poll = Instant::now();
             // Don't pile up behind a slow scan.

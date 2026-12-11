@@ -4,6 +4,7 @@
 //! [`theme`], components in [`widgets`], one module per tab. Every screen
 //! is a header line, the tab bar, the body, and a footer of key hints.
 
+mod compute;
 mod efficiency;
 mod explore;
 mod machines;

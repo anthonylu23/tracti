@@ -35,6 +35,8 @@ tracti check sess:claude:<id>                 # a node and everything above it v
 tracti usage -b tag                           # by TRACTI_TAG tag (a request counts under each tag)
 tracti tree --root tag:team                   # account → project → session, that tag's usage only
 tracti machines                               # machines, versions, last pull
+tracti compute                                # each machine's CPU, memory, GPUs, temps, disk
+tracti compute --history                      # … with the last hour as sparklines
 tracti status                                 # machines, peers (last pull, errors), plan-meter polling
 tracti tui                                    # the terminal UI (docs/tui.md)
 tracti pricing                                # price tables in use

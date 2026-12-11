@@ -9,6 +9,7 @@ mod hook;
 mod hooks_install;
 mod render;
 mod render_alloc;
+mod render_compute;
 mod render_efficiency;
 mod render_meters;
 mod render_misc;

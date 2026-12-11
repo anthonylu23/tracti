@@ -323,3 +323,44 @@ Shape:
 - Failure codes: `not-found`, `timeout`, `exit-<n>`, `too-large`,
   `bad-json`, `bad-response`, `credentials`, `io`; agy's stderr is never
   read. A signed-out answer has not been observed.
+
+## System resources
+
+What `tracti_collect::system` reads, checked on two Linux desktops (a Ryzen 9
+9950X3D with an RTX 5080 and the CPU's Radeon iGPU; a Ryzen 7 5800X with an
+RTX 3060 Ti) and an M3 Pro MacBook (macOS), 2026-12-10. Every source is
+best-effort: one that is missing or fails leaves its fields empty.
+
+- **CPU, memory, swap, load, uptime, disk**: `sysinfo` 0.37. CPU use is
+  the average over all cores since the previous sample (the first sample
+  waits `MINIMUM_CPU_UPDATE_INTERVAL`, 200 ms). The disk is the mount point
+  that is the longest ancestor of the home directory (macOS: `/`, whose
+  numbers match `/System/Volumes/Data`); used = total − available.
+- **CPU temperature** (`sysinfo` component labels are `<hwmon name>
+  <label>`): both Ryzen desktops report `k10temp Tctl` (plus `Tccd1`,
+  `Tccd2` on the 9950X3D); `Tdie` is preferred when present (older Ryzens
+  offset `Tctl`), then `zenpower`, then Intel's `coretemp Package id 0`,
+  else its hottest `coretemp Core n`. Board sensors (`gigabyte_wmi`,
+  `it8696`, `acpitz`) are ignored, and some read −55. The M3 Pro has no CPU
+  sensor by name: `PMU tdie1`–`tdie10` (die, about 43–45 °C idle), `PMU
+  tdev1`–`8`, `PMU tcal`, `gas gauge battery`, `NAND CH0 temp`; tracti uses
+  the hottest `PMU tdie*`.
+- **NVIDIA**: `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,
+  memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`,
+  one line per GPU (`NVIDIA GeForce RTX 5080, 100, 11053, 16303, 61,
+  247.35`); memory in MiB; `[N/A]` for a field the driver cannot read.
+  Killed after 2 s; when it is not installed it is not tried again.
+- **AMD** (Linux): `/sys/class/drm/card<N>/device/` with `vendor` `0x1002`
+  (the NVIDIA card there is `0x10de` and has none of these files):
+  `gpu_busy_percent`, `mem_info_vram_used` and `mem_info_vram_total` in
+  bytes (the 9950X3D's iGPU: 2 GiB carve-out), and its `hwmon/*/`
+  `temp1_input` (millidegrees, label `edge`) and `power1_input` (µW; no
+  `power1_average` on this iGPU). The driver names no product: `AMD
+  Radeon`.
+- **Apple**: `ioreg -r -d 1 -c IOAccelerator` (no privileges): an
+  `AGXAccelerator…` entry with `"model" = "Apple M3 Pro"` and
+  `"PerformanceStatistics" = {… "Device Utilization %"=22, … "In use
+  system memory"=1442070528 …}` (also `Renderer`/`Tiler Utilization %`,
+  `Alloc system memory`). Shared memory: no total, and no GPU temperature
+  of its own.
+

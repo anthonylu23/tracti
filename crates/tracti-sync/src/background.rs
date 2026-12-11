@@ -1,19 +1,24 @@
 //! The background loop of an interactive client (the TUI, the desktop
 //! app): pull every peer, then poll the plan meters when they are due, on
 //! a thread of its own with its own database connection, so a slow or
-//! sleeping peer never holds up the screen.
+//! sleeping peer never holds up the screen. Between passes it samples this
+//! machine's resources every few seconds.
 
 use crate::{PeerConfig, PullOptions, Ssh, pull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tracti_collect::system::Sampler;
 use tracti_engine::Engine;
 use tracti_model::{UpdateEvent, UpdateKind};
 
 /// How often interactive clients pull from peers (and check whether the
 /// plan meters are due for a poll).
 pub const PULL_EVERY: Duration = Duration::from_secs(30);
+
+/// How often this machine's resources are sampled (when `sample` is on).
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 
 /// What the loop does each pass.
 #[derive(Debug, Clone)]
@@ -25,12 +30,15 @@ pub struct Background {
     /// only when no machine has a fresh reading.
     pub poll: bool,
     pub every: Duration,
+    /// Sample this machine's resources every [`SAMPLE_EVERY`]. Samples
+    /// send no event: views that show them reload on their own timer.
+    pub sample: bool,
 }
 
 impl Background {
     /// Whether a pass would do anything.
     pub fn is_idle(&self) -> bool {
-        !(self.pull && !self.peers.is_empty()) && !self.poll
+        !(self.pull && !self.peers.is_empty()) && !self.poll && !self.sample
     }
 
     /// Start the loop on `engine` (a connection of its own). Each pass that
@@ -51,7 +59,16 @@ impl Background {
         std::thread::Builder::new()
             .name("tracti-pull".into())
             .spawn(move || {
+                let mut sampler = self.sample.then(Sampler::new);
+                let mut sample = |engine: &mut Engine| {
+                    if let Some(s) = sampler.as_mut()
+                        && let Err(e) = engine.record_system(&s.sample())
+                    {
+                        tracing::debug!("storing a resource sample: {e:#}");
+                    }
+                };
                 loop {
+                    sample(&mut engine);
                     started.fetch_add(1, Ordering::SeqCst);
                     let reports = if self.pull && !self.peers.is_empty() {
                         pull(
@@ -96,12 +113,31 @@ impl Background {
                         return;
                     }
                     done.fetch_add(1, Ordering::SeqCst);
-                    // Sleep until the next pass is due, or one is asked for.
-                    match wake_rx.recv_timeout(self.every) {
-                        Ok(()) => while wake_rx.try_recv().is_ok() {},
-                        Err(RecvTimeoutError::Timeout) => {}
-                        // Nobody can ask any more: keep the timer.
-                        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.every),
+                    // Sleep until the next pass is due, or one is asked
+                    // for, sampling along the way.
+                    let due = Instant::now() + self.every;
+                    loop {
+                        let now = Instant::now();
+                        if now >= due {
+                            break;
+                        }
+                        let step = if self.sample {
+                            SAMPLE_EVERY.min(due - now)
+                        } else {
+                            due - now
+                        };
+                        match wake_rx.recv_timeout(step) {
+                            Ok(()) => {
+                                while wake_rx.try_recv().is_ok() {}
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            // Nobody can ask any more: keep the timer.
+                            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+                        }
+                        if Instant::now() < due {
+                            sample(&mut engine);
+                        }
                     }
                 }
             })?;

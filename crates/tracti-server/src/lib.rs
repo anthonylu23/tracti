@@ -135,6 +135,10 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
         );
 
         let scanner = tokio::spawn(scan_own_machine(state.clone(), opts.scan_interval));
+        let sampler = tokio::spawn(sample_own_machine(
+            state.clone(),
+            tracti_sync::background::SAMPLE_EVERY,
+        ));
         let pulls = puller.map(|e| {
             tokio::spawn(pull_peers(
                 state.clone(),
@@ -165,6 +169,7 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
         }
         state.shutdown();
         let _ = scanner.await;
+        let _ = sampler.await;
         if let Some(p) = pulls {
             let _ = p.await;
         }
@@ -317,6 +322,36 @@ pub async fn scan_own_machine(state: ServerState, interval: Duration) {
                     break;
                 }
             },
+            _ = &mut stopped => break,
+        }
+    }
+}
+
+/// Sample this machine's resources now and then every `interval`, until
+/// shutdown. Publishes nothing: clients showing them reload on a timer.
+pub async fn sample_own_machine(state: ServerState, interval: Duration) {
+    let stopped = state.stopped();
+    tokio::pin!(stopped);
+    let mut sampler = Some(tracti_collect::system::Sampler::new());
+    loop {
+        let Some(mut s) = sampler.take() else { break };
+        let engine = state.engine().clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let sample = s.sample();
+            if let Err(e) = engine.lock().record_system(&sample) {
+                tracing::debug!("storing a resource sample: {e:#}");
+            }
+            s
+        });
+        match done.await {
+            Ok(s) => sampler = Some(s),
+            Err(e) => {
+                tracing::warn!("resource sampling failed: {e}");
+                break;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval.max(Duration::from_secs(1))) => {}
             _ = &mut stopped => break,
         }
     }

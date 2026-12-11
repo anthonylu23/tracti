@@ -70,6 +70,7 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Set an allocation (ask first) | `tracti alloc set <node> weekly --percent 20` or `--usd 50` (windows: `five_hour`, `weekly`, `day`, `month`) |
 | Remove an allocation (ask first) | `tracti alloc rm <node> weekly` |
 | Is the data fresh? Which machines report? | `tracti status`, `tracti machines` |
+| Which machine is free / busy? CPU, memory, GPU, temperatures, disk | `tracti compute [--machine NAME] [--history]` (peers as of their last pull: check `seen`) |
 | Prices in use | `tracti pricing` |
 
 ## Notes

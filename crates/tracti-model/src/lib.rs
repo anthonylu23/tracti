@@ -17,6 +17,7 @@ pub mod meter;
 pub mod misc;
 pub mod query;
 pub mod sync;
+pub mod system;
 pub mod tokens;
 pub mod tree;
 
@@ -30,5 +31,6 @@ pub use meter::*;
 pub use misc::*;
 pub use query::*;
 pub use sync::*;
+pub use system::*;
 pub use tokens::{Cost, TokenCounts};
 pub use tree::{PlanShare, TreeNode, TreeNodeKind, TreeQuery};

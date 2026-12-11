@@ -15,6 +15,7 @@ use crate::meter::{
 };
 use crate::misc::{MiscEstimate, MiscQuery};
 use crate::query::{SessionQuery, UsageQuery, UsageTable};
+use crate::system::{MachineSystem, SystemQuery};
 use crate::tree::{TreeNode, TreeQuery};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -121,6 +122,9 @@ pub trait TractiApi {
     fn delete_allocation(&self, k: &AllocationKey) -> ApiResult<()>;
     /// `GET /v1/check`: a node and its ancestors against their allocations.
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult>;
+    /// `GET /v1/system`: each machine's latest resource sample (CPU, memory,
+    /// GPUs, temperatures, disk), with history when asked.
+    fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>>;
 }
 
 impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
@@ -180,6 +184,9 @@ impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
     }
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
         (**self).check(q)
+    }
+    fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
+        (**self).system(q)
     }
 }
 
@@ -242,6 +249,9 @@ impl<T: TractiApi + ?Sized> TractiApi for std::sync::Arc<T> {
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
         (**self).check(q)
     }
+    fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
+        (**self).system(q)
+    }
 }
 
 /// HTTP paths of the API served by `tracti serve`. The server and `tracti-client`
@@ -273,6 +283,7 @@ pub mod routes {
     /// (query [`crate::AllocationKey`]) removes.
     pub const ALLOCATIONS: &str = "/v1/allocations";
     pub const CHECK: &str = "/v1/check";
+    pub const SYSTEM: &str = "/v1/system";
     /// Server-sent events; each `data:` line is a JSON `UpdateEvent`.
     pub const EVENTS: &str = "/v1/events";
 

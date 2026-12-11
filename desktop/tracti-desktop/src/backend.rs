@@ -95,6 +95,7 @@ impl Backend {
             pull: !args.no_pull,
             poll: !args.no_poll,
             every: tracti_sync::background::PULL_EVERY,
+            sample: true,
         };
         let source = engine.db_path().display().to_string();
         let shared = tracti_engine::SharedEngine::new(engine);

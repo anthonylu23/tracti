@@ -23,10 +23,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use tracti_model::api::RangeQuery;
 use tracti_model::{
     Account, AllocState, Allocation, AllocationInput, AllocationKey, AllocationStatus, CheckQuery,
-    Dim, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery, MeterWindow, MiscEstimate,
-    MiscQuery, NodeId, ProjectSummary, Provider, Resets, ResetsQuery, Session, SessionQuery,
-    Status, TractiApi, TreeNode, TreeNodeKind, TreeQuery, UnresolvedDir, UsageQuery, UsageRow,
-    UsageTable, WindowForecast,
+    Dim, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery, MachineSystem,
+    MeterWindow, MiscEstimate, MiscQuery, NodeId, ProjectSummary, Provider, Resets, ResetsQuery,
+    Session, SessionQuery, Status, SystemQuery, TractiApi, TreeNode, TreeNodeKind, TreeQuery,
+    UnresolvedDir, UsageQuery, UsageRow, UsageTable, WindowForecast,
 };
 
 /// Name of the worker thread (the panic hook keeps the terminal intact
@@ -49,6 +49,8 @@ pub enum Slot {
     /// Usage per model, and per provider under each model.
     Models,
     Machines,
+    /// Each machine's resources (the compute section), reloaded on a timer.
+    Compute,
     Explore,
     /// The values Explore's filter picker lists.
     ExploreValues,
@@ -92,6 +94,10 @@ pub enum Job {
     Machines {
         from: Option<DateTime<Utc>>,
     },
+    /// Latest samples, with history points over the last `history_secs`.
+    Compute {
+        history_secs: i64,
+    },
     Explore {
         query: UsageQuery,
     },
@@ -125,6 +131,7 @@ impl Job {
             Job::Projects { .. } => Slot::Projects,
             Job::Models { .. } => Slot::Models,
             Job::Machines { .. } => Slot::Machines,
+            Job::Compute { .. } => Slot::Compute,
             Job::Explore { .. } => Slot::Explore,
             Job::ExploreValues { .. } => Slot::ExploreValues,
             Job::Plan { .. } => Slot::Plan,
@@ -281,6 +288,16 @@ pub struct MachinesData {
     pub by_account: UsageTable,
 }
 
+/// The compute section: every machine's latest resource sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputeData {
+    pub machines: Vec<MachineSystem>,
+    /// When it was loaded (sparklines end here).
+    pub at: DateTime<Utc>,
+    /// The server predates resource samples (no `GET /v1/system`).
+    pub unsupported: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExploreData {
     pub table: UsageTable,
@@ -357,6 +374,7 @@ pub enum Payload {
     Projects(Box<ProjectsData>),
     Models(Box<ModelsData>),
     Machines(Box<MachinesData>),
+    Compute(Box<ComputeData>),
     Explore(Box<ExploreData>),
     ExploreValues(Box<ExploreData>),
     Plan(Box<PlanData>),
@@ -531,6 +549,24 @@ pub fn execute(api: &dyn TractiApi, job: &Job) -> Result<Payload, String> {
                 by_account: api
                     .usage(&q(vec![Dim::Provider, Dim::Account]))
                     .map_err(msg)?,
+            })))
+        }
+        Job::Compute { history_secs } => {
+            let at = Utc::now();
+            let q = SystemQuery {
+                machine: None,
+                history_from: Some(at - chrono::Duration::seconds(*history_secs)),
+            };
+            let (machines, unsupported) = match api.system(&q) {
+                Ok(m) => (m, false),
+                // An older `tracti serve`.
+                Err(e) if e.kind == tracti_model::ApiErrorKind::NotFound => (Vec::new(), true),
+                Err(e) => return Err(msg(e)),
+            };
+            Ok(Payload::Compute(Box::new(ComputeData {
+                machines,
+                at,
+                unsupported,
             })))
         }
         Job::Explore { query } => Ok(Payload::Explore(Box::new(explore(api, query)?))),

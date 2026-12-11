@@ -14,6 +14,7 @@ pub mod launches;
 pub mod polls;
 mod schema;
 pub mod sync;
+pub mod system;
 pub mod usage;
 
 use anyhow::{Context, Result};

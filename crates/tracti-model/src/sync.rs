@@ -20,6 +20,7 @@ use crate::alloc::AllocationRecord;
 use crate::entity::{Project, ResolveMethod};
 use crate::ids::Provider;
 use crate::ingest::{MeterReading, SessionLaunch, SessionObservation, UsageEvent};
+use crate::system::SystemSample;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,11 @@ pub struct SyncBatch {
     /// Session launches captured on the exporting machine (its own only).
     #[serde(default)]
     pub launches: Vec<SessionLaunch>,
+    /// The exporting machine's resources as of this export (the first
+    /// batch only). Optional both ways, so peers on older versions still
+    /// sync: they neither send nor read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemSample>,
     /// The cursor after this batch: the next request's cursor once stored.
     pub upto: SyncCursor,
     /// More rows are waiting after `upto` (another batch follows).

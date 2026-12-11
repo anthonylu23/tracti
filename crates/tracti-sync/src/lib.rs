@@ -25,7 +25,7 @@ use std::time::Duration;
 use tracing::{debug, info};
 use tracti_engine::Engine;
 pub use tracti_engine::config::PeerConfig;
-use tracti_model::{DEFAULT_PAGE, ExportRequest, SYNC_PROTOCOL, SyncBatch};
+use tracti_model::{DEFAULT_PAGE, ExportRequest, SYNC_PROTOCOL, SyncBatch, SystemSample};
 pub use tracti_store::sync::PeerState;
 
 /// The command run on a peer unless its config gives one. Non-interactive
@@ -41,8 +41,14 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(120);
 /// [`ExportRequest`] line from `input`, then write this machine's rows after
 /// its cursor to `out` as [`SyncBatch`] lines until there are no more.
 /// Returns the batches written. The caller scans first, so the export is
-/// fresh.
-pub fn export(engine: &Engine, input: impl BufRead, mut out: impl Write) -> Result<usize> {
+/// fresh. `system`, this machine's resources as of now, goes in the first
+/// batch.
+pub fn export(
+    engine: &Engine,
+    input: impl BufRead,
+    mut out: impl Write,
+    system: Option<SystemSample>,
+) -> Result<usize> {
     let mut line = String::new();
     let mut input = input;
     input
@@ -67,9 +73,12 @@ pub fn export(engine: &Engine, input: impl BufRead, mut out: impl Write) -> Resu
     };
     let limit = req.limit.unwrap_or(DEFAULT_PAGE);
     let mut batches = 0;
+    let mut system = system;
     loop {
         let mut batch = engine.export(&cursor, limit)?;
         batch.reset = reset;
+        // The machine's resources as of now, in the first batch.
+        batch.system = system.take();
         serde_json::to_writer(&mut out, &batch)?;
         out.write_all(b"\n")?;
         out.flush()?;

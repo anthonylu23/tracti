@@ -21,7 +21,8 @@ desktop/                     a Cargo workspace of its own (Rune needs Rust 1.99)
     ui/                      one module per view, widgets.rs for components
     tests.rs                 headless tests on a synthetic engine
 crates/tracti-view/          what the TUI and desktop share: plan cards,
-                             usage shares, ranges, formatting, the worker
+                             usage shares, compute readings, ranges,
+                             formatting, the worker
 scripts/bundle-mac.sh        tracti.app
 ```
 

@@ -8,7 +8,7 @@ tracti --remote http://desktop:7878 tui     # another machine's `tracti serve`
 ## Views and keys
 
 `tracti tui` has seven views (`1`–`7` or `Tab`): overview, sessions,
-projects, models, machines, explore and efficiency. `r` cycles the range,
+projects, models, machines & compute, explore and efficiency. `r` cycles the range,
 `R` syncs now (rescans local logs, pulls peers, polls meters), `?` lists
 every key and `q` quits.
 
@@ -35,6 +35,15 @@ its data at once and never syncs.
   usage, with the provider it ran through (`via`). A model used through
   several providers (a Claude model in Claude Code and Antigravity) gets a
   line per provider below it, and `Enter` explores the line by project.
+- **Machines & compute** starts with each machine's resources: CPU use
+  (with the last hour as a sparkline) and temperature, load, memory, swap,
+  the GPU's use, memory and temperature (another GPU gets a row of its
+  own), disk and uptime; yellow from 85 % (or 85 °C), red from 95. This
+  machine is sampled every 5 seconds, peers when they are pulled (every 30
+  seconds), so a peer is as current as its `seen` column; the section
+  reloads every 10 seconds while shown. A machine whose `tracti` is older
+  than this feature is listed as reporting nothing. Then each machine's
+  version, freshness and usage, and the accounts.
 - **Explore** shows its filters as a path (`⌫` goes up); `←`/`→` and
   `space` pick what to group by, and `/` filters by a value of the
   highlighted dimension, picked from a list.

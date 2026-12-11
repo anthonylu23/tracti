@@ -62,9 +62,17 @@ impl Engine {
             meters: meters.into_iter().map(|r| r.1).collect(),
             allocations: allocations.into_iter().map(|r| r.1).collect(),
             launches: launches.into_iter().map(|r| r.1).collect(),
+            system: None,
             upto,
             more,
         })
+    }
+
+    /// Store a resource sample of this machine (see
+    /// [`tracti_collect::system::Sampler`]).
+    pub fn record_system(&mut self, sample: &tracti_model::SystemSample) -> Result<()> {
+        let me = self.machine.clone();
+        self.store.tx(|tx| tx.put_system_sample(&me, sample))
     }
 
     /// Store a batch pulled from a peer, under the machine it names.
@@ -106,6 +114,11 @@ impl Engine {
         self.store.tx(|tx| {
             tx.touch_machine(machine, &info.hostname, now)?;
             tx.set_machine_info(machine, &info.os, &info.version, Some(now))?;
+            // Not counted in the rows returned: a resource sample comes
+            // with every pull and is not new usage.
+            if let Some(s) = &batch.system {
+                tx.put_system_sample(machine, s)?;
+            }
             for (a, label) in batch.accounts.iter().zip(&labels) {
                 store_account(tx, a, label.as_deref(), machine, now)?;
             }

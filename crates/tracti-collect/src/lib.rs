@@ -8,6 +8,7 @@
 //! - [`accounts`] detects logged-in accounts and plans.
 //! - [`plan_meters`] reads plan usage from the providers' endpoints.
 //! - [`project`] maps working directories to canonical projects.
+//! - [`system`] samples this machine's resources (CPU, memory, GPUs, temperatures).
 //!
 //! Collectors never keep prompt or response text: only token counts, ids,
 //! timestamps, models, working directories and (optionally) session titles.
@@ -19,6 +20,7 @@ pub mod codex;
 mod lines;
 pub mod plan_meters;
 pub mod project;
+pub mod system;
 pub(crate) mod util;
 
 use std::path::{Path, PathBuf};

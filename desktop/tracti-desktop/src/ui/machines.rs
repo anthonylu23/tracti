@@ -1,5 +1,6 @@
-//! Machines: each machine's status, version, freshness and usage in
-//! range; failed pulls; the detected logins with their usage.
+//! Machines & compute: each machine's resources (see [`super::compute`]),
+//! status, version, freshness and usage in range; failed pulls; the
+//! detected logins with their usage.
 
 use super::Ctx;
 use super::overview::title_case;
@@ -26,7 +27,15 @@ fn account_usage<'a>(m: &'a MachinesData, p: Provider, id: &str) -> Option<&'a U
     })
 }
 
+/// Compute on top, then machines and accounts.
 pub fn view(s: &State, c: Ctx) -> El {
+    col()
+        .gap(26.0)
+        .child(super::compute::view(s, c))
+        .child(machines(s, c))
+}
+
+fn machines(s: &State, c: Ctx) -> El {
     let p = c.p;
     let now = Utc::now();
     let Some(m) = &s.machines else {
@@ -58,14 +67,22 @@ pub fn view(s: &State, c: Ctx) -> El {
             ),
         }
     };
+    // Narrow (the window's least width): the version gives way, so the
+    // name keeps room to be read.
     let mut hdr = vec![
-        head("Machine", 0.0, p, false),
+        head("Machine", 0.0, p, false).min_w(widgets::NAME_MIN_W),
         head("OS", 90.0, p, false),
-        head("Version", 70.0, p, false),
-        head("Synced", 64.0, p, true),
     ];
+    if wide {
+        hdr.push(head("Version", 70.0, p, false));
+    }
+    hdr.push(head("Synced", 64.0, p, true));
     hdr.extend(widgets::usage_header(p, wide, true));
-    let mut table = col().key("machines").gap(1.0).child(header_row(hdr));
+    let mut table = col()
+        .key("machines")
+        .gap(1.0)
+        .child(section(p, "Machines", None).mb(6.0))
+        .child(header_row(hdr));
     for (i, mm) in st.machines.iter().enumerate() {
         let synced = mm.last_sync.unwrap_or(mm.last_seen);
         let err = st
@@ -82,7 +99,7 @@ pub fn view(s: &State, c: Ctx) -> El {
         let mut cells = vec![
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(widgets::NAME_MIN_W)
                 .gap(8.0)
                 .items_center()
                 .child(dot(color))
@@ -96,25 +113,29 @@ pub fn view(s: &State, c: Ctx) -> El {
                 .font(theme::BODY)
                 .color(p.muted)
                 .w(90.0),
-            text(mm.version.clone().unwrap_or_else(|| "–".into()))
-                .font(theme::BODY)
-                .color(p.muted)
-                .w(70.0),
-            // This machine is always current; a peer as of its last pull.
-            num(
-                if mm.name == st.machine {
-                    "–".to_string()
-                } else {
-                    fmt::ago_short(Some(synced), now)
-                },
-                64.0,
-                if lag > Duration::hours(1) && mm.name != st.machine {
-                    p.warn
-                } else {
-                    p.muted
-                },
-            ),
         ];
+        if wide {
+            cells.push(
+                text(mm.version.clone().unwrap_or_else(|| "–".into()))
+                    .font(theme::BODY)
+                    .color(p.muted)
+                    .w(70.0),
+            );
+        }
+        // This machine is always current; a peer as of its last pull.
+        cells.push(num(
+            if mm.name == st.machine {
+                "–".to_string()
+            } else {
+                fmt::ago_short(Some(synced), now)
+            },
+            64.0,
+            if lag > Duration::hours(1) && mm.name != st.machine {
+                p.warn
+            } else {
+                p.muted
+            },
+        ));
         cells.extend(usage(machine_usage(m, &mm.name)));
         table = table.child(widgets::table_row(p, format!("machine-{i}"), false, cells));
     }
@@ -141,12 +162,17 @@ pub fn view(s: &State, c: Ctx) -> El {
         }
         out = out.child(e);
     }
+    // Narrow: the account id gives way (the provider and plan name it
+    // well enough), and the machines list may get narrower.
+    let machines_min = if wide { widgets::NAME_MIN_W } else { 80.0 };
     let mut hdr = vec![
         head("Provider", 100.0, p, false),
         head("Plan", 80.0, p, false),
-        head("Account", 140.0, p, false).shrink().min_w(72.0),
-        head("Machines", 0.0, p, false).min_w(widgets::NAME_MIN_W),
     ];
+    if wide {
+        hdr.push(head("Account", 140.0, p, false).shrink().min_w(72.0));
+    }
+    hdr.push(head("Machines", 0.0, p, false).min_w(machines_min));
     hdr.extend(widgets::usage_header(p, wide, true));
     let mut accts = col()
         .key("accounts")
@@ -172,21 +198,27 @@ pub fn view(s: &State, c: Ctx) -> El {
                 .font(theme::BODY)
                 .color(p.text)
                 .w(80.0),
-            text(
-                a.label
-                    .clone()
-                    .unwrap_or_else(|| a.account_id.chars().take(8).collect()),
-            )
-            .font(theme::BODY)
-            .color(p.muted)
-            .w(140.0)
-            .shrink()
-            .min_w(72.0)
-            .truncate(),
+        ];
+        if wide {
+            cells.push(
+                text(
+                    a.label
+                        .clone()
+                        .unwrap_or_else(|| a.account_id.chars().take(8).collect()),
+                )
+                .font(theme::BODY)
+                .color(p.muted)
+                .w(140.0)
+                .shrink()
+                .min_w(72.0)
+                .truncate(),
+            );
+        }
+        cells.push(
             widgets::cell(a.machines.join(", "), p.muted)
                 .grow(1.0)
-                .min_w(widgets::NAME_MIN_W),
-        ];
+                .min_w(machines_min),
+        );
         cells.extend(usage(account_usage(m, a.provider, &a.account_id)));
         accts = accts.child(widgets::table_row(p, format!("account-{i}"), false, cells));
     }
@@ -203,16 +235,22 @@ pub fn view(s: &State, c: Ctx) -> El {
                         .color(p.text),
                 ),
             text("–").font(theme::BODY).color(p.muted).w(80.0),
-            text("–")
-                .font(theme::BODY)
-                .color(p.muted)
-                .w(140.0)
-                .shrink()
-                .min_w(72.0),
+        ];
+        if wide {
+            cells.push(
+                text("–")
+                    .font(theme::BODY)
+                    .color(p.muted)
+                    .w(140.0)
+                    .shrink()
+                    .min_w(72.0),
+            );
+        }
+        cells.push(
             widgets::cell(machines.join(", "), p.muted)
                 .grow(1.0)
-                .min_w(widgets::NAME_MIN_W),
-        ];
+                .min_w(machines_min),
+        );
         cells.extend(usage(account_usage(m, *pr, "unknown")));
         accts = accts.child(widgets::table_row(
             p,

@@ -19,6 +19,8 @@ struct Loopback {
     /// Drop the connection after this many batches.
     cut_after: AtomicUsize,
     opened: AtomicUsize,
+    /// The resource sample exports carry.
+    system: Mutex<Option<tracti_model::SystemSample>>,
 }
 
 impl Transport for Loopback {
@@ -30,7 +32,12 @@ impl Transport for Loopback {
         let engine = self.peers[&peer.ssh].lock().unwrap();
         let line = serde_json::to_string(request)? + "\n";
         let mut out = Vec::new();
-        export(&engine, line.as_bytes(), &mut out)?;
+        export(
+            &engine,
+            line.as_bytes(),
+            &mut out,
+            self.system.lock().unwrap().clone(),
+        )?;
         let cut = self.cut_after.load(Ordering::Relaxed);
         let batches: Vec<Result<SyncBatch>> = out
             .split(|&b| b == b'\n')
@@ -316,7 +323,7 @@ fn a_peer_with_a_new_database_is_pulled_again_in_full() {
 fn export_refuses_other_protocols() {
     let a = agent();
     let req = r#"{"protocol":999}"#.to_string() + "\n";
-    let err = export(&a.engine, req.as_bytes(), Vec::new()).unwrap_err();
+    let err = export(&a.engine, req.as_bytes(), Vec::new(), None).unwrap_err();
     assert!(err.to_string().contains("same tracti version"), "{err}");
 }
 
@@ -342,7 +349,7 @@ fn ssh_transport_streams_batches_and_explains_failures() {
         ..Default::default()
     })
     .unwrap();
-    export(&a.engine, (req + "\n").as_bytes(), &mut out).unwrap();
+    export(&a.engine, (req + "\n").as_bytes(), &mut out, None).unwrap();
     let canned = dir.path().join("out.jsonl");
     std::fs::write(&canned, &out).unwrap();
     let request_seen = dir.path().join("request");
@@ -389,4 +396,98 @@ fn ssh_transport_streams_batches_and_explains_failures() {
         let err = r[0].error.clone().unwrap_or_default();
         assert!(err.contains(expect), "{script}: {err}");
     }
+}
+
+fn sample(cpu: f32) -> tracti_model::SystemSample {
+    tracti_model::SystemSample {
+        at: chrono::Utc::now(),
+        cpu: tracti_model::CpuStats {
+            model: Some("Test CPU".into()),
+            cores: 8,
+            usage_pct: Some(cpu),
+            ..Default::default()
+        },
+        memory: tracti_model::MemStats {
+            used: 1,
+            total: 4,
+            ..Default::default()
+        },
+        disk: None,
+        gpus: Vec::new(),
+        uptime_secs: Some(60),
+    }
+}
+
+#[test]
+fn resource_samples_travel_in_the_first_batch_only() {
+    let a = agent();
+    let line = serde_json::to_string(&ExportRequest {
+        protocol: SYNC_PROTOCOL,
+        limit: Some(1),
+        ..Default::default()
+    })
+    .unwrap()
+        + "\n";
+    let mut out = Vec::new();
+    let n = export(&a.engine, line.as_bytes(), &mut out, Some(sample(42.0))).unwrap();
+    assert!(n > 1);
+    let batches: Vec<SyncBatch> = out
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(
+        batches[0].system.as_ref().unwrap().cpu.usage_pct,
+        Some(42.0)
+    );
+    assert!(batches[1..].iter().all(|b| b.system.is_none()));
+    // Without a sample the field is left out entirely (older pullers).
+    let mut out = Vec::new();
+    export(&a.engine, line.as_bytes(), &mut out, None).unwrap();
+    assert!(!String::from_utf8(out).unwrap().contains("\"system\""));
+}
+
+#[test]
+fn pulled_samples_are_stored_under_the_peer_and_not_counted_as_rows() {
+    let (t, _dir, _home) = loopback(agent());
+    *t.system.lock().unwrap() = Some(sample(42.0));
+    let (_d, mut desk) = desk();
+    let first = pull_once(&mut desk, &t, &PullOptions::default());
+    assert!(first.rows > 0);
+    // Nothing new but the sample: no rows reported (no UI-wide reload).
+    *t.system.lock().unwrap() = Some(sample(50.0));
+    let again = pull_once(&mut desk, &t, &PullOptions::default());
+    assert_eq!(again.rows, 0);
+    let got = desk
+        .system(&tracti_model::SystemQuery {
+            history_from: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            ..Default::default()
+        })
+        .unwrap();
+    let peer = got.iter().find(|m| m.machine == "testbox").unwrap();
+    assert_eq!(peer.latest.as_ref().unwrap().cpu.usage_pct, Some(50.0));
+    assert_eq!(peer.history.len(), 2);
+    // The puller itself never sampled: listed, without a sample.
+    let me = got.iter().find(|m| m.machine == "desk");
+    assert!(me.is_none_or(|m| m.latest.is_none()));
+}
+
+#[test]
+fn batches_with_and_without_a_sample_parse_both_ways() {
+    // An older exporter's batch (no `system`) parses.
+    let old = serde_json::json!({
+        "protocol": SYNC_PROTOCOL,
+        "machine": {"name": "m", "hostname": "h", "os": "linux", "version": "0.1.0"},
+        "db_id": "x",
+        "upto": {}
+    });
+    let b: SyncBatch = serde_json::from_value(old.clone()).unwrap();
+    assert!(b.system.is_none());
+    // Fields an older puller does not know are ignored, which is what lets
+    // it read a newer exporter's batch with a sample.
+    let mut newer = old;
+    newer["some_future_field"] = serde_json::json!({"x": 1});
+    newer["system"] = serde_json::to_value(sample(1.0)).unwrap();
+    let b: SyncBatch = serde_json::from_value(newer).unwrap();
+    assert!(b.system.is_some());
 }

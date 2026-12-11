@@ -19,6 +19,11 @@ the signed-in Google login (`g-…`); the email itself is never stored.
 Plan-meter readings: the percentage used and the reset time of each
 window.
 
+Machine resources: CPU, memory, swap and disk use, load, uptime, CPU and
+GPU temperatures, GPU use and memory, and the CPU and GPU model names.
+No process list, command lines or serial numbers. History is kept for 24
+hours.
+
 ## What is never stored
 
 - **Prompts and responses.** Collectors extract metadata only and never
@@ -81,6 +86,6 @@ environments, which can contain prompts. The spool file it writes,
 Pulls run `tracti sync export` on your peers over your own SSH
 connections; only metadata travels (accounts, usage
 rows, session details, directory-to-project mappings, launches, plan-meter
-readings and allocations). `tracti serve` is off unless you run it, and admits
+readings, allocations and the peer's current resource sample). `tracti serve` is off unless you run it, and admits
 only callers on the same machine or nodes owned by your Tailscale login
 (see [multi-machine.md](multi-machine.md#tracti-serve)).

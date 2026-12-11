@@ -987,6 +987,79 @@ impl TractiApi for Fake {
             warnings: Vec::new(),
         })
     }
+
+    /// testbox reports (two GPUs, a hot CPU); laptop runs an older tracti.
+    fn system(&self, q: &tracti_model::SystemQuery) -> ApiResult<Vec<tracti_model::MachineSystem>> {
+        use tracti_model::{CpuStats, DiskStats, GpuStats, GpuVendor, LoadAvg, MemStats};
+        if !self.phase3 {
+            return Err(ApiError::not_found("no such endpoint"));
+        }
+        const G: u64 = 1 << 30;
+        let gpu = |name: &str, usage, used, total, temp| GpuStats {
+            name: name.into(),
+            vendor: GpuVendor::Nvidia,
+            usage_pct: Some(usage),
+            mem_used: Some(used * G),
+            mem_total: Some(total * G),
+            temp_c: Some(temp),
+            power_w: Some(200.0),
+        };
+        let latest = tracti_model::SystemSample {
+            at: self.now - Duration::seconds(5),
+            cpu: CpuStats {
+                model: Some("AMD Ryzen 9 9950X3D 16-Core Processor".into()),
+                cores: 32,
+                usage_pct: Some(42.0),
+                load: Some(LoadAvg {
+                    one: 4.5,
+                    five: 4.0,
+                    fifteen: 3.0,
+                }),
+                temp_c: Some(91.0),
+            },
+            memory: MemStats {
+                used: 21 * G,
+                total: 64 * G,
+                swap_used: 0,
+                swap_total: 8 * G,
+            },
+            disk: Some(DiskStats {
+                mount: "/".into(),
+                used: 500 * G,
+                total: 1000 * G,
+            }),
+            gpus: vec![
+                gpu("AMD Radeon", 3.0, 0, 2, 50.0),
+                gpu("NVIDIA GeForce RTX 5080", 97.0, 11, 16, 66.0),
+            ],
+            uptime_secs: Some(86_400 * 2 + 3600 * 5),
+        };
+        let history = if q.history_from.is_some() {
+            (0..30)
+                .map(|i| {
+                    let mut p = latest.point();
+                    p.at = self.now - Duration::minutes(i * 2);
+                    p.cpu_pct = Some((i * 3) as f32);
+                    p
+                })
+                .rev()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(vec![
+            tracti_model::MachineSystem {
+                machine: "laptop".into(),
+                latest: None,
+                history: Vec::new(),
+            },
+            tracti_model::MachineSystem {
+                machine: "testbox".into(),
+                latest: Some(latest),
+                history,
+            },
+        ])
+    }
 }
 
 // ------------------------------------------------------------ helpers
@@ -2978,6 +3051,70 @@ fn cards_show_idle_windows_early_resets_and_unmetered_usage() {
         vec![(Provider::Antigravity, vec!["box1".into()])];
     let s = render(&mut app, 160, 40);
     assert_has(&s, "none on disk");
+}
+
+/// Machines & compute: a row per machine with its resources, a row per
+/// extra GPU, and a note for a machine whose tracti reports none; columns
+/// give way on a narrow terminal; the section reloads on its timer.
+#[test]
+fn compute_section_shows_each_machines_resources() {
+    let (mut app, fake) = loaded();
+    ch(&mut app, &fake, '5');
+    assert_eq!(app.tab, Tab::Machines);
+    let s = render(&mut app, 200, 40);
+    assert_has(&s, "Machines & compute");
+    assert_has(&s, "COMPUTE");
+    let row = s
+        .lines()
+        .find(|l| l.contains("testbox") && l.contains('%'))
+        .expect("testbox row");
+    for want in [
+        "42%",
+        "91°",
+        "4.50",
+        "21.0/64.0G",
+        "97%",
+        "11.0/16.0G",
+        "66°",
+        "50%",
+        "2d 5h",
+    ] {
+        assert_has(row, want);
+    }
+    // The main GPU is the one with the most memory; the other has its row.
+    assert_has(&s, "Radeon");
+    assert_has(&s, "no resources from laptop: update tracti there");
+    // An hour of CPU: rising bars.
+    assert!(row.contains('█') || row.contains('▇'), "{row}");
+    // Narrow: the extras go, the essentials stay.
+    let s = render(&mut app, 80, 40);
+    let row = s
+        .lines()
+        .find(|l| l.contains("testbox") && l.contains('%'))
+        .expect("narrow row");
+    for want in ["42%", "97%"] {
+        assert_has(row, want);
+    }
+    assert!(!row.contains("2d 5h"), "{row}");
+
+    // The timer reloads compute only while the tab is shown.
+    assert!(app.compute_tick().is_empty(), "the period has not passed");
+    app.switch_tab(Tab::Overview);
+    assert!(app.compute_tick().is_empty());
+}
+
+/// An older server without `GET /v1/system`: the section says so.
+#[test]
+fn compute_section_against_an_old_server() {
+    let mut fake = Fake::new();
+    fake.phase3 = false;
+    let mut app = App::new(false);
+    let first = app.startup();
+    pump(&mut app, &fake, first);
+    ch(&mut app, &fake, '5');
+    assert!(app.compute.as_ref().is_some_and(|c| c.unsupported));
+    let s = render(&mut app, 160, 40);
+    assert_has(&s, "too old to report resources");
 }
 
 // ------------------------------------------------------------ layout rules

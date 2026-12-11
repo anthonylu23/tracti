@@ -14,10 +14,10 @@ use std::time::Duration;
 use tracti_model::api::{ApiResult, RangeQuery, routes};
 use tracti_model::{
     Account, Allocation, AllocationInput, AllocationKey, ApiError, CheckQuery, CheckResult,
-    EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MeterHistoryQuery, MeterSeries,
-    MeterWindow, MiscEstimate, MiscQuery, ProjectSummary, Provider, Session, SessionQuery, Status,
-    TractiApi, TreeNode, TreeQuery, UnresolvedDir, UpdateEvent, UsageQuery, UsageTable,
-    WindowForecast,
+    EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MachineSystem, MeterHistoryQuery,
+    MeterSeries, MeterWindow, MiscEstimate, MiscQuery, ProjectSummary, Provider, Session,
+    SessionQuery, Status, SystemQuery, TractiApi, TreeNode, TreeQuery, UnresolvedDir, UpdateEvent,
+    UsageQuery, UsageTable, WindowForecast,
 };
 use ureq::Agent;
 use ureq::http::{Response, StatusCode};
@@ -343,6 +343,9 @@ impl TractiApi for HttpClient {
     }
     fn check(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
         self.get_with(routes::CHECK, q)
+    }
+    fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
+        self.get_with(routes::SYSTEM, q)
     }
 }
 

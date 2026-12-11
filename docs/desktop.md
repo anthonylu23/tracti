@@ -1,8 +1,8 @@
 # The desktop app
 
 `tracti-desktop` shows the same seven views as the [terminal UI](tui.md)
-in a window: overview, sessions, projects, models, machines, explore and
-efficiency. macOS is the main target; it also runs on Linux.
+in a window: overview, sessions, projects, models, machines & compute,
+explore and efficiency. macOS is the main target; it also runs on Linux.
 
 [install.md](install.md#the-desktop-app-optional) covers building it.
 

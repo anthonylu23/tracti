@@ -232,6 +232,42 @@ fn every_method_over_http_matches_the_engine() {
     let mut engine = open_engine(f.home(), "testbox");
     let report = engine.scan(false).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let sample = tracti_model::SystemSample {
+        at: chrono::Utc::now(),
+        cpu: tracti_model::CpuStats {
+            model: Some("Test CPU".into()),
+            cores: 8,
+            usage_pct: Some(12.5),
+            load: Some(tracti_model::LoadAvg {
+                one: 1.0,
+                five: 0.5,
+                fifteen: 0.25,
+            }),
+            temp_c: Some(55.0),
+        },
+        memory: tracti_model::MemStats {
+            used: 1 << 30,
+            total: 4 << 30,
+            swap_used: 0,
+            swap_total: 1 << 30,
+        },
+        disk: Some(tracti_model::DiskStats {
+            mount: "/".into(),
+            used: 10,
+            total: 100,
+        }),
+        gpus: vec![tracti_model::GpuStats {
+            name: "Test GPU".into(),
+            vendor: tracti_model::GpuVendor::Nvidia,
+            usage_pct: Some(90.0),
+            mem_used: Some(1 << 30),
+            mem_total: Some(8 << 30),
+            temp_c: Some(70.0),
+            power_w: None,
+        }],
+        uptime_secs: Some(3600),
+    };
+    engine.record_system(&sample).unwrap();
     let hub = Server::start(engine);
     let (api, direct) = (hub.client(), &hub.shared);
 
@@ -324,6 +360,17 @@ fn every_method_over_http_matches_the_engine() {
         same("unresolved", direct.unresolved(&r), api.unresolved(&r));
     }
     same("meters", direct.meters(), api.meters());
+    for q in [
+        tracti_model::SystemQuery::default(),
+        tracti_model::SystemQuery {
+            machine: Some("testbox".into()),
+            history_from: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        },
+    ] {
+        let sys = same(&format!("system {q:?}"), direct.system(&q), api.system(&q));
+        assert_eq!(sys[0].latest.as_ref(), Some(&sample), "{q:?}");
+        assert_eq!(sys[0].history.len(), usize::from(q.history_from.is_some()));
+    }
 
     let mut d = direct.status().unwrap();
     let h = api.status().unwrap();

@@ -202,7 +202,7 @@ colors, and uses the room a window has:
 
 ```
  tracti   $4,229.00* · 7d                 ▲ 1 over   ● 3 machines · 7s
-  Overview  Sessions  Projects  Models  Machines  Explore  Efficiency
+  Overview  Sessions  Projects  Models  Machines & compute  Explore  Efficiency
 
  …body, one cell of margin each side…
 
@@ -282,7 +282,22 @@ they fit beside the longest name), last, sessions, tokens, cost. `⏎`
 explores the line by project (filtered by model, and by provider on a
 provider's line or when there is one).
 
-**Machines.** Each machine with a status dot (accent fresh, warn lagging
+**Machines & compute.** First a `COMPUTE` section: one row per machine
+with a dot (accent when every reading is fine, warn or danger for the
+worst one, warn when the sample is stale), seen, CPU %, an hour of CPU as
+a sparkline, CPU temperature, load, memory, swap, the main GPU's use,
+sparkline, VRAM and temperature, disk and uptime, then the hardware.
+Another GPU gets its own indented row. Readings at 85 % (or 85 °C) and up
+are warn, at 95 danger. Columns drop when narrow, least useful first
+(hardware, uptime, swap, load, disk, the sparklines); a sample older than 2
+minutes is muted, and machines that never reported are named on a muted
+line under the table. The section reloads every 10 s while shown
+(samples send no update events). The desktop shows a card per machine
+instead: a meter per resource and two hour-long column charts.
+Below the narrow width the desktop's machines table drops the version
+column and the accounts table the account id, so names keep 96 pt.
+
+Then the machines: each machine with a status dot (accent fresh, warn lagging
 or unreachable), os, version, last seen, lag, then its usage in range;
 peers that failed to pull on warn lines below. The section aside says
 whose database it is and how many peers it pulls. The detected accounts,

@@ -4,8 +4,8 @@
 
 use crate::fmt;
 use crate::worker::{
-    AlertsData, EfficiencyData, ExploreData, HeaderData, Job, MachinesData, ModelsData,
-    OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
+    AlertsData, ComputeData, EfficiencyData, ExploreData, HeaderData, Job, MachinesData,
+    ModelsData, OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
 };
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{
@@ -54,7 +54,7 @@ impl Tab {
             Tab::Sessions => "Sessions",
             Tab::Projects => "Projects",
             Tab::Models => "Models",
-            Tab::Machines => "Machines",
+            Tab::Machines => "Machines & compute",
             Tab::Explore => "Explore",
             Tab::Efficiency => "Efficiency",
         }
@@ -673,6 +673,10 @@ pub struct App {
     pub projects: ProjectsView,
     pub models: ModelsView,
     pub machines: Option<MachinesData>,
+    /// Each machine's resources (Machines & compute), reloaded on a timer.
+    pub compute: Option<ComputeData>,
+    /// When `compute` last arrived.
+    compute_at: Option<Instant>,
     pub explore: ExploreView,
     /// Plan meters (forecasts) and misc estimates, for the overview.
     pub plan: Option<PlanData>,
@@ -712,6 +716,8 @@ impl App {
             projects: ProjectsView::default(),
             models: ModelsView::default(),
             machines: None,
+            compute: None,
+            compute_at: None,
             explore: ExploreView::default(),
             plan: None,
             alerts: None,
@@ -819,7 +825,13 @@ impl App {
             }
             Tab::Projects => self.want(&mut out, range.into(), Job::Projects { from }, promote),
             Tab::Models => self.want(&mut out, range.into(), Job::Models { from }, promote),
-            Tab::Machines => self.want(&mut out, range.into(), Job::Machines { from }, promote),
+            Tab::Machines => {
+                self.want(&mut out, range.into(), Job::Machines { from }, promote);
+                let job = Job::Compute {
+                    history_secs: tracti_view::compute::HISTORY_SECS,
+                };
+                self.want(&mut out, String::new(), job, promote);
+            }
             Tab::Explore => {
                 // Keyed on the query minus the clock.
                 let key = format!("{range}|{:?}", self.explore.query(None, tz_offset_secs));
@@ -872,6 +884,26 @@ impl App {
     pub fn data_changed(&mut self) -> Vec<Request> {
         self.fresh.bump();
         self.load(true)
+    }
+
+    /// Reload the compute section every [`tracti_view::compute::RELOAD_EVERY`]
+    /// while it is shown (resource samples send no update events).
+    pub fn compute_tick(&mut self) -> Vec<Request> {
+        if self.tab != Tab::Machines || self.is_pending(Slot::Compute) {
+            return Vec::new();
+        }
+        // Timed from the last answer or attempt, so a failing server is
+        // asked again only every period too.
+        let Some(at) = self.compute_at else {
+            self.compute_at = Some(Instant::now());
+            return Vec::new();
+        };
+        if at.elapsed() < tracti_view::compute::RELOAD_EVERY {
+            return Vec::new();
+        }
+        self.compute_at = Some(Instant::now());
+        self.fresh.forget(Slot::Compute);
+        self.reload_current()
     }
 
     /// The timer, or `R`: rescan local logs (the reload follows when the
@@ -1022,6 +1054,10 @@ impl App {
                 clamp_sel(&mut self.models.state, lines.len());
             }
             Payload::Machines(m) => self.machines = Some(*m),
+            Payload::Compute(c) => {
+                self.compute = Some(*c);
+                self.compute_at = Some(Instant::now());
+            }
             Payload::Explore(e) => {
                 let len = e.table.rows.len();
                 self.explore.data = Some(*e);
