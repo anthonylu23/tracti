@@ -602,6 +602,7 @@ impl TractiApi for Fake {
             label: None,
             machines: vec![machine.into()],
             source: None,
+            plan_history: vec![],
             detected_at: self.now,
         };
         Ok(vec![
@@ -2920,6 +2921,7 @@ fn plan_cards_are_one_per_account() {
         label: Some("work".into()),
         machines: vec![],
         source: None,
+        plan_history: vec![],
         detected_at: Utc::now(),
     });
     let s = render(&mut app, 160, 40);

@@ -412,12 +412,14 @@ impl Engine {
                 } else if let Some((p, id)) = &acct {
                     match self.calibration(*p, id, minutes) {
                         Some(cal) => {
+                            let change = self.store.plan_change(*p, id).map_err(internal)?;
+                            let plan_start = change.map_or(start, |t| t.max(start));
                             let on_account = if matches!(a.node, NodeId::Account { .. }) {
-                                used
+                                self.cost_since(vec![a.node.clone()], plan_start)?.0
                             } else {
                                 self.cost_since(
                                     vec![a.node.clone(), acct_node.clone().expect("account")],
-                                    start,
+                                    plan_start,
                                 )?
                                 .0
                             };

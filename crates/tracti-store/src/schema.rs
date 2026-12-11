@@ -288,6 +288,20 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX system_points_at ON system_points(at_ms);
     "#,
+    // 9: each machine owns its login observations. Meter history already
+    // contains timestamped provider evidence, including pre-migration rows.
+    r#"
+    ALTER TABLE account_machines ADD COLUMN detected INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE plan_observations (
+        provider TEXT NOT NULL, account_id TEXT NOT NULL, machine TEXT NOT NULL,
+        observed_at INTEGER NOT NULL, plan TEXT NOT NULL, tier TEXT,
+        source TEXT NOT NULL, rev INTEGER NOT NULL,
+        PRIMARY KEY(provider, account_id, machine, observed_at, source, plan)
+    );
+    CREATE INDEX plan_observations_rev ON plan_observations(machine, rev);
+    CREATE INDEX meter_plan_history ON meter_readings(provider, account_id, observed_at, source)
+        WHERE plan IS NOT NULL AND account_id IS NOT NULL AND scope = '';
+    "#,
 ];
 
 /// The schema version this build expects (`PRAGMA user_version`).
@@ -309,4 +323,27 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn existing_windows_are_reconstructed_when_upgrading_v8() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..8] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version=8;
+          INSERT INTO accounts(provider,account_id,plan,detected_at) VALUES ('codex','x','Plus',900);
+          INSERT INTO meter_readings(provider,account_id,window_minutes,used_percent,observed_at,plan,source,machine) VALUES
+          ('codex','x',300,98,1,'plus','codex_log','a'),
+          ('codex','x',10080,1,2,'prolite','codex_api','b');").unwrap();
+        let db = crate::Store::init(conn).unwrap();
+        assert_eq!(db.accounts().unwrap()[0].plan_history.len(), 2);
+        assert_eq!(db.meters().unwrap().len(), 1);
+        assert_eq!(db.meter_series(&Default::default()).unwrap().len(), 2);
+        migrate(db.conn()).unwrap();
+        assert_eq!(db.accounts().unwrap()[0].plan.as_deref(), Some("Pro Lite"));
+    }
 }

@@ -18,6 +18,17 @@ impl Release {
     }
 }
 
+/// A continuous subscription period. Times describe observations, not billing dates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanPeriod {
+    pub plan: String,
+    pub tier: Option<String>,
+    pub since: DateTime<Utc>,
+    pub last_observed: DateTime<Utc>,
+    pub source: String,
+    pub machine: String,
+}
+
 /// One login on one provider. Several accounts per provider are supported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Account {
@@ -35,6 +46,9 @@ pub struct Account {
     /// Where the plan came from (e.g. `~/.claude.json`, `id_token`, `session log`).
     pub source: Option<String>,
     pub detected_at: DateTime<Utc>,
+    /// Oldest first. The last period is current.
+    #[serde(default)]
+    pub plan_history: Vec<PlanPeriod>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

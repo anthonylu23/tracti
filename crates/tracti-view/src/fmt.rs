@@ -302,7 +302,7 @@ pub fn misc_label(p: Option<&PlanShare>) -> String {
         return "misc  unknown (no plan readings)".into();
     }
     let Some(m) = p.misc_percent else {
-        return "misc  unknown (no calibration)".into();
+        return "misc  learning (no calibration yet)".into();
     };
     let band = match (p.misc_low, p.misc_high) {
         (Some(l), Some(h)) if (h - l).abs() >= 0.5 => format!(" ({l:.0}–{h:.0}%)"),

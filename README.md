@@ -30,7 +30,8 @@ Nothing runs in the background.
   subagents rolled in), model, git branch or a tag you set at launch.
 - **Plan meters** from the tools' own usage endpoints, with pace forecasts,
   reset tracking (including early resets) and a "misc" estimate of plan
-  usage outside your machines.
+  usage outside your machines. `tracti accounts --history` shows observed
+  plan changes. Active limits and forecasts follow the current plan.
 - **Allocations**: optional limits on any node, in API-equivalent dollars or
   plan percent. They warn; they never block.
 - **Several machines** without a server: peers are pulled over SSH on

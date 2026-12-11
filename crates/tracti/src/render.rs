@@ -442,7 +442,7 @@ fn misc_row(p: Option<&PlanShare>) -> String {
         return "misc  unknown (no plan readings in range)".into();
     }
     let Some(m) = p.misc_percent else {
-        return "misc  unknown (no calibration)".into();
+        return "misc  learning (no calibration yet)".into();
     };
     let band = match (p.misc_low, p.misc_high) {
         (Some(l), Some(h)) if (h - l).abs() >= 0.5 => format!(" ({l:.0}–{h:.0}%)"),
@@ -508,9 +508,42 @@ pub fn unresolved(dirs: &[UnresolvedDir]) {
     }
 }
 
-pub fn accounts(accounts: &[Account]) {
+pub fn accounts(accounts: &[Account], history: bool) {
+    if history {
+        let mut tab = table(&[
+            "provider",
+            "account",
+            "plan",
+            "first observed",
+            "until",
+            "source",
+            "machine",
+        ]);
+        for a in accounts {
+            let mut end = "present".to_string();
+            for p in a.plan_history.iter().rev() {
+                let start = p
+                    .since
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                tab.add_row(vec![
+                    a.provider.to_string(),
+                    a.label.clone().unwrap_or_else(|| a.account_id.clone()),
+                    p.plan.clone(),
+                    start.clone(),
+                    end,
+                    p.source.clone(),
+                    p.machine.clone(),
+                ]);
+                end = start;
+            }
+        }
+        println!("{tab}");
+        return;
+    }
     let mut tab = table(&[
-        "provider", "account", "plan", "tier", "label", "machines", "source",
+        "provider", "account", "plan", "tier", "since", "label", "machines", "source",
     ]);
     for a in accounts {
         tab.add_row(vec![
@@ -518,6 +551,10 @@ pub fn accounts(accounts: &[Account]) {
             a.account_id.clone(),
             a.plan.clone().unwrap_or_else(|| "?".into()),
             a.tier.clone().unwrap_or_default(),
+            a.plan_history
+                .last()
+                .map(|p| fmt::local(p.since, true))
+                .unwrap_or_default(),
             a.label.clone().unwrap_or_default(),
             a.machines.join(","),
             a.source.clone().unwrap_or_default(),

@@ -235,6 +235,11 @@ fn machines(s: &State, c: Ctx) -> El {
         );
         cells.extend(usage(account_usage(m, a.provider, &a.account_id)));
         accts = accts.child(widgets::table_row(p, format!("account-{i}"), false, cells));
+        if a.plan_history.len() > 1 {
+            for line in tracti_view::plan::history_lines(a) {
+                accts = accts.child(note(p, line).ml(18.0));
+            }
+        }
     }
     for (i, (pr, machines)) in m.unaccounted.iter().enumerate() {
         let mut cells = vec![

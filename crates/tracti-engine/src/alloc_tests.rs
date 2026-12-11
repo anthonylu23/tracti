@@ -608,3 +608,61 @@ fn misc_nodes_are_checked_against_the_current_windows_misc() {
     assert!(b.note.as_deref().unwrap().contains("calibration"), "{b:?}");
     assert_eq!(r.state, AllocState::Unknown);
 }
+
+#[test]
+fn calibration_and_allocations_follow_subscription_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let days = Duration::days;
+    let hours = Duration::hours;
+    let mut history = vec![
+        reading("A", 10., days(9) - hours(1), -days(2)),
+        reading("A", 30., days(4), -days(2)),
+        reading("A", 50., days(3), -days(2)),
+        reading("A", 20., days(1), days(5)),
+    ];
+    for r in &mut history {
+        r.plan = Some("Pro".into());
+    }
+    let mut short = weekly_reading("A", 98., hours(2));
+    short.plan = Some("Pro".into());
+    short.observed_at = Utc::now() - hours(2);
+    short.window_minutes = 300;
+    history.push(short);
+    ingest(
+        &mut e,
+        vec![
+            event("1", "R", "A", days(9) - Duration::minutes(30), 5.),
+            event("2", "R", "A", days(4) + hours(12), 10.),
+            event("3", "R", "A", days(3) + hours(12), 5.),
+        ],
+        vec![session("R", None, "A")],
+        history,
+    );
+    assert!(e.calibration(Provider::Claude, "A", 10080).is_some());
+    put(&e, acct("A"), AllocWindow::FiveHour, Limit::Percent(90.));
+    assert_eq!(
+        status(&check(&e, acct("A")), &acct("A")).used_percent,
+        Some(98.)
+    );
+    let mut next = reading("A", 1., hours(1), days(5));
+    next.plan = Some("Ultra".into());
+    ingest(&mut e, vec![], vec![], vec![next]);
+    assert!(e.calibration(Provider::Claude, "A", 10080).is_none());
+    let estimates = e
+        .misc(&MiscQuery {
+            past_windows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(estimates[0].plan.as_deref(), Some("Ultra"));
+    assert_eq!(estimates[0].used_percent, 1.);
+    assert!(estimates[0].calibration.is_none());
+    assert_eq!(estimates[1].plan.as_deref(), Some("Pro"));
+    assert!(estimates[1].calibration.is_some());
+    let r = check(&e, acct("A"));
+    let s = status(&r, &acct("A"));
+    assert_eq!(s.state, AllocState::Unknown);
+    assert_eq!(s.used_percent, None);
+    assert_eq!(e.allocations().unwrap().len(), 1);
+}

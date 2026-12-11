@@ -134,7 +134,15 @@ pub fn history(series: &[MeterSeries]) {
                 None => String::new(),
             };
             tab.add_row(vec![
-                span,
+                match s
+                    .points
+                    .iter()
+                    .find(|x| x.observed_at == p.first_observed)
+                    .and_then(|x| x.plan.as_deref())
+                {
+                    Some(plan) => format!("{plan}  {span}"),
+                    None => span,
+                },
                 p.readings.to_string(),
                 fmt::local(p.last_observed, true),
                 pct(p.peak_percent),

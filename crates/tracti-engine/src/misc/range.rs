@@ -92,10 +92,27 @@ impl Engine {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<PlanShare>> {
         let (lo, hi) = (from.map_or(i64::MIN, ms), to.map_or(i64::MAX, ms));
+        let history = self.store.plan_history(provider, account_id)?;
+        let last_change = history
+            .iter()
+            .skip(1)
+            .rev()
+            .find(|p| ms(p.since) < hi)
+            .map(|p| ms(p.since));
         let mut window = None;
         for w in [WEEK_MINUTES, FIVE_HOUR_MINUTES] {
             let first = self.store.first_reading_ms(provider, account_id, w, "")?;
             if first.is_some_and(|f| f < hi) {
+                window.get_or_insert(w);
+                if let Some(at) = last_change
+                    && !self
+                        .store
+                        .account_readings(provider, account_id, w, at)?
+                        .iter()
+                        .any(|r| r.scope.is_empty() && r.observed_at < hi)
+                {
+                    continue;
+                }
                 window = Some(w);
                 break;
             }
@@ -115,7 +132,17 @@ impl Engine {
             .into_iter()
             .filter(|r| r.scope.is_empty() && r.observed_at < hi)
             .collect();
-        let insts = instances(&rows, window_ms);
+        let period = |t| {
+            history
+                .iter()
+                .skip(1)
+                .take_while(|p| ms(p.since) <= t)
+                .count()
+        };
+        let insts: Vec<_> = rows
+            .chunk_by(|a, b| period(a.observed_at) == period(b.observed_at))
+            .flat_map(|group| instances(group, window_ms))
+            .collect();
         let series = self.store.account_cost_series(
             provider,
             account_id,
@@ -126,6 +153,11 @@ impl Engine {
 
         let cal = r
             .used
+            .filter(|_| {
+                history.len() <= 1
+                    || r.measured_from
+                        .is_some_and(|t| period(t) == history.len() - 1)
+            })
             .and_then(|_| self.calibration_at(provider, account_id, window_minutes, now));
         let used = r.used.unwrap_or(0.0);
         let misc_at = |f: f64| (used - f * r.cost).max(0.0);

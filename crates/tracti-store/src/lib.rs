@@ -11,6 +11,7 @@ pub mod calib;
 pub mod efficiency;
 pub mod history;
 pub mod launches;
+mod plans;
 pub mod polls;
 mod schema;
 pub mod sync;
@@ -30,6 +31,7 @@ use tracti_model::{
 
 pub struct Store {
     conn: Connection,
+    plan_cache: std::cell::RefCell<Option<(i64, plans::Histories)>>,
 }
 
 /// An event plus its computed cost (`None` when the model has no price).
@@ -116,7 +118,10 @@ impl Store {
             "database schema v{version}, expected v{}",
             schema::latest_version()
         );
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            plan_cache: Default::default(),
+        })
     }
 
     pub fn open_in_memory() -> Result<Store> {
@@ -129,7 +134,10 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            plan_cache: Default::default(),
+        })
     }
 
     pub fn conn(&self) -> &Connection {
@@ -322,12 +330,26 @@ impl Store {
                 label: r.get(4)?,
                 source: r.get(5)?,
                 detected_at: from_ms(r.get(6)?),
+                plan_history: vec![],
                 machines: machines
                     .map(|m| m.split(',').map(str::to_string).collect())
                     .unwrap_or_default(),
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut accounts: Vec<Account> = rows.collect::<Result<_, _>>()?;
+        let mut plans = self.plan_histories()?;
+        for a in &mut accounts {
+            a.plan_history = plans
+                .remove(&(a.provider, a.account_id.clone()))
+                .unwrap_or_default();
+            if let Some(p) = a.plan_history.last() {
+                a.plan = Some(p.plan.clone());
+                a.tier.clone_from(&p.tier);
+                a.source = Some(p.source.clone());
+                a.detected_at = p.last_observed;
+            }
+        }
+        Ok(accounts)
     }
 
     /// The only account seen for `provider` on `machine`, if exactly one.
@@ -368,11 +390,11 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT m.provider, m.account_id, m.window_minutes, m.used_percent, m.resets_at, m.observed_at, m.plan, m.source, m.machine, m.scope
              FROM meter_readings m
-             JOIN (SELECT provider, IFNULL(account_id, '') AS acct, window_minutes, scope, MAX(observed_at) AS latest
-                   FROM meter_readings GROUP BY provider, IFNULL(account_id, ''), window_minutes, scope) l
-               ON l.provider = m.provider AND l.acct = IFNULL(m.account_id, '')
-              AND l.window_minutes = m.window_minutes AND l.scope = m.scope AND l.latest = m.observed_at
-             GROUP BY m.provider, IFNULL(m.account_id, ''), m.window_minutes, m.scope
+             WHERE m.rowid IN (SELECT winner FROM (
+               SELECT rowid AS winner, row_number() OVER (
+                   PARTITION BY provider, account_id, window_minutes, scope
+                   ORDER BY observed_at DESC, source, machine) AS position FROM meter_readings
+             ) WHERE position=1)
              ORDER BY m.provider, m.account_id, m.window_minutes, m.scope",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -399,7 +421,35 @@ impl Store {
                 machine: r.get(8)?,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let histories = self.plan_histories()?;
+        let mut active = Vec::new();
+        for row in rows {
+            let mut m = row?;
+            if let Some(id) = &m.account_id
+                && let Some(h) = histories.get(&(m.provider, id.clone()))
+                && let Some(p) = h.last()
+            {
+                // A returning plan starts a new period too.
+                if h.len() > 1 && m.observed_at < p.since {
+                    continue;
+                }
+                // A log and an API snapshot may disagree at the same
+                // instant. Never borrow a losing snapshot's extra window.
+                if m.provider == Provider::Codex
+                    && let (Some(raw), Some(tier)) = (&m.plan, &p.tier)
+                    && !raw.eq_ignore_ascii_case(tier)
+                {
+                    continue;
+                }
+                m.plan = Some(if m.provider == Provider::Codex {
+                    p.tier.clone().unwrap_or_else(|| p.plan.clone())
+                } else {
+                    p.plan.clone()
+                });
+            }
+            active.push(m);
+        }
+        Ok(active)
     }
 
     pub fn project(&self, id: &str) -> Result<Option<Project>> {
@@ -495,11 +545,24 @@ impl Tx<'_> {
             "INSERT INTO accounts(provider, account_id, plan, tier, label, source, detected_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(provider, account_id) DO UPDATE SET
-               plan = COALESCE(excluded.plan, plan), tier = COALESCE(excluded.tier, tier),
-               label = COALESCE(excluded.label, label), source = excluded.source, detected_at = excluded.detected_at",
-            params![provider_col(a.provider), a.account_id, a.plan, a.tier, label, a.source, ms(now)],
+               label = COALESCE(excluded.label, label),
+               plan = COALESCE(plan, excluded.plan), tier = COALESCE(tier, excluded.tier)",
+            params![
+                provider_col(a.provider),
+                a.account_id,
+                a.plan,
+                a.tier,
+                label,
+                a.source,
+                ms(now)
+            ],
         )?;
-        self.link_account_machine(a.provider, &a.account_id, machine)
+        self.tx.execute(
+            "INSERT INTO account_machines(provider,account_id,machine,detected) VALUES (?1,?2,?3,1)
+             ON CONFLICT(provider,account_id,machine) DO UPDATE SET detected=1",
+            params![provider_col(a.provider), a.account_id, machine],
+        )?;
+        Ok(())
     }
 
     /// Record that `account` was used on `machine` (also for accounts only

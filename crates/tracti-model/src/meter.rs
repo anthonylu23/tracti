@@ -35,6 +35,11 @@ pub struct MeterHistoryQuery {
 /// One reading in a meter's history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MeterPoint {
+    /// Resolved label and first observation of this subscription period.
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub plan_since: Option<DateTime<Utc>>,
     pub observed_at: DateTime<Utc>,
     /// 0–100.
     pub used_percent: f64,

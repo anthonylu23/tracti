@@ -1121,3 +1121,119 @@ fn session_launches_sync_from_their_own_machine_only() {
             .is_empty()
     );
 }
+
+#[test]
+fn current_subscription_survives_peer_replays_and_a_return_to_plus() {
+    use chrono::{DateTime, Duration, Utc};
+    use tracti_model::{DetectedAccount, MeterReading, PlanObservation, SyncAccount};
+    let f = fixture();
+    let mut e = engine(&f);
+    let t: DateTime<Utc> = "2026-12-11T21:56:42Z".parse().unwrap();
+    let reading = |plan: &str, minutes, delta, used, reset| MeterReading {
+        provider: Provider::Codex,
+        account_id: Some("A".into()),
+        window_minutes: minutes,
+        scope: String::new(),
+        used_percent: used,
+        resets_at: Some(t + Duration::seconds(reset)),
+        observed_at: t + Duration::seconds(delta),
+        plan: Some(plan.into()),
+        source: "codex_api".into(),
+    };
+    let mut old = e.hello_batch();
+    old.machine.name = "sleeping".into();
+    old.accounts.push(SyncAccount {
+        provider: Provider::Codex,
+        account_id: "A".into(),
+        detected: true,
+        plan: Some("Plus".into()),
+        tier: Some("plus".into()),
+        source: Some("login".into()),
+    });
+    old.plans.push(PlanObservation {
+        account: DetectedAccount {
+            provider: Provider::Codex,
+            account_id: "A".into(),
+            plan: Some("Plus".into()),
+            tier: Some("plus".into()),
+            source: "login".into(),
+        },
+        observed_at: t + Duration::hours(1),
+    });
+    old.meters = vec![
+        reading("plus", 300, -92, 98., 7959),
+        reading("plus", 10080, -92, 49., 467290),
+        reading("plus", 10080, -7, 0., 604789),
+    ];
+    let mut fresh = e.hello_batch();
+    fresh.machine.name = "desktop".into();
+    fresh.meters = vec![
+        reading("prolite", 10080, 0, 0., 604789),
+        reading("prolite", 10080, 600, 1., 604789),
+    ];
+    for b in [&fresh, &old, &old, &fresh] {
+        e.ingest(b).unwrap();
+    }
+    let current = e.accounts().unwrap().remove(0);
+    assert_eq!(current.plan.as_deref(), Some("Pro Lite"));
+    assert_eq!(current.tier.as_deref(), Some("prolite"));
+    assert_eq!(current.plan_history.len(), 2);
+    assert_eq!(current.plan_history[1].since, t);
+    let meters = e.meters().unwrap();
+    assert_eq!(meters.len(), 1);
+    assert_eq!(meters[0].used_percent, 1.);
+    assert_eq!(meters[0].window_minutes, 10080);
+    assert_eq!(e.forecast(&Default::default()).unwrap().len(), 1);
+    let resets = e.resets(&Default::default()).unwrap();
+    assert_eq!(resets.upcoming.len(), 1);
+    assert!(resets.unscheduled.is_empty());
+    let history = e.meter_history(&Default::default()).unwrap();
+    assert_eq!(history[0].periods[0].superseded_at, Some(t));
+    assert_eq!(history[1].points.len(), 4);
+    assert_eq!(history[1].points[0].plan.as_deref(), Some("Plus"));
+    assert_eq!(history[1].points[3].plan.as_deref(), Some("Pro Lite"));
+    // No relay of either the account observation or its readings.
+    let export = e.export(&Default::default(), 10).unwrap();
+    assert!(export.plans.is_empty() && export.meters.is_empty() && export.accounts.is_empty());
+    let mut reverse = other_engine(&f.home.join("other"), "");
+    for b in [&old, &fresh] {
+        reverse.ingest(b).unwrap();
+    }
+    assert_eq!(reverse.accounts().unwrap(), e.accounts().unwrap());
+    assert_eq!(reverse.meters().unwrap(), meters);
+
+    // Same percentage, same reset, same account, but a new subscription.
+    fresh.meters = vec![reading("plus", 10080, 660, 1., 604789)];
+    e.ingest(&fresh).unwrap();
+    assert_eq!(e.accounts().unwrap()[0].plan_history.len(), 3);
+    assert_eq!(e.meters().unwrap().len(), 1);
+    assert_eq!(e.forecast(&Default::default()).unwrap()[0].readings, 1);
+    assert!(
+        e.resets(&Default::default())
+            .unwrap()
+            .unscheduled
+            .is_empty()
+    );
+    fresh.meters = vec![reading("plus", 300, 720, 2., 18000)];
+    e.ingest(&fresh).unwrap();
+    assert_eq!(e.meters().unwrap()[0].used_percent, 2.);
+    assert_eq!(e.meters().unwrap().len(), 2);
+}
+
+#[test]
+fn login_history_pages_keep_original_time_and_do_not_relay() {
+    let f = fixture();
+    let mut agent = engine(&f);
+    agent.scan(true).unwrap();
+    let mut hub = other_engine(&f.home.join("hub"), "");
+    let cursor = pull(&agent, &mut hub, Default::default(), 1);
+    let initial = hub.accounts().unwrap();
+    assert_eq!(initial, agent.accounts().unwrap());
+    assert_eq!(initial[0].plan_history.len(), 1);
+    assert_eq!(initial[0].plan_history[0].machine, "testbox");
+    agent.scan(true).unwrap();
+    assert!(agent.export(&cursor, 1).unwrap().plans.is_empty());
+    pull(&agent, &mut hub, Default::default(), 1);
+    assert_eq!(hub.accounts().unwrap(), initial);
+    assert!(hub.export(&Default::default(), 1).unwrap().plans.is_empty());
+}

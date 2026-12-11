@@ -92,6 +92,10 @@ weekly ━━━━━━━━━━━━━━━━━━━━━━━━�
   out first, `~` when projected from the window average; `full · ↻ 2h`
   when already used up.
 
+The overview shows the previous plan and age of a change for 24 hours.
+Machines lists observed plan periods for accounts that changed. The TUI
+uses spare rows there. The full history is in `tracti accounts --history`.
+
 **Account card.** Title (config label, else provider) in strong, plan in
 muted, a short account id only when a provider has several unlabeled
 logins, the account's API-equivalent cost in range right-aligned (muted).

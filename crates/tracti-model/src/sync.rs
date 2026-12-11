@@ -52,6 +52,8 @@ pub struct SyncCursor {
     pub allocations: RevPos,
     #[serde(default)]
     pub launches: RevPos,
+    #[serde(default)]
+    pub plans: RevPos,
 }
 
 /// The exporting machine, as it describes itself.
@@ -77,6 +79,14 @@ pub struct SyncAccount {
     pub plan: Option<String>,
     pub tier: Option<String>,
     pub source: Option<String>,
+}
+
+/// A change in a machine's own login metadata. Provider readings already
+/// travel with their observation times in the meters stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanObservation {
+    pub account: crate::DetectedAccount,
+    pub observed_at: DateTime<Utc>,
 }
 
 /// How the exporting machine resolved one of its working directories.
@@ -135,6 +145,8 @@ pub struct SyncBatch {
     pub sessions: Vec<SessionObservation>,
     #[serde(default)]
     pub meters: Vec<MeterReading>,
+    #[serde(default)]
+    pub plans: Vec<PlanObservation>,
     /// Allocations this machine knows (its own edits and those it pulled:
     /// the latest edit wins wherever it arrives).
     #[serde(default)]
@@ -161,6 +173,7 @@ impl SyncBatch {
             + self.events.len()
             + self.sessions.len()
             + self.meters.len()
+            + self.plans.len()
             + self.allocations.len()
             + self.launches.len()
     }

@@ -96,12 +96,7 @@ fn epoch(v: Option<&Value>) -> Option<DateTime<Utc>> {
 }
 
 /// Readings from one usage response.
-pub fn parse(
-    payload: &Value,
-    account_id: &str,
-    plan: Option<&str>,
-    observed: DateTime<Utc>,
-) -> Vec<MeterReading> {
+pub fn parse(payload: &Value, account_id: &str, observed: DateTime<Utc>) -> Vec<MeterReading> {
     let mut out: Vec<MeterReading> = Vec::new();
     let Some(rl) = payload.get("rate_limit").filter(|v| v.is_object()) else {
         return out;
@@ -109,8 +104,7 @@ pub fn parse(
     let plan = payload
         .get("plan_type")
         .and_then(Value::as_str)
-        .filter(|p| super::valid_label(p))
-        .or(plan);
+        .filter(|p| super::valid_label(p));
     for slot in ["primary_window", "secondary_window"] {
         let Some(w) = rl.get(slot).filter(|v| v.is_object()) else {
             continue;
@@ -197,7 +191,7 @@ mod tests {
 
     #[test]
     fn parses_the_observed_shape() {
-        let r = parse(&sample(), "acct-1", Some("other"), now());
+        let r = parse(&sample(), "acct-1", now());
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].window_minutes, r[0].used_percent), (300, 3.0));
         assert_eq!((r[1].window_minutes, r[1].used_percent), (10080, 91.0));
@@ -216,16 +210,16 @@ mod tests {
             "secondary_window": {"used_percent": 20, "limit_window_seconds": 604800,
                                  "reset_at": now().timestamp() - 10},
         }});
-        let r = parse(&p, "a", Some("pro"), now());
+        let r = parse(&p, "a", now());
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].resets_at, Some(now() + TimeDelta::seconds(60)));
-        assert_eq!(r[0].plan.as_deref(), Some("pro"));
+        assert_eq!(r[0].plan, None, "login metadata is not API evidence");
 
         let p = json!({"rate_limit": {
             "primary_window": {"used_percent": 10, "limit_window_seconds": 18000},
             "secondary_window": {"used_percent": "x", "limit_window_seconds": 604800, "reset_after_seconds": 60},
         }});
-        assert!(parse(&p, "a", None, now()).is_empty());
+        assert!(parse(&p, "a", now()).is_empty());
         assert!(!looks_valid(&json!({"detail": "x"})));
     }
 
@@ -233,7 +227,7 @@ mod tests {
     fn limit_reached_marks_the_fullest_window() {
         let mut p = sample();
         p["rate_limit"]["limit_reached"] = json!(true);
-        let r = parse(&p, "a", None, now());
+        let r = parse(&p, "a", now());
         assert_eq!(r[0].used_percent, 3.0);
         assert_eq!(r[1].used_percent, 100.0);
     }

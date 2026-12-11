@@ -361,3 +361,74 @@ fn reopening_keeps_schema() {
         Some("v")
     );
 }
+
+#[test]
+fn plan_ties_missing_labels_and_separate_accounts() {
+    let mut s = Store::open_in_memory().unwrap();
+    let mut add = |id: &str, h, minutes, plan: Option<&str>, source: &str| {
+        s.tx(|tx| {
+            tx.insert_meter(
+                &MeterReading {
+                    provider: Provider::Codex,
+                    account_id: Some(id.into()),
+                    observed_at: ts(h),
+                    window_minutes: minutes,
+                    scope: String::new(),
+                    used_percent: 1.,
+                    resets_at: None,
+                    plan: plan.map(str::to_owned),
+                    source: source.into(),
+                },
+                "local",
+            )
+        })
+        .unwrap();
+    };
+    add("A", 1, 300, Some("plus"), "codex_log");
+    add("A", 2, 300, Some("plus"), "codex_log");
+    add("A", 2, 10080, Some("prolite"), "codex_api");
+    add("A", 3, 10080, None, "codex_api");
+    add("B", 1, 300, Some("plus"), "codex_log");
+    add("B", 2, 10080, Some("plus"), "codex_log");
+    add("B", 3, 10080, None, "codex_log");
+    let v = s.meters().unwrap();
+    assert_eq!(v.len(), 3);
+    assert_eq!(v[0].plan.as_deref(), Some("prolite"));
+    assert_eq!(v[1].window_minutes, 300);
+    assert_eq!(s.plan_history(Provider::Codex, "B").unwrap().len(), 1);
+    let a = s.plan_history(Provider::Codex, "A").unwrap();
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].source, "codex_api");
+}
+
+#[test]
+fn login_only_changes_are_stable_across_scans_and_peer_imports() {
+    let mut s = Store::open_in_memory().unwrap();
+    let account = |name: &str| DetectedAccount {
+        provider: Provider::Claude,
+        account_id: "x".into(),
+        plan: Some(name.into()),
+        tier: None,
+        source: "profile".into(),
+    };
+    s.tx(|tx| {
+        tx.observe_login(&account("Pro"), "a", ts(1))?;
+        tx.observe_login(&account("Ultra"), "a", ts(2))?;
+        tx.observe_login(&account("Ultra"), "a", ts(3))?;
+        tx.insert_plan(&account("Pro"), "b", ts(0))?;
+        tx.insert_plan(&account("Pro"), "b", ts(0))
+    })
+    .unwrap();
+    let h = s.plan_history(Provider::Claude, "x").unwrap();
+    assert_eq!(h.len(), 2);
+    assert_eq!(h[0].since, ts(0));
+    assert_eq!(h[1].since, ts(2));
+    assert_eq!(
+        s.export_plans("a", Default::default(), 10).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        s.export_plans("b", Default::default(), 10).unwrap().len(),
+        1
+    );
+}

@@ -33,6 +33,7 @@ pub struct Card {
     /// The config label, else the provider.
     pub name: String,
     pub plan: Option<String>,
+    pub change: Option<String>,
     /// A short account id, only when a provider has several unlabeled logins.
     pub short_id: Option<String>,
     /// API-equivalent cost in range.
@@ -119,9 +120,11 @@ pub fn cards(
             // group's), each in API order: Antigravity's Gemini 5h and
             // weekly, then its Claude/GPT pair.
             windows.sort_by_key(|f| !f.scope.is_empty());
-            let account = account_id
-                .as_deref()
-                .and_then(|id| accounts.iter().find(|a| a.account_id == id));
+            let account = account_id.as_deref().and_then(|id| {
+                accounts
+                    .iter()
+                    .find(|a| a.provider == *provider && a.account_id == id)
+            });
             let plan = account
                 .and_then(|a| a.plan.clone())
                 .or_else(|| windows.iter().find_map(|f| f.plan.clone()));
@@ -145,6 +148,7 @@ pub fn cards(
                     .and_then(|a| a.label.clone())
                     .unwrap_or_else(|| provider.to_string()),
                 plan,
+                change: account.and_then(|a| recent_change(a, now)),
                 short_id,
                 cost,
                 metered: i < metered,
@@ -153,6 +157,28 @@ pub fn cards(
             }
         })
         .collect()
+}
+
+fn recent_change(account: &Account, now: DateTime<Utc>) -> Option<String> {
+    let [.., old, new] = &account.plan_history[..] else {
+        return None;
+    };
+    let age = now - new.since;
+    (age >= chrono::Duration::zero() && age < chrono::Duration::hours(24))
+        .then(|| format!("from {} · {}", old.plan, fmt::ago(Some(new.since), now)))
+}
+
+/// One line per period for the Machines account list, newest first.
+pub fn history_lines(a: &Account) -> impl Iterator<Item = String> + '_ {
+    a.plan_history.iter().rev().map(|p| {
+        format!(
+            "{}  ·  {}  ·  {} on {}",
+            p.since.with_timezone(&Local).format("%Y-%m-%d %H:%M"),
+            p.plan,
+            p.source,
+            p.machine
+        )
+    })
 }
 
 /// An account's early (unscheduled) resets in range, per window.
@@ -389,6 +415,48 @@ mod tests {
             stale: false,
             readings: 0,
         }
+    }
+
+    #[test]
+    fn recent_change_lasts_one_day_and_is_provider_specific() {
+        let now = Utc::now();
+        let period = |label: &str, hours| tracti_model::PlanPeriod {
+            plan: label.into(),
+            tier: None,
+            source: "codex_api".into(),
+            machine: "local".into(),
+            since: now - chrono::Duration::hours(hours),
+            last_observed: now,
+        };
+        let mut account = Account {
+            provider: Provider::Codex,
+            account_id: "acct".into(),
+            plan: Some("Pro Lite".into()),
+            tier: None,
+            label: None,
+            machines: vec![],
+            source: None,
+            detected_at: now,
+            plan_history: vec![period("Plus", 100), period("Pro Lite", 1)],
+        };
+        assert_eq!(
+            recent_change(&account, now).as_deref(),
+            Some("from Plus · 1h ago")
+        );
+        assert!(recent_change(&account, now + chrono::Duration::hours(23)).is_none());
+        let p = PlanData {
+            forecasts: vec![forecast(Provider::Claude, 10080, "", 1.)],
+            legacy: false,
+            misc: vec![],
+            resets: Resets::default(),
+        };
+        assert!(
+            cards(&p, &[], std::slice::from_ref(&account), now)[0]
+                .plan
+                .is_none()
+        );
+        account.plan_history.pop();
+        assert!(recent_change(&account, now).is_none());
     }
 
     #[test]

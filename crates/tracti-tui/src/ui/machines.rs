@@ -300,7 +300,37 @@ fn draw_machines(f: &mut Frame, area: Rect, app: &App) {
     ];
     hdr.extend(usage.header());
     let t: Table = widgets::table(rows, widths, &hdr);
-    f.render_widget(t, at);
+    let history: Vec<_> = m
+        .accounts
+        .iter()
+        .filter(|a| a.plan_history.len() > 1)
+        .flat_map(|a| {
+            tracti_view::plan::history_lines(a).map(move |line| {
+                Line::styled(
+                    format!("{}  {}  {line}", a.provider, account_text(a)),
+                    theme::muted(),
+                )
+            })
+        })
+        .collect();
+    let table_height = (m.accounts.len() + m.unaccounted.len() + 1) as u16;
+    if !history.is_empty() && at.height > table_height + 1 {
+        let [_, header, body] = Layout::vertical([
+            Constraint::Length(table_height),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(at);
+        f.render_widget(Paragraph::new(section("plan history", None)), header);
+        f.render_widget(Paragraph::new(history), body);
+    }
+    f.render_widget(
+        t,
+        Rect {
+            height: at.height.min(table_height),
+            ..at
+        },
+    );
     if empty {
         widgets::note(f, widgets::below_header(at), "no logins detected");
     }

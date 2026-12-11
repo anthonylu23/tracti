@@ -104,9 +104,13 @@ impl Engine {
             }
             tx.touch_machine(&machine, &hostname, now)?;
             tx.set_machine_info(&machine, std::env::consts::OS, crate::VERSION, None)?;
-            tx.set_machine_info(&machine, std::env::consts::OS, crate::VERSION, None)?;
             for (a, label) in detected.iter().zip(&labels) {
                 tx.upsert_account(a, &machine, label.as_deref(), now)?;
+                tx.observe_login(
+                    a,
+                    &machine,
+                    accounts::plan_time(&self.roots, a).unwrap_or(now).min(now),
+                )?;
             }
             Ok(())
         })?;

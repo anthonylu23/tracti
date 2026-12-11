@@ -60,6 +60,7 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Account → project → session tree | `tracti tree --since 7d` |
 | Projects | `tracti projects` (a git repo is a project; a directory outside any repo is its own `dir:` project; list those with `tracti projects --unresolved`) |
 | Logins and plans | `tracti accounts` |
+| Subscription changes | `tracti accounts --history` |
 | How close am I to my plan limits? | `tracti meters` |
 | When does each window reset? Any bonus (early) resets? | `tracti resets [--since 30d]` |
 | Will I run out before the reset? | `tracti forecast` |
@@ -77,6 +78,10 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Add or remove a machine (ask first) | `tracti peers add HOST` (refuses one that does not check out) / `tracti peers rm HOST` |
 
 ## Notes
+
+- `tracti meters` reports current subscription windows. Use only these
+  readings for quota decisions. Earlier plans are in `accounts --history`
+  (JSON `plan_history`, oldest first). Times are first observations.
 
 - Grouping by tag counts a request under each of its tags, so tag rows can
   add up to more than the total; the total row is correct.

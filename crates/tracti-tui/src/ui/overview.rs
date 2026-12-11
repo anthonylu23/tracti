@@ -429,6 +429,9 @@ fn cards(app: &App, p: &PlanData, now: DateTime<Utc>) -> Vec<Card> {
                 ));
             }
             let mut notes = Vec::new();
+            if let Some(change) = c.change {
+                notes.push(("plan changed", vec![Span::styled(change, theme::muted())]));
+            }
             if !c.early.is_empty() {
                 let mut spans = Vec::new();
                 for (i, e) in c.early.into_iter().enumerate() {

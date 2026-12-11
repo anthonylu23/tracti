@@ -218,9 +218,12 @@ impl Store {
     /// Every account seen on `machine`, with its plan when it was detected.
     pub fn export_accounts(&self, machine: &str) -> Result<Vec<SyncAccount>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT am.provider, am.account_id, a.account_id IS NOT NULL, a.plan, a.tier, a.source
+            "SELECT am.provider, am.account_id, am.detected, a.plan, a.tier, a.source
              FROM account_machines am
-             LEFT JOIN accounts a ON a.provider = am.provider AND a.account_id = am.account_id
+             LEFT JOIN plan_observations a ON a.rowid = (
+                SELECT rowid FROM plan_observations p WHERE p.provider=am.provider
+                AND p.account_id=am.account_id AND p.machine=am.machine
+                ORDER BY observed_at DESC, source DESC, plan DESC LIMIT 1)
              WHERE am.machine = ?1 ORDER BY am.provider, am.account_id",
         )?;
         let rows = stmt.query_map([machine], |r| {

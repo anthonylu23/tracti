@@ -143,7 +143,11 @@ pub enum Command {
         range: Range,
     },
     /// Detected logins and plans.
-    Accounts,
+    Accounts {
+        /// Include observed subscription periods, newest first.
+        #[arg(long)]
+        history: bool,
+    },
     /// Machines that reported usage.
     Machines,
     /// Each machine's resources: CPU, memory, swap, GPUs, temperatures,
@@ -750,12 +754,12 @@ fn read(cli: &Cli, engine: &dyn TractiApi) -> Result<()> {
                 render::projects(&projects);
             }
         }
-        Command::Accounts => {
+        Command::Accounts { history } => {
             let accounts = engine.accounts().map_err(api)?;
             if cli.json {
                 return print_json(&accounts);
             }
-            render::accounts(&accounts);
+            render::accounts(&accounts, *history);
         }
         Command::Compute { machine, history } => {
             let now = chrono::Utc::now();

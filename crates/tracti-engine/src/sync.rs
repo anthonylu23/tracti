@@ -46,6 +46,7 @@ impl Engine {
         let meters = store.export_meters(me, cursor.meters, limit)?;
         let mappings = store.export_mappings(me, cursor.mappings, limit)?;
         let allocations = store.export_allocations(cursor.allocations, limit)?;
+        let plans = store.export_plans(me, cursor.plans, limit)?;
         let launches = store.export_launches(me, cursor.launches, limit)?;
         let more = [
             events.len(),
@@ -54,6 +55,7 @@ impl Engine {
             mappings.len(),
             allocations.len(),
             launches.len(),
+            plans.len(),
         ]
         .iter()
         .any(|&n| n >= limit);
@@ -63,6 +65,7 @@ impl Engine {
             meters: meters.last().map_or(cursor.meters, |r| r.0),
             mappings: mappings.last().map_or(cursor.mappings, |r| r.0),
             allocations: allocations.last().map_or(cursor.allocations, |r| r.0),
+            plans: plans.last().map_or(cursor.plans, |r| r.0),
             launches: launches.last().map_or(cursor.launches, |r| r.0),
         };
         Ok(SyncBatch {
@@ -76,6 +79,7 @@ impl Engine {
             sessions: sessions.into_iter().map(|r| r.1).collect(),
             meters: meters.into_iter().map(|r| r.1).collect(),
             allocations: allocations.into_iter().map(|r| r.1).collect(),
+            plans: plans.into_iter().map(|r| r.1).collect(),
             launches: launches.into_iter().map(|r| r.1).collect(),
             system: None,
             upto,
@@ -136,6 +140,9 @@ impl Engine {
             }
             for (a, label) in batch.accounts.iter().zip(&labels) {
                 store_account(tx, a, label.as_deref(), machine, now)?;
+            }
+            for p in &batch.plans {
+                tx.insert_plan(&p.account, machine, p.observed_at)?;
             }
             tx.upsert_events(&priced, machine)?;
             for s in &batch.sessions {

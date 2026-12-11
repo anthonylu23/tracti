@@ -100,7 +100,11 @@ impl Engine {
                 .find(|s| s.account_id == m.account_id)
                 .map(|s| s.points)
                 .unwrap_or_default();
-            out.push(forecast_window(&m, &points, now));
+            let change = match &m.account_id {
+                Some(id) => self.store.plan_change(m.provider, id).map_err(internal)?,
+                None => None,
+            };
+            out.push(forecast_window(&m, &points, now, change));
         }
         Ok(out)
     }
@@ -112,6 +116,7 @@ pub(crate) fn forecast_window(
     m: &MeterWindow,
     points: &[MeterPoint],
     now: DateTime<Utc>,
+    change: Option<DateTime<Utc>>,
 ) -> WindowForecast {
     let window = Duration::minutes(m.window_minutes as i64);
     // The current instance: the one holding the latest reading.
@@ -150,6 +155,11 @@ pub(crate) fn forecast_window(
         stale: m.resets_at.is_some_and(|r| r <= now),
         readings: current.len().max(1),
     };
+    // The nominal start may belong to the previous subscription, even
+    // when the provider kept the same reset. Avoid averaging across it.
+    let changed = change
+        .zip(f.window_start)
+        .is_some_and(|(at, start)| at > start + Duration::seconds(RESET_TOLERANCE_SECS));
     let elapsed = f
         .window_start
         .map(|s| (m.observed_at - s).clamp(Duration::zero(), window));
@@ -157,7 +167,7 @@ pub(crate) fn forecast_window(
     if f.stale {
         return f;
     }
-    let elapsed = elapsed.filter(|&e| e >= min_elapsed(m.window_minutes));
+    let elapsed = elapsed.filter(|&e| !changed && e >= min_elapsed(m.window_minutes));
     if elapsed.is_some() {
         f.pace = f
             .elapsed_fraction
@@ -225,6 +235,8 @@ mod tests {
 
     fn pt(observed: DateTime<Utc>, used: f64, resets: Option<DateTime<Utc>>) -> MeterPoint {
         MeterPoint {
+            plan: None,
+            plan_since: None,
             observed_at: observed,
             used_percent: used,
             resets_at: resets,
@@ -251,7 +263,7 @@ mod tests {
     }
 
     fn run(points: &[MeterPoint], minutes: u64, now: DateTime<Utc>) -> WindowForecast {
-        forecast_window(&latest(points, minutes), points, now)
+        forecast_window(&latest(points, minutes), points, now, None)
     }
 
     fn close(a: f64, b: f64) -> bool {

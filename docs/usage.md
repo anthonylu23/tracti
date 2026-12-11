@@ -22,6 +22,7 @@ tracti tree --depth 3                         # account → project → session 
 tracti projects                               # projects by usage
 tracti projects --unresolved                  # directories outside any git repository
 tracti accounts                               # logins and detected plans
+tracti accounts --history                     # when each plan was first observed
 tracti meters                                 # plan windows: latest readings
 tracti meters --refresh                       # poll the usage endpoints now
 tracti meters --history --since 2w            # each meter's windows, with sparklines
@@ -109,6 +110,22 @@ for usage whose directory is unknown. Tables shorten a long path to its
 end (`~/…/RDS/HW3`); `--json` has it whole.
 
 ## Plans, forecasts, misc and allocations
+
+- **Plan changes.** Run `tracti accounts --history` for the first observation
+  of each subscription period, newest first. The dates can lag a billing
+  change. Both account commands include `plan_history` in JSON, oldest first.
+  Codex reports its plan through usage polls and session logs. These take
+  precedence over cached login labels, even when a peer syncs later. Claude
+  uses the local profile and credentials. Antigravity currently supplies no
+  plan name. An unnamed window alone cannot signal a change.
+- **After an upgrade or downgrade**, only windows observed in the new
+  period appear in current meters, forecasts and upcoming resets. A missing
+  window on its own leaves the plan unchanged. Returning to an earlier tier
+  starts a new period too. Use `tracti meters --history` to see earlier
+  readings. Plan changes stay out of the early reset count. Allocations,
+  token counts and costs are preserved. Percentage estimates need new
+  calibration samples. A range spanning plans can show measured use with
+  an unknown misc estimate.
 
 - **Plan meters.** Claude's and Codex's usage endpoints are polled with the
   login each tool already has (read-only: `tracti` never refreshes, logs or

@@ -166,6 +166,17 @@ the fullest window 100%. `email` and the rest are not read.
 `code_review_rate_limit` and `additional_rate_limits` were `null`.
 
 Readings: source `codex_api`, plan = `plan_type` (as in `codex_log`).
+When the field is absent, leave the reading unlabelled. Older databases
+may contain a login fallback in this field. It cannot be distinguished
+from an explicit response retroactively.
+
+On 2026-12-11, Codex session metadata showed `prolite` with a single
+10080-minute primary window. The previous `plus` readings had both 300
+and 10080 minutes. A zero weekly reading still labelled `plus` preceded
+the first `prolite` API reading by seven seconds. The idle reset rule
+below applies. A change in `plan_type` clears the per-file window dedup
+state even if usage and reset values have stayed the same. Window
+durations are always read from observations.
 
 **Idle windows.** Polling an idle account every ~5 minutes over a few hours
 (2026-12-06): the 5-hour window reported `used_percent` 0 and `reset_at` =

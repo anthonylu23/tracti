@@ -54,6 +54,7 @@ impl Store {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let histories = self.plan_histories()?;
         let mut out: Vec<MeterSeries> = Vec::new();
         while let Some(r) = rows.next()? {
             let provider = parse_provider(&r.get::<_, String>(0)?);
@@ -63,7 +64,13 @@ impl Store {
             let plan: Option<String> = r.get(7)?;
             let observed_ms: i64 = r.get(6)?;
             let used_percent: f64 = r.get(4)?;
+            let period = account_id
+                .as_ref()
+                .and_then(|id| histories.get(&(provider, id.clone())))
+                .and_then(|h| crate::plans::period_at(h, observed_ms));
             let point = MeterPoint {
+                plan: period.map(|p| p.plan.clone()).or_else(|| plan.clone()),
+                plan_since: period.map(|p| p.since),
                 observed_at: from_ms(observed_ms),
                 used_percent,
                 resets_at: tracti_model::effective_reset_ms(
@@ -105,6 +112,20 @@ impl Store {
                 .into_iter()
                 .map(|i| i.period)
                 .collect();
+            if let Some(h) = s
+                .account_id
+                .as_ref()
+                .and_then(|id| histories.get(&(s.provider, id.clone())))
+            {
+                for period in &mut s.periods {
+                    if let Some(next) = h.iter().skip(1).find(|p| p.since > period.last_observed)
+                        && period.resets_at.is_some_and(|r| r > next.since)
+                        && period.superseded_at.is_none()
+                    {
+                        period.superseded_at = Some(next.since);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -147,6 +168,21 @@ impl Instance {
 /// otherwise consecutive such readings no more than one window length apart
 /// form an instance with an unknown span.
 pub fn window_instances(points: &[MeterPoint], window_minutes: u64) -> Vec<Instance> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for group in points.chunk_by(|a, b| a.plan_since == b.plan_since) {
+        for mut instance in period_instances(group, window_minutes) {
+            for i in &mut instance.points {
+                *i += offset;
+            }
+            out.push(instance);
+        }
+        offset += group.len();
+    }
+    out
+}
+
+fn period_instances(points: &[MeterPoint], window_minutes: u64) -> Vec<Instance> {
     let window = Duration::minutes(window_minutes as i64);
     let tol = Duration::seconds(RESET_TOLERANCE_SECS);
 
@@ -259,6 +295,8 @@ mod tests {
 
     fn pt(observed: &str, used: f64, resets: Option<&str>) -> MeterPoint {
         MeterPoint {
+            plan: None,
+            plan_since: None,
             observed_at: t(observed),
             used_percent: used,
             resets_at: resets.map(t),

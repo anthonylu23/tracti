@@ -9,6 +9,20 @@ use serde_json::Value;
 use std::path::Path;
 use tracti_model::{DetectedAccount, Provider};
 
+/// A login cached before a subscription change does not become newer on scan.
+pub fn plan_time(
+    roots: &Roots,
+    account: &DetectedAccount,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let path = match account.provider {
+        Provider::Claude if account.source == "~/.claude.json" => roots.home.join(".claude.json"),
+        Provider::Claude => roots.claude.join(".credentials.json"),
+        Provider::Codex => roots.codex.join("auth.json"),
+        Provider::Antigravity => return None,
+    };
+    Some(path.metadata().ok()?.modified().ok()?.into())
+}
+
 /// All accounts detectable on this machine.
 pub fn detect(roots: &Roots) -> Vec<DetectedAccount> {
     let mut out = Vec::new();

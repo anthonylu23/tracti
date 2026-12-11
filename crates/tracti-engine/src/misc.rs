@@ -480,9 +480,18 @@ impl Engine {
         from: i64,
         now: i64,
     ) -> anyhow::Result<Analysis> {
-        let rows = self
+        let history = self.store.plan_history(provider, account_id)?;
+        let boundary = history
+            .iter()
+            .skip(1)
+            .rev()
+            .find(|p| ms(p.since) <= now)
+            .map(|p| ms(p.since));
+        let from = from.max(boundary.unwrap_or(i64::MIN));
+        let mut rows = self
             .store
             .account_readings(provider, account_id, window_minutes, from)?;
+        rows.retain(|r| r.observed_at <= now);
         let window_ms = window_minutes as i64 * 60_000;
         let cost_from = rows
             .iter()
@@ -490,9 +499,12 @@ impl Engine {
             .min()
             .map_or(from, |r| r - window_ms)
             .min(from);
-        let series = self
-            .store
-            .account_cost_series(provider, account_id, cost_from, now)?;
+        let series = self.store.account_cost_series(
+            provider,
+            account_id,
+            cost_from.max(boundary.unwrap_or(i64::MIN)),
+            now,
+        )?;
         Ok(analyze(
             provider,
             account_id,
@@ -525,11 +537,28 @@ impl Engine {
             let latest = ms(m.observed_at).min(now);
             let span =
                 lookback_ms(m.window_minutes).max((i64::from(q.past_windows) + 2) * window_ms);
-            let a = self
-                .analyze_account(m.provider, acct, m.window_minutes, latest - span, now)
+            let history = self
+                .store
+                .plan_history(m.provider, acct)
                 .map_err(internal)?;
-            for inst in a.plan_wide.iter().rev().take(q.past_windows as usize + 1) {
-                out.push(a.estimate(m.provider, acct, m.window_minutes, inst, now));
+            // Fit each requested historical period independently, including
+            // a return to a tier previously used by this account.
+            let ends = history.iter().skip(1).rev().map(|p| ms(p.since) - 1);
+            let mut left = q.past_windows as usize + 1;
+            for end in std::iter::once(now).chain(ends) {
+                if left == 0 || end < latest - span {
+                    break;
+                }
+                let a = self
+                    .analyze_account(m.provider, acct, m.window_minutes, latest - span, end)
+                    .map_err(internal)?;
+                for inst in a.plan_wide.iter().rev().take(left) {
+                    out.push(a.estimate(m.provider, acct, m.window_minutes, inst, end));
+                    left -= 1;
+                }
+                if q.past_windows == 0 {
+                    break;
+                }
             }
         }
         Ok(out)

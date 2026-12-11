@@ -216,9 +216,7 @@ impl Credentials {
     /// Readings from a usage response, observed at `observed`.
     pub fn parse(&self, payload: &Value, observed: DateTime<Utc>) -> Vec<MeterReading> {
         match self.provider {
-            Provider::Codex => {
-                codex::parse(payload, &self.account_id, self.plan.as_deref(), observed)
-            }
+            Provider::Codex => codex::parse(payload, &self.account_id, observed),
             _ => claude::parse(payload, &self.account_id, self.plan.as_deref(), observed),
         }
     }

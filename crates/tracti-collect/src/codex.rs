@@ -42,6 +42,8 @@ struct Ctx {
     /// Last emitted meter reading per window length: (used %, resets_at).
     #[serde(default)]
     last_meter: BTreeMap<u64, (f64, Option<i64>)>,
+    #[serde(default)]
+    last_plan: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +363,13 @@ fn read_rate_limits(
     let plan = rl
         .get("plan_type")
         .and_then(|p| p.as_str())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    if plan.is_some() && plan != ctx.last_plan {
+        // A new subscription can keep both the percentage and reset.
+        ctx.last_meter.clear();
+        ctx.last_plan.clone_from(&plan);
+    }
     for key in ["primary", "secondary"] {
         let Some(w) = rl
             .get(key)
@@ -406,6 +414,24 @@ mod tests {
 
     const META: &str = r#"{"timestamp":"2026-12-01T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"T1","creator_account_id":"A1","cwd":"/w/repo","cli_version":"0.172.0","git":{"repository_url":"https://github.com/me/repo.git"}}}"#;
     const TURN: &str = r#"{"timestamp":"2026-12-01T10:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"U1","model":"gpt-6.2-sol","cwd":"/w/repo"}}"#;
+
+    #[test]
+    fn a_new_plan_with_the_same_usage_is_emitted_once() {
+        let mut ctx = Ctx::default();
+        let mut out = Vec::new();
+        for plan in ["plus", "plus", "prolite", "prolite", "plus"] {
+            let event = serde_json::json!({"rate_limits":{"plan_type":plan,
+                "primary":{"used_percent":5.0,"window_minutes":300,"resets_at":1796496387}}});
+            read_rate_limits(&event, &mut ctx, Utc::now(), &mut out);
+            ctx = serde_json::from_value(serde_json::to_value(ctx).unwrap()).unwrap();
+        }
+        assert_eq!(
+            out.iter()
+                .map(|m| m.plan.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["plus", "prolite", "plus"]
+        );
+    }
 
     #[test]
     fn records_are_primary_and_normalize_cached_input() {

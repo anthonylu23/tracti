@@ -135,6 +135,15 @@ pub(crate) fn unscheduled_resets(s: &MeterSeries) -> Vec<UnscheduledReset> {
         let Some(after) = new.readings(&s.points).next() else {
             continue;
         };
+        // A subscription change can replace a window early. That is not
+        // a bonus reset, even when the new window kept the old duration.
+        if old
+            .readings(&s.points)
+            .next()
+            .is_some_and(|p| p.plan_since != after.plan_since)
+        {
+            continue;
+        }
         // The old window's peak before the new one began (its latest
         // reading at that peak): what the reset gave back. A stale snapshot
         // of it logged later does not count.
@@ -157,7 +166,7 @@ pub(crate) fn unscheduled_resets(s: &MeterSeries) -> Vec<UnscheduledReset> {
             window: s.window,
             window_minutes: s.window_minutes,
             scope: s.scope.clone(),
-            plan: s.plan.clone(),
+            plan: after.plan.clone().or_else(|| s.plan.clone()),
             reset_by: started,
             scheduled_at: scheduled,
             before_percent: before.used_percent,
@@ -180,6 +189,8 @@ mod tests {
 
     fn pt(observed: &str, used: f64, resets: &str) -> MeterPoint {
         MeterPoint {
+            plan: None,
+            plan_since: None,
             observed_at: t(observed),
             used_percent: used,
             resets_at: Some(t(resets)),

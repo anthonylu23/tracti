@@ -353,6 +353,32 @@ over becomes one `{"systemMessage": "…"}` on stdout, which both tools show
 to the user, not the model. It prints nothing else, ever (plain stdout
 becomes model context), and gives up after 1.5 s.
 
+## Subscription history
+
+The store resolves periods per (provider, account) in observation order.
+Schema 9 adds `plan_observations` for login changes and tracks which
+machine detected a login. The first scan uses the profile or credential
+file modification time, capped at scan time. Repeated scans of the same
+label and tier leave the original observation intact. The optional
+`plans` stream and cursor in protocol 4 carry those changes from their
+owning machine. The account summary remains a fallback for older peers.
+A pull never assigns its arrival time to a plan observation.
+
+The existing meter stream supplies historical evidence directly, so a
+migration needs no log replay. Codex uses explicit plan-wide readings
+when available, with API ahead of logs at the same instant. Otherwise it
+uses login history. Claude meter labels come from login metadata, so only
+older readings before the first profile observation extend that history.
+Adjacent equal observations form one period. Its source and machine refer
+to the last confirming observation. The store caches periods by revision.
+
+`Account.plan_history` lists periods oldest first. Current windows start
+afresh at each observed transition, including a return to a prior tier.
+History points carry the resolved name and period start. Group by period
+before grouping by reset time. Forecasts, reset detection, calibration
+and plan-based allocations respect these boundaries. Token and cost
+queries continue to cover the requested time range.
+
 ## Plan meters
 
 A meter is one (provider, account, window length, scope). The scope is

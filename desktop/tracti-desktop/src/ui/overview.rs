@@ -135,7 +135,10 @@ fn plans(s: &State, c: Ctx) -> El {
             .enumerate()
             .map(|(i, cd)| {
                 let rows = cd.windows.iter().filter(|w| !w.idle).count().max(1) as f32;
-                let weight = 2.2 + rows * 1.7 + if cd.early.is_empty() { 0.0 } else { 0.9 };
+                let weight = 2.2
+                    + rows * 1.7
+                    + if cd.change.is_some() { 0.9 } else { 0.0 }
+                    + if cd.early.is_empty() { 0.0 } else { 0.9 };
                 (card_view(p, cd, i), weight)
             })
             .collect();
@@ -192,6 +195,9 @@ fn card_view(p: Paint, card: &Card, i: usize) -> El {
         .key(format!("card-{i}"))
         .gap(14.0)
         .child(title.mb(2.0));
+    if let Some(change) = &card.change {
+        col_ = col_.child(note(p, format!("Plan changed {change}")));
+    }
     // Windows that haven't started say nothing: fold them.
     let live: Vec<_> = card.windows.iter().filter(|w| !w.idle).collect();
     if live.is_empty() {
