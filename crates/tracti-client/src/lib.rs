@@ -347,6 +347,29 @@ impl TractiApi for HttpClient {
     fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
         self.get_with(routes::SYSTEM, q)
     }
+    // Peers are found and edited on the machine that pulls them: `tracti
+    // serve` does not offer them.
+    fn discover_peers(
+        &self,
+        _q: &tracti_model::DiscoverQuery,
+    ) -> ApiResult<Vec<tracti_model::PeerCandidate>> {
+        Err(peers_are_local())
+    }
+    fn probe_peer(&self, _p: &tracti_model::PeerInput) -> ApiResult<tracti_model::Probe> {
+        Err(peers_are_local())
+    }
+    fn add_peer(&self, _p: &tracti_model::PeerInput) -> ApiResult<tracti_model::PeerCandidate> {
+        Err(peers_are_local())
+    }
+    fn remove_peer(&self, _k: &tracti_model::PeerKey) -> ApiResult<()> {
+        Err(peers_are_local())
+    }
+}
+
+fn peers_are_local() -> ApiError {
+    ApiError::forbidden(
+        "peers are managed on the machine that pulls them, not over --remote: run this there",
+    )
 }
 
 #[cfg(test)]

@@ -570,7 +570,7 @@ pub fn status(st: &Status) {
     let now = Utc::now();
     meter_polls(&st.meter_polls, now);
     if st.peers.is_empty() {
-        println!("no peers: add [[peers]] to the config to pull other machines' usage");
+        println!("no peers: `tracti peers` finds machines to pull other usage from");
         return;
     }
     let mut tab = table(&["peer", "machine", "last pull", "last attempt", "error"]);
@@ -584,6 +584,46 @@ pub fn status(st: &Status) {
         ]);
     }
     println!("{tab}");
+}
+
+/// `tracti peers`: configured peers first, then machines that could be added.
+pub fn peer_candidates(found: &[tracti_model::PeerCandidate]) {
+    use tracti_view::peers;
+    if found.is_empty() {
+        println!(
+            "no peers and nothing found: no tailnet nodes and no hosts in ~/.ssh/config (`tracti peers add HOST` adds one by hand)"
+        );
+        return;
+    }
+    let mut tab = table(&["", "target", "machine", "found in", "state", "note"]);
+    for c in found {
+        tab.add_row(vec![
+            if c.configured { "peer" } else { "" }.to_string(),
+            c.target.clone(),
+            c.label.clone(),
+            peers::sources(c),
+            c.probe.as_ref().map(peers::state).unwrap_or_default(),
+            peers::note(c),
+        ]);
+    }
+    println!("{tab}");
+    if found.iter().any(|c| !c.configured) {
+        println!("\nadd one with `tracti peers add TARGET`");
+    }
+}
+
+/// `tracti peers probe`.
+pub fn probe(target: &str, p: &tracti_model::Probe) {
+    println!("{target}: {}", tracti_view::peers::state(p));
+    if let Some(m) = &p.machine {
+        println!("  machine  {m}");
+    }
+    if let Some(d) = &p.detail {
+        println!("  detail   {d}");
+    }
+    if let Some(h) = tracti_view::peers::hint(p.state, target) {
+        println!("  next     {h}");
+    }
 }
 
 /// This machine's polling of the plan-usage endpoints.
@@ -769,6 +809,11 @@ pub fn schemas() -> serde_json::Value {
         "CheckQuery": schema_for!(tracti_model::CheckQuery),
         "CheckResult": schema_for!(tracti_model::CheckResult),
         "IngestBatch": schema_for!(tracti_model::IngestBatch),
+        "DiscoverQuery": schema_for!(tracti_model::DiscoverQuery),
+        "PeerCandidate": schema_for!(tracti_model::PeerCandidate),
+        "PeerInput": schema_for!(tracti_model::PeerInput),
+        "PeerKey": schema_for!(tracti_model::PeerKey),
+        "Probe": schema_for!(tracti_model::Probe),
         "ApiError": schema_for!(tracti_model::ApiError),
     })
 }

@@ -98,6 +98,8 @@ releases yet: build from source.
 Planned:
 
 - Binary releases, and a signed and notarized macOS desktop app.
+- A release and update flow: versions checked across your machines (peers
+  already report theirs), with an upgrade offered when one falls behind.
 - A web UI served by `tracti serve`.
 - Windows support.
 

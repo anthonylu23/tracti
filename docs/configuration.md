@@ -22,6 +22,12 @@ are an error, so a typo is reported rather than ignored.
 | `[meters]` | `claude`, `codex`, `antigravity`, `min_interval_secs`: plan-meter polling | [privacy.md](privacy.md#plan-usage-polling) |
 | `[serve]` | `listen`, `allow_logins`: how `tracti serve` listens and who may call | [multi-machine.md](multi-machine.md#tracti-serve) |
 
+`tracti peers add` / `rm` and the desktop app's Settings › Machines edit
+`[[peers]]` for you, and leave the rest of the file (comments, order,
+other sections) as you wrote it. The TUI and the desktop app read
+`[[peers]]` again before each pull, so changes, by hand or not, apply
+without a restart; `tracti serve` reads them once at start.
+
 The desktop app keeps its own preferences in `desktop.toml` beside
 `config.toml` (see [desktop.md](desktop.md#settings)).
 
@@ -81,7 +87,7 @@ The logs `tracti` reads are the tools' own: `~/.claude` (or
 | `TRACTI_TAG` | Tags for a session, read by the session-start hook ([agents.md](agents.md)) |
 | `TRACTI_DEBUG` | `1`: the hook prints one line on stderr when it fails |
 | `TRACTI_LOG` | Log filter for stderr diagnostics (e.g. `debug`, `tracti_sync=debug`; default `warn`) |
-| `TRACTI_SSH` | The SSH program used to pull peers (default `ssh`) |
+| `TRACTI_SSH` | The SSH program used to pull and check peers (default `ssh`) |
 | `TRACTI_AGY` | Path of the `agy` binary polled for Antigravity's quota (default: `agy` on `PATH`, else `~/.local/bin/agy`) |
-| `TRACTI_TAILSCALE` | Path of the `tailscale` CLI |
+| `TRACTI_TAILSCALE` | Path of the `tailscale` CLI (machine name, `tracti serve` callers, finding peers) |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex keep their logs and logins, as for those tools |

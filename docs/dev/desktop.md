@@ -69,6 +69,14 @@ Preferences live in `desktop.toml` beside `config.toml`; data settings
 (peers, meters) stay in `config.toml`. `--db` and headless runs never read
 or write `desktop.toml`.
 
+Settings › Machines asks the worker for `DiscoverPeers` (slot `Peers`) and
+`ProbePeer` (slot `PeerProbe`), and adds or removes peers as edits
+(`AddPeer`, `RemovePeer` on `Slot::Edit`, never coalesced). The config
+file is the only state: the background loop reads `[[peers]]` again each
+pass (`PeerSource::File`), and an add runs a pass at once. The `peers`
+scene shows the section with synthetic candidates, so its snapshot needs
+no tailnet or SSH.
+
 ## Headless snapshots and tests
 
 Debug builds take Rune's tooling flags. Scenes (in `main.rs`) load data

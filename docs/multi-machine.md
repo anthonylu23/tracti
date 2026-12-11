@@ -5,10 +5,62 @@ them from one machine, install `tracti` on each and list the others as
 *peers* on the machine you look from. There is no server to run and
 nothing runs in the background: peers are pulled over SSH when you look.
 
+## Adding machines
+
+On the machine you look from:
+
+```sh
+tracti peers                    # list what could be added, each one checked over SSH
+tracti peers add HOST           # add one (only if the check passes; --force adds anyway)
+tracti peers rm HOST            # stop pulling one; what was pulled from it stays
+tracti peers probe HOST         # check one address
+```
+
+In the desktop app, Settings › Machines does the same ([desktop.md](desktop.md#settings)).
+
+`tracti peers` lists the machines already configured, the nodes on your
+tailnet (from the local `tailscale status`; no sign-in is needed beyond
+Tailscale's own), and the hosts named in `~/.ssh/config` (code forges such
+as GitHub are skipped). A machine found in several places is listed once.
+Only nodes owned by your Tailscale login that are online are listed;
+`--all` adds shared, tagged and offline nodes. Phones and tablets are never
+listed.
+
+Each machine is then tried the way a pull would reach it: `ssh` without a
+prompt, running `tracti sync export` there, asked only who it is (a few
+seconds at most, all machines at once; `--no-probe` skips this). The
+answer is its tracti version and one of:
+
+| State | Meaning | What to do |
+|---|---|---|
+| ready | It can be pulled | Add it |
+| incompatible | Its tracti speaks another sync protocol | Install the same version on both |
+| tracti not installed | SSH works, `tracti` is not on its non-interactive `PATH` | Install it, or set `command` |
+| needs a key | It refused every key offered | Set up a key (below) |
+| unknown host key | This machine has never connected to it | Run `ssh HOST` once and accept the key |
+| needs sign-in | Tailscale SSH wants a browser check | Run `ssh HOST` once and sign in |
+| no SSH server | It answers, but nothing listens for SSH | Turn on Remote Login (macOS), `sshd`, or Tailscale SSH |
+| offline | Asleep, offline, or the name does not resolve | Wake it and check again |
+
+A tailnet node is checked by its MagicDNS name. Because WireGuard already
+proves which node that is, its SSH host key is accepted (and remembered in
+`~/.ssh/known_hosts`) the first time. Any other address must already be in
+`known_hosts`; a host key that *changed* is never accepted.
+
+Removing a peer keeps everything already pulled from it; adding it again
+pulls it from the start, and nothing is counted twice. The TUI and the
+desktop app pick up added and removed peers on their next pull;
+`tracti serve` must be restarted.
+
+Probes record each peer's tracti version. Today only the sync protocol has
+to match. A release and update flow is planned, and with it probes and
+`tracti status` will compare versions with the latest release and offer an
+upgrade when a machine falls behind.
+
 ## Peers
 
-On the machine you look from, list the others in
-`~/.config/tracti/config.toml`:
+Peers live in `~/.config/tracti/config.toml`; `tracti peers add` writes
+them, or list them yourself:
 
 ```toml
 [[peers]]

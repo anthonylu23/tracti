@@ -3,7 +3,8 @@
 //! Two implementations: `Engine` (in `tracti-engine`, reads a store in-process)
 //! and `HttpClient` (in `tracti-client`, talks to `tracti serve`). The TUI and CLI
 //! (which agents use through the `tracti` skill) depend only on this trait. Each method maps 1:1 to an
-//! HTTP endpoint ([`routes`]); see `docs/dev/architecture.md`.
+//! HTTP endpoint ([`routes`]), except the peer methods, which act on the
+//! machine itself and are not served; see `docs/dev/architecture.md`.
 
 use crate::alloc::{Allocation, AllocationInput, AllocationKey, CheckQuery, CheckResult};
 use crate::efficiency::{EfficiencyQuery, EfficiencyTable};
@@ -14,6 +15,7 @@ use crate::meter::{
     ForecastQuery, MeterHistoryQuery, MeterSeries, Resets, ResetsQuery, WindowForecast,
 };
 use crate::misc::{MiscEstimate, MiscQuery};
+use crate::peers::{DiscoverQuery, PeerCandidate, PeerInput, PeerKey, Probe};
 use crate::query::{SessionQuery, UsageQuery, UsageTable};
 use crate::system::{MachineSystem, SystemQuery};
 use crate::tree::{TreeNode, TreeQuery};
@@ -125,6 +127,18 @@ pub trait TractiApi {
     /// `GET /v1/system`: each machine's latest resource sample (CPU, memory,
     /// GPUs, temperatures, disk), with history when asked.
     fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>>;
+    /// Machines this one could pull from: its `[[peers]]`, nodes on its
+    /// tailnet and `~/.ssh/config` hosts, optionally checked over SSH.
+    /// Local only (not served over HTTP).
+    fn discover_peers(&self, q: &DiscoverQuery) -> ApiResult<Vec<PeerCandidate>>;
+    /// Try one peer over SSH. Local only.
+    fn probe_peer(&self, p: &PeerInput) -> ApiResult<Probe>;
+    /// Add a `[[peers]]` entry to `config.toml` (keeping the rest of the
+    /// file as written). Does not check the peer first. Local only.
+    fn add_peer(&self, p: &PeerInput) -> ApiResult<PeerCandidate>;
+    /// Remove a `[[peers]]` entry and its pull state; what was pulled from
+    /// it stays. Not found if absent. Local only.
+    fn remove_peer(&self, k: &PeerKey) -> ApiResult<()>;
 }
 
 impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
@@ -187,6 +201,18 @@ impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
     }
     fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
         (**self).system(q)
+    }
+    fn discover_peers(&self, q: &DiscoverQuery) -> ApiResult<Vec<PeerCandidate>> {
+        (**self).discover_peers(q)
+    }
+    fn probe_peer(&self, p: &PeerInput) -> ApiResult<Probe> {
+        (**self).probe_peer(p)
+    }
+    fn add_peer(&self, p: &PeerInput) -> ApiResult<PeerCandidate> {
+        (**self).add_peer(p)
+    }
+    fn remove_peer(&self, k: &PeerKey) -> ApiResult<()> {
+        (**self).remove_peer(k)
     }
 }
 
@@ -251,6 +277,18 @@ impl<T: TractiApi + ?Sized> TractiApi for std::sync::Arc<T> {
     }
     fn system(&self, q: &SystemQuery) -> ApiResult<Vec<MachineSystem>> {
         (**self).system(q)
+    }
+    fn discover_peers(&self, q: &DiscoverQuery) -> ApiResult<Vec<PeerCandidate>> {
+        (**self).discover_peers(q)
+    }
+    fn probe_peer(&self, p: &PeerInput) -> ApiResult<Probe> {
+        (**self).probe_peer(p)
+    }
+    fn add_peer(&self, p: &PeerInput) -> ApiResult<PeerCandidate> {
+        (**self).add_peer(p)
+    }
+    fn remove_peer(&self, k: &PeerKey) -> ApiResult<()> {
+        (**self).remove_peer(k)
     }
 }
 

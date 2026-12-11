@@ -1085,7 +1085,14 @@ impl App {
                 clamp_sel(&mut self.efficiency.state, len);
             }
             // Edit replies are handled above.
-            Payload::AllocationSaved(_) | Payload::AllocationDeleted(_) | Payload::Scanned(_) => {}
+            // Peers are edited in the config file or the desktop app.
+            Payload::AllocationSaved(_)
+            | Payload::AllocationDeleted(_)
+            | Payload::Scanned(_)
+            | Payload::Peers(_)
+            | Payload::PeerProbe(_)
+            | Payload::PeerAdded(_)
+            | Payload::PeerRemoved(_) => {}
         }
         out
     }

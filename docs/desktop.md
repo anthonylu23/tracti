@@ -44,9 +44,21 @@ Changes apply at once and are saved to `desktop.toml` beside
 - **Launch at login** (macOS, from an installed tracti.app).
 - **Refresh automatically**: off, 30 s, 1 min (the default) or 5 min.
 
+The **Machines** group lists the machines this one pulls from, each with
+its last pull and a Remove button (what was pulled from it stays). **Find
+machines** looks on your tailnet and in `~/.ssh/config` and tries each
+machine over SSH, which takes a few seconds; each one says whether it can be
+pulled and, if not, what to do (see
+[multi-machine.md](multi-machine.md#adding-machines)). **Add** puts it in
+`config.toml` and pulls it at once; **Edit** copies its address to the
+field below to change the user (`you@host`). The field takes any SSH
+destination: **Check** tries it, **Add** adds it. Shared, tagged and
+offline tailnet nodes are listed only when that switch is on. With
+`--remote` the group says which machine manages them instead. When there
+are no peers yet, the Machines view offers **Find machines** too.
+
 The Data group shows where the data comes from (database or server), this
-machine, each peer's last pull, and the config file holding peers and
-meters.
+machine, and the config file.
 
 ## Keys
 

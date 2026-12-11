@@ -233,6 +233,15 @@ pub enum Command {
     Tui,
     /// Pull new usage from every peer in the config (`[[peers]]`), now.
     Pull,
+    /// Machines to pull from: find them on the tailnet and in ~/.ssh/config,
+    /// check them over SSH, add or remove them (default: `discover`).
+    #[command(args_conflicts_with_subcommands = true)]
+    Peers {
+        #[command(subcommand)]
+        action: Option<PeersAction>,
+        #[command(flatten)]
+        discover: DiscoverArgs,
+    },
     /// Serve the read API over HTTP on the tailnet (optional: for interfaces
     /// that cannot run tracti themselves, and `tracti --remote`).
     Serve {
@@ -289,6 +298,42 @@ pub enum AllocAction {
     },
     /// Remove an allocation.
     Rm { node: NodeId, window: AllocWindow },
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct DiscoverArgs {
+    /// Also tailnet nodes shared with you, tagged or offline.
+    #[arg(long)]
+    all: bool,
+    /// Do not try SSH (faster; no states).
+    #[arg(long)]
+    no_probe: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PeersAction {
+    /// List the configured peers and machines that could be added, each
+    /// checked over SSH.
+    Discover(DiscoverArgs),
+    /// Check one SSH destination (host, user@host or ~/.ssh/config alias).
+    Probe {
+        ssh: String,
+        /// Command to run there instead of `tracti sync export`.
+        #[arg(long)]
+        command: Option<String>,
+    },
+    /// Add a peer to the config, once it checks out.
+    Add {
+        ssh: String,
+        /// Command to run there instead of `tracti sync export`.
+        #[arg(long)]
+        command: Option<String>,
+        /// Add it even if the check fails.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a peer from the config; what was pulled from it stays.
+    Rm { ssh: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -480,6 +525,13 @@ pub fn run(cli: Cli) -> Result<()> {
         } => {
             // Sample this machine's resources while the logs are scanned
             // (CPU usage needs an interval to measure).
+            let request = tracti_sync::read_request(std::io::stdin().lock())?;
+            let stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            // A probe only asks who answers: no scan, no sample.
+            if request.probe {
+                tracti_sync::answer(&open(&cli)?, &request, stdout, None)?;
+                return Ok(());
+            }
             let sampler = std::thread::spawn(|| tracti_collect::system::Sampler::new().sample());
             let mut engine = open(&cli)?;
             engine.scan(false)?;
@@ -489,9 +541,7 @@ pub fn run(cli: Cli) -> Result<()> {
             {
                 tracing::debug!("storing this machine's resource sample: {e:#}");
             }
-            let stdin = std::io::stdin().lock();
-            let stdout = std::io::BufWriter::new(std::io::stdout().lock());
-            tracti_sync::export(&engine, stdin, stdout, system)?;
+            tracti_sync::answer(&engine, &request, stdout, system)?;
             Ok(())
         }
         Command::Tui => run_tui(&cli),
@@ -501,7 +551,7 @@ pub fn run(cli: Cli) -> Result<()> {
         _ => {
             let fresh = !matches!(
                 cli.command,
-                Command::Machines | Command::Status | Command::Alloc { .. }
+                Command::Machines | Command::Status | Command::Alloc { .. } | Command::Peers { .. }
             );
             let backend = connect(&cli, fresh)?;
             read(&cli, backend.api())?;
@@ -515,6 +565,84 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `tracti peers`: discovery, checks and config edits, all through the API.
+fn peers(
+    cli: &Cli,
+    engine: &dyn TractiApi,
+    action: Option<&PeersAction>,
+    discover: &DiscoverArgs,
+) -> Result<()> {
+    use tracti_model::{DiscoverQuery, PeerInput, PeerKey, ProbeState};
+    let api = api_err;
+    let default = PeersAction::Discover(discover.clone());
+    match action.unwrap_or(&default) {
+        PeersAction::Discover(d) => {
+            let found = engine
+                .discover_peers(&DiscoverQuery {
+                    probe: !d.no_probe,
+                    all: d.all,
+                })
+                .map_err(api)?;
+            if cli.json {
+                return print_json(&found);
+            }
+            render::peer_candidates(&found);
+        }
+        PeersAction::Probe { ssh, command } => {
+            let p = engine
+                .probe_peer(&PeerInput {
+                    ssh: ssh.clone(),
+                    command: command.clone(),
+                })
+                .map_err(api)?;
+            if cli.json {
+                return print_json(&p);
+            }
+            render::probe(ssh, &p);
+        }
+        PeersAction::Add {
+            ssh,
+            command,
+            force,
+        } => {
+            let input = PeerInput {
+                ssh: ssh.clone(),
+                command: command.clone(),
+            };
+            let probe = engine.probe_peer(&input).map_err(api)?;
+            if probe.state != ProbeState::Ready && !force {
+                if !cli.json {
+                    render::probe(ssh, &probe);
+                }
+                bail!("not added: {ssh} cannot be pulled yet (--force adds it anyway)");
+            }
+            let mut added = engine.add_peer(&input).map_err(api)?;
+            if let Some(m) = &probe.machine {
+                added.label = m.clone();
+            }
+            added.probe = Some(probe);
+            if cli.json {
+                return print_json(&added);
+            }
+            let version = added.probe.as_ref().and_then(|p| p.version.as_deref());
+            match version {
+                Some(v) => println!("added {ssh} ({}, tracti {v})", added.label),
+                None => println!("added {ssh}"),
+            }
+            println!("its usage is pulled from the next pull on (`tracti pull` pulls now)");
+        }
+        PeersAction::Rm { ssh } => {
+            engine
+                .remove_peer(&PeerKey { ssh: ssh.clone() })
+                .map_err(api)?;
+            if !cli.json {
+                println!("removed {ssh}; the usage already pulled from it stays");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read commands: one `TractiApi` call each.
@@ -796,6 +924,7 @@ fn read(cli: &Cli, engine: &dyn TractiApi) -> Result<()> {
                 }
             }
         },
+        Command::Peers { action, discover } => peers(cli, engine, action.as_ref(), discover)?,
         Command::Check { node } => {
             let r = engine
                 .check(&CheckQuery {
@@ -888,6 +1017,16 @@ fn run_pull(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// The peers a long-running client pulls: its config file, re-read each
+/// pass, when it has one.
+fn peer_source(engine: &tracti_engine::Engine) -> tracti_sync::background::PeerSource {
+    use tracti_sync::background::PeerSource;
+    match engine.config_path() {
+        Some(p) => PeerSource::File(p.to_path_buf()),
+        None => PeerSource::Fixed(engine.config().peers.clone()),
+    }
+}
+
 fn run_tui(cli: &Cli) -> Result<()> {
     if let Some(url) = &cli.remote {
         let client = tracti_client::HttpClient::new(url).map_err(api_err)?;
@@ -896,7 +1035,7 @@ fn run_tui(cli: &Cli) -> Result<()> {
     }
     let engine = open(cli)?;
     let background = tracti_sync::background::Background {
-        peers: engine.config().peers.clone(),
+        peers: peer_source(&engine),
         pull: !cli.no_pull,
         poll: !cli.no_poll,
         every: tracti_sync::background::PULL_EVERY,

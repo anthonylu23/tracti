@@ -12,6 +12,7 @@ mod efficiency;
 mod forecast;
 pub mod meters;
 mod misc;
+pub mod peers;
 pub mod pricing;
 mod resets;
 mod scan;
@@ -58,6 +59,7 @@ pub struct Engine {
     machine: String,
     hostname: String,
     db_path: PathBuf,
+    config_path: Option<PathBuf>,
     db_id: String,
     source: tracti_model::DataSource,
 }
@@ -78,6 +80,7 @@ struct Parts {
     resolver: Resolver,
     hostname: String,
     db_path: PathBuf,
+    config_path: Option<PathBuf>,
 }
 
 impl Parts {
@@ -127,6 +130,7 @@ impl Parts {
             resolver,
             hostname,
             db_path,
+            config_path,
         })
     }
 
@@ -140,6 +144,7 @@ impl Parts {
             machine,
             hostname: self.hostname,
             db_path: self.db_path,
+            config_path: self.config_path,
             db_id,
             source: tracti_model::DataSource::Local,
         }
@@ -246,6 +251,11 @@ impl Engine {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The config file this engine was opened with (it may not exist).
+    pub fn config_path(&self) -> Option<&std::path::Path> {
+        self.config_path.as_deref()
     }
 
     pub fn hostname(&self) -> &str {

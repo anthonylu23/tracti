@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,10 +28,7 @@ pub use tracti_engine::config::PeerConfig;
 use tracti_model::{DEFAULT_PAGE, ExportRequest, SYNC_PROTOCOL, SyncBatch, SystemSample};
 pub use tracti_store::sync::PeerState;
 
-/// The command run on a peer unless its config gives one. Non-interactive
-/// SSH sessions often lack the PATH a terminal has, so the usual install
-/// locations (cargo, `~/.local/bin`, Homebrew) are added.
-pub const DEFAULT_REMOTE_COMMAND: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" tracti sync export";
+pub use tracti_engine::peers::ssh::DEFAULT_REMOTE_COMMAND;
 
 /// After a failed pull, peers are not retried for this long unless asked
 /// explicitly (`tracti pull`), so a sleeping laptop does not slow every command.
@@ -46,16 +43,38 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(120);
 pub fn export(
     engine: &Engine,
     input: impl BufRead,
-    mut out: impl Write,
+    out: impl Write,
     system: Option<SystemSample>,
 ) -> Result<usize> {
+    let req = read_request(input)?;
+    answer(engine, &req, out, system)
+}
+
+/// Read the puller's [`ExportRequest`] line.
+pub fn read_request(mut input: impl BufRead) -> Result<ExportRequest> {
     let mut line = String::new();
-    let mut input = input;
     input
         .read_line(&mut line)
         .context("reading the export request")?;
-    let req: ExportRequest = serde_json::from_str(line.trim())
-        .context("the export request is not valid JSON (run `tracti pull` on the other machine)")?;
+    serde_json::from_str(line.trim())
+        .context("the export request is not valid JSON (run `tracti pull` on the other machine)")
+}
+
+/// Answer a request read with [`read_request`] (see [`export`]). A probe
+/// gets one batch with no rows, whatever its protocol, so the prober learns
+/// this machine's version even when the two cannot sync.
+pub fn answer(
+    engine: &Engine,
+    req: &ExportRequest,
+    mut out: impl Write,
+    system: Option<SystemSample>,
+) -> Result<usize> {
+    if req.probe {
+        serde_json::to_writer(&mut out, &engine.hello_batch())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(1);
+    }
     if req.protocol != SYNC_PROTOCOL {
         bail!(
             "the puller speaks sync protocol {}, this machine ({}, tracti {}) speaks {SYNC_PROTOCOL}: install the same tracti version on both",
@@ -108,31 +127,14 @@ pub struct Ssh {
 impl Default for Ssh {
     fn default() -> Self {
         Ssh {
-            program: std::env::var_os("TRACTI_SSH").unwrap_or_else(|| "ssh".into()),
+            program: tracti_engine::peers::ssh::ssh_program(),
         }
     }
 }
 
 impl Transport for Ssh {
     fn open(&self, peer: &PeerConfig, request: &ExportRequest) -> Result<BatchStream> {
-        let remote = peer.command.as_deref().unwrap_or(DEFAULT_REMOTE_COMMAND);
-        let mut child = Command::new(&self.program)
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "-o",
-                "ServerAliveInterval=10",
-                "-o",
-                "ServerAliveCountMax=3",
-                "-o",
-                "Compression=yes",
-                "--",
-                &peer.ssh,
-                remote,
-            ])
+        let mut child = tracti_engine::peers::ssh::ssh_command(&self.program, peer, &[])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -328,6 +330,7 @@ pub fn pull(
                 cursor: states[i].cursor,
                 db_id: states[i].db_id.clone(),
                 limit: opts.page,
+                probe: false,
             };
             let (tx, stop) = (tx.clone(), &stop[i]);
             running += 1;

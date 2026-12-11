@@ -281,6 +281,75 @@ fn scene_alloc(s: &mut State) {
     s.open_alloc();
 }
 
+/// Settings › Machines after a search, with synthetic candidates (no
+/// tailnet or SSH needed).
+fn scene_peers(s: &mut State) {
+    use tracti_model::{CandidateSource, PeerCandidate, Probe, ProbeState, TailnetNode};
+    scene(View::Settings, false, None)(s);
+    let probe = |state, version: Option<&str>, detail: Option<&str>| Probe {
+        state,
+        machine: None,
+        version: version.map(String::from),
+        protocol: Some(tracti_model::SYNC_PROTOCOL),
+        detail: detail.map(String::from),
+        at: chrono::Utc::now(),
+    };
+    let node = |dns: &str, ssh: bool| TailnetNode {
+        dns_name: dns.into(),
+        host_name: dns.split('.').next().unwrap_or(dns).into(),
+        os: "linux".into(),
+        online: true,
+        owned: true,
+        tags: Vec::new(),
+        tailscale_ssh: ssh,
+    };
+    let cand =
+        |target: &str, label: &str, sources: Vec<CandidateSource>, probe, tailnet| PeerCandidate {
+            target: target.into(),
+            label: label.into(),
+            sources,
+            configured: false,
+            command: None,
+            tailnet,
+            probe: Some(probe),
+        };
+    s.peers.candidates = Some(vec![
+        cand(
+            "gpu.tail0.ts.net",
+            "gpu",
+            vec![CandidateSource::Tailscale],
+            probe(ProbeState::Ready, Some(env!("CARGO_PKG_VERSION")), None),
+            Some(node("gpu.tail0.ts.net", true)),
+        ),
+        cand(
+            "laptop.tail0.ts.net",
+            "laptop",
+            vec![CandidateSource::Tailscale],
+            probe(
+                ProbeState::NeedsKey,
+                None,
+                Some("me@laptop.tail0.ts.net: Permission denied (publickey)."),
+            ),
+            Some(node("laptop.tail0.ts.net", false)),
+        ),
+        cand(
+            "build",
+            "build",
+            vec![CandidateSource::SshConfig],
+            probe(ProbeState::NotInstalled, None, Some("tracti: not found")),
+            None,
+        ),
+    ]);
+    s.edit_address("me@desk.local");
+    s.peers.checked = Some((
+        tracti_model::PeerInput {
+            ssh: "me@desk.local".into(),
+            command: None,
+        },
+        probe(ProbeState::UnknownHostKey, None, None),
+    ));
+}
+
 type Scene = (&'static str, fn(&mut State));
 const SCENES: &[Scene] = &[
     ("overview", scene_overview),
@@ -295,6 +364,7 @@ const SCENES: &[Scene] = &[
     ("explore", scene_explore),
     ("efficiency", scene_efficiency),
     ("settings", scene_settings),
+    ("peers", scene_peers),
     ("syncing", scene_syncing),
 ];
 

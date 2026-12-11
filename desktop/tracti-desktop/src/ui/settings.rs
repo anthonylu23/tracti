@@ -1,14 +1,16 @@
 //! Settings (⌘,): grouped rows, each a label and its control, as macOS
 //! lays them out. Appearance, start range, launch at login, the refresh
-//! timer, and where the data comes from. Changes save
-//! to `desktop.toml` at once.
+//! timer, the machines this one pulls from, and where the data comes from.
+//! Changes save to `desktop.toml` at once; machines are kept in tracti's
+//! `config.toml`.
 
 use super::Ctx;
-use super::widgets::{segmented, switch};
+use super::widgets::{button, chip, segmented, switch};
 use crate::settings::{Appearance, RANGES, REFRESH_CHOICES, range_title};
 use crate::state::State;
 use crate::theme::{self, Paint};
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, row, text, text_input};
+use tracti_model::ProbeState;
 use tracti_view::fmt;
 
 const W: f32 = 620.0;
@@ -79,8 +81,278 @@ pub fn view(s: &State, c: Ctx) -> El {
     let mut groups = col().key("settings").w(W.min(c.width)).gap(26.0);
     groups = groups
         .child(group(p, "General", general))
-        .child(group(p, "Sync", sync));
+        .child(group(p, "Sync", sync))
+        .child(group(p, "Machines", machine_rows(s, p)));
     groups.child(group(p, "Data", data_rows(s, p)))
+}
+
+/// The machines this one pulls from, and finding more: on the tailnet, in
+/// `~/.ssh/config`, or typed in. Each is checked over SSH before it is
+/// offered.
+fn machine_rows(s: &State, p: Paint) -> Vec<El> {
+    let Some(st) = s.header.as_ref().map(|h| &h.status) else {
+        return vec![setting(p, "Machines", value(p, "Loading…"))];
+    };
+    if s.is_remote() {
+        return vec![setting(
+            p,
+            "Machines",
+            value(p, format!("Managed on {}", st.machine)),
+        )];
+    }
+    let f = &s.peers;
+    let now = chrono::Utc::now();
+    let mut rows = Vec::new();
+
+    // Configured peers: those pulled (or tried), then any the last search
+    // found configured but not yet tried.
+    let mut configured: Vec<(String, String, String, rune::Color)> = Vec::new();
+    for peer in &st.peers {
+        let (state, color) = match (&peer.last_error, peer.last_pull) {
+            (Some(_), _) => ("Unreachable".to_string(), p.warn),
+            (None, Some(t)) => (
+                format!("Pulled {} ago", fmt::ago_short(Some(t), now)),
+                p.muted,
+            ),
+            (None, None) => ("Never pulled".to_string(), p.muted),
+        };
+        let name = peer.machine.clone().unwrap_or_else(|| peer.peer.clone());
+        configured.push((peer.peer.clone(), name, state, color));
+    }
+    for c in f.candidates.iter().flatten().filter(|c| c.configured) {
+        if !configured.iter().any(|(t, ..)| *t == c.target) {
+            configured.push((
+                c.target.clone(),
+                c.label.clone(),
+                "Not pulled yet".into(),
+                p.muted,
+            ));
+        }
+    }
+    if configured.is_empty() {
+        rows.push(setting(
+            p,
+            "No other machines yet",
+            value(p, "Find them below, or type an address"),
+        ));
+    }
+    for (i, (target, name, state, color)) in configured.into_iter().enumerate() {
+        let busy = f.busy(&target);
+        let detail = if name == target {
+            state
+        } else {
+            format!("{target} · {state}")
+        };
+        let action = if busy {
+            value(p, "Removing…")
+        } else {
+            let t = target.clone();
+            chip(p, format!("peer-rm-{i}"), "Remove", false, move |s| {
+                s.remove_peer(t.clone())
+            })
+        };
+        rows.push(two_line(p, &name, &detail, color, action));
+    }
+
+    // Finding more.
+    let find = if f.searching {
+        value(p, "Looking and checking…")
+    } else {
+        button(
+            p,
+            "peers-find",
+            if f.candidates.is_some() {
+                "Look again"
+            } else {
+                "Find machines"
+            },
+            |s| s.find_peers(),
+        )
+    };
+    let found_note = match &f.candidates {
+        None => "On your tailnet and in ~/.ssh/config".to_string(),
+        Some(c) => match c.iter().filter(|c| !c.configured).count() {
+            0 => "Nothing new found".to_string(),
+            1 => "1 machine found".to_string(),
+            n => format!("{n} machines found"),
+        },
+    };
+    rows.push(
+        row()
+            .h(44.0)
+            .px(14.0)
+            .gap(16.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text(found_note)
+                    .font(theme::BODY)
+                    .color(p.text)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(find),
+    );
+    rows.push(setting(
+        p,
+        "Include shared, tagged and offline nodes",
+        switch(
+            p,
+            "peers-all",
+            "Include shared, tagged and offline nodes",
+            f.all,
+            |s| s.toggle_all_peers(),
+        ),
+    ));
+    for (i, c) in f
+        .candidates
+        .iter()
+        .flatten()
+        .filter(|c| !c.configured)
+        .enumerate()
+    {
+        let (detail, color) = match &c.probe {
+            Some(pr) => {
+                let state = tracti_view::peers::state(pr);
+                let note = tracti_view::peers::note(c);
+                let line = if note.is_empty() {
+                    format!("{} · {state}", c.target)
+                } else {
+                    format!("{} · {state}: {note}", c.target)
+                };
+                let color = if pr.state == ProbeState::Ready {
+                    p.muted
+                } else {
+                    p.warn
+                };
+                (line, color)
+            }
+            None => (c.target.clone(), p.muted),
+        };
+        let ready = c
+            .probe
+            .as_ref()
+            .is_some_and(|p| p.state == ProbeState::Ready);
+        let actions = if f.busy(&c.target) {
+            value(p, "Adding…")
+        } else {
+            let (t1, t2) = (c.target.clone(), c.target.clone());
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(chip(p, format!("peer-edit-{i}"), "Edit", false, move |s| {
+                    s.edit_address(&t1)
+                }))
+                .child(button(
+                    p,
+                    &format!("peer-add-{i}"),
+                    if ready { "Add" } else { "Add anyway" },
+                    move |s| s.add_peer(t2.clone()),
+                ))
+        };
+        rows.push(two_line(p, &c.label, &detail, color, actions));
+    }
+
+    // An address typed in: check it, then add it.
+    let field = row()
+        .key("peers-address-field")
+        .w(230.0)
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(p.control_track)
+        .child(
+            text_input(&f.address, theme::BODY)
+                .key("peers-address")
+                .label("Address")
+                .placeholder("user@host or ssh alias", p.muted)
+                .single_line()
+                .color(p.text)
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.peers.address)
+                .on_submit(|s: &mut State, _| s.check_address()),
+        );
+    let mut controls = row().gap(8.0).items_center().child(field);
+    if f.checking {
+        controls = controls.child(value(p, "Checking…"));
+    } else {
+        controls = controls
+            .child(button(p, "peers-check", "Check", |s| s.check_address()))
+            .child(button(p, "peers-add-address", "Add", |s| s.add_address()));
+    }
+    rows.push(setting(p, "Address", controls));
+    if let Some((input, pr)) = &f.checked {
+        let mut line = format!("{}: {}", input.ssh, tracti_view::peers::state(pr));
+        let more = tracti_view::peers::hint(pr.state, &input.ssh).or_else(|| pr.detail.clone());
+        if let Some(m) = more {
+            line = format!("{line} · {m}");
+        }
+        let color = if pr.state == ProbeState::Ready {
+            p.accent
+        } else {
+            p.warn
+        };
+        rows.push(
+            row()
+                .key("peers-checked")
+                .min_h(36.0)
+                .px(14.0)
+                .py(8.0)
+                .items_center()
+                .child(text(line).font(theme::BODY).color(color).wrap().min_w(0.0)),
+        );
+    }
+    if let Some(e) = &f.error {
+        rows.push(
+            row()
+                .key("peers-error")
+                .min_h(36.0)
+                .px(14.0)
+                .py(8.0)
+                .items_center()
+                .child(
+                    text(fmt::one_line(e))
+                        .font(theme::BODY)
+                        .color(p.warn)
+                        .wrap()
+                        .min_w(0.0),
+                ),
+        );
+    }
+    rows
+}
+
+/// A name over a line of detail, and its actions on the right.
+fn two_line(p: Paint, name: &str, detail: &str, color: rune::Color, actions: El) -> El {
+    row()
+        .min_h(52.0)
+        .px(14.0)
+        .py(7.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(name.to_string())
+                        .font(theme::BODY)
+                        .color(p.text)
+                        .truncate()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(detail.to_string())
+                        .font(theme::SMALL)
+                        .color(color)
+                        .wrap()
+                        .min_w(0.0),
+                ),
+        )
+        .child(actions)
 }
 
 /// Where the data comes from, this machine and its peers.
@@ -96,26 +368,10 @@ fn data_rows(s: &State, p: Paint) -> Vec<El> {
         value(p, s.source.clone()),
     ));
     rows.push(setting(p, "This machine", value(p, st.machine.clone())));
-    let now = chrono::Utc::now();
-    for peer in &st.peers {
-        let (state, color) = match (&peer.last_error, peer.last_pull) {
-            (Some(_), _) => ("Unreachable".to_string(), p.warn),
-            (None, Some(t)) => (
-                format!("Pulled {} ago", fmt::ago_short(Some(t), now)),
-                p.muted,
-            ),
-            (None, None) => ("Never pulled".to_string(), p.muted),
-        };
-        rows.push(setting(
-            p,
-            peer.machine.as_deref().unwrap_or(&peer.peer),
-            text(state).font(theme::BODY).color(color).nowrap(),
-        ));
-    }
     if !remote && let Some(path) = tracti_engine::config::default_config_path() {
         rows.push(setting(
             p,
-            "Peers and meters",
+            "Config file",
             value(p, path.display().to_string()),
         ));
     }

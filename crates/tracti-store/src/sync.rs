@@ -279,6 +279,15 @@ impl Store {
         Ok(())
     }
 
+    /// Forget a peer's pull state (its cursor, last pull and error). What
+    /// was pulled from it stays. Whether there was any.
+    pub fn delete_peer_state(&self, peer: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM peers WHERE peer = ?1", [peer])?
+            > 0)
+    }
+
     /// Every peer this machine has pulled from (or tried to).
     pub fn peer_states(&self) -> Result<Vec<PeerState>> {
         let mut stmt = self.conn.prepare("SELECT peer FROM peers ORDER BY peer")?;

@@ -377,6 +377,18 @@ fn every_method_over_http_matches_the_engine() {
     assert_eq!(h.source, DataSource::Server);
     d.now = h.now;
     assert_eq!(d, h, "status");
+
+    // The peer methods act on the machine itself and are not served: the
+    // client refuses them without asking the server.
+    let refused = [
+        api.discover_peers(&Default::default()).map(|_| ()),
+        api.probe_peer(&Default::default()).map(|_| ()),
+        api.add_peer(&Default::default()).map(|_| ()),
+        api.remove_peer(&Default::default()),
+    ];
+    for r in refused {
+        assert_eq!(r.unwrap_err().kind, ApiErrorKind::Forbidden);
+    }
 }
 
 #[test]

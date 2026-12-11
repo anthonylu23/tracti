@@ -279,6 +279,57 @@ fn switching_views_after_a_load_asks_for_nothing_until_new_data() {
 }
 
 #[test]
+fn machines_are_added_and_removed_from_settings() {
+    let (d, mut s) = state();
+    let config = d.path().join("config.toml");
+    std::fs::write(&config, "# mine\n[machine]\nname = \"testbox\"\n").unwrap();
+    s.view = View::Settings;
+    let mut rt = runtime(s);
+    assert!(rt.find("group-machines").is_some());
+    assert!(rt.find("peers-find").is_some());
+
+    // Typed in and added (headless: answered at once).
+    rt.update(|s, _| s.edit_address("me@box"));
+    click(&mut rt, "peers-add-address");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with("# mine\n"), "{text}");
+    assert!(text.contains("[[peers]]\nssh = \"me@box\""), "{text}");
+    assert!(rt.state.peers.address.text.is_empty());
+    assert!(rt.state.peers.edits.is_empty());
+    assert_eq!(rt.state.peers.error, None);
+
+    // Adding it twice says why not.
+    rt.update(|s, _| s.add_peer("me@box".into()));
+    assert!(
+        rt.state
+            .peers
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("already a peer")
+    );
+
+    // A found machine, and its Remove once configured.
+    rt.update(|s, _| {
+        s.peers.candidates = Some(vec![tracti_model::PeerCandidate {
+            target: "me@box".into(),
+            label: "box".into(),
+            sources: vec![tracti_model::CandidateSource::Configured],
+            configured: true,
+            command: None,
+            tailnet: None,
+            probe: None,
+        }]);
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "peer-rm-0");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("peers"), "{text}");
+    assert!(text.starts_with("# mine\n"));
+    assert!(!rt.state.peers.candidates.as_ref().unwrap()[0].configured);
+}
+
+#[test]
 fn settings_apply_at_once_and_are_saved() {
     let (d, mut s) = state();
     let path = d.path().join("tracti").join("desktop.toml");

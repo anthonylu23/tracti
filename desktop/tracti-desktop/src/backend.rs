@@ -90,8 +90,15 @@ impl Backend {
             machine: None,
         };
         let engine = tracti_engine::Engine::open(opts.clone())?;
+        use tracti_sync::background::PeerSource;
+        // The config file, read again each pass: peers added or removed in
+        // Settings are pulled without a restart.
+        let peers = match engine.config_path() {
+            Some(p) => PeerSource::File(p.to_path_buf()),
+            None => PeerSource::Fixed(engine.config().peers.clone()),
+        };
         let background = tracti_sync::background::Background {
-            peers: engine.config().peers.clone(),
+            peers,
             pull: !args.no_pull,
             poll: !args.no_poll,
             every: tracti_sync::background::PULL_EVERY,

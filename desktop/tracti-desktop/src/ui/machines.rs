@@ -140,6 +140,20 @@ fn machines(s: &State, c: Ctx) -> El {
         table = table.child(widgets::table_row(p, format!("machine-{i}"), false, cells));
     }
     let mut out = col().gap(26.0).child(table);
+    // No peers yet: the other machines are a search away.
+    if st.peers.is_empty() && !s.is_remote() {
+        out = out.child(
+            row()
+                .key("machines-add")
+                .gap(12.0)
+                .items_center()
+                .child(note(p, "See your other machines here too:"))
+                .child(widgets::button(p, "machines-find", "Find machines", |s| {
+                    s.set_view(crate::state::View::Settings);
+                    s.find_peers();
+                })),
+        );
+    }
     let errors: Vec<_> = st
         .peers
         .iter()

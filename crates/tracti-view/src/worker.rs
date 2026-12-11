@@ -7,8 +7,9 @@
 //! foreground job, and a request that arrives while the worker is busy is
 //! merged in between two jobs, so a click never waits behind a preload.
 //!
-//! Allocation edits ([`Slot::Edit`]) are the exception: they are never
-//! coalesced or dropped, and run before the reads queued with them.
+//! Edits ([`Slot::Edit`]: allocations, adding and removing peers) are the
+//! exception: they are never coalesced or dropped, and run before the reads
+//! queued with them.
 //!
 //! Each slot fails on its own: an error in one panel's job never blanks
 //! another. Phase-3 endpoints (forecast, misc, allocations) degrade
@@ -23,10 +24,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use tracti_model::api::RangeQuery;
 use tracti_model::{
     Account, AllocState, Allocation, AllocationInput, AllocationKey, AllocationStatus, CheckQuery,
-    Dim, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery, MachineSystem,
-    MeterWindow, MiscEstimate, MiscQuery, NodeId, ProjectSummary, Provider, Resets, ResetsQuery,
-    Session, SessionQuery, Status, SystemQuery, TractiApi, TreeNode, TreeNodeKind, TreeQuery,
-    UnresolvedDir, UsageQuery, UsageRow, UsageTable, WindowForecast,
+    Dim, DiscoverQuery, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery,
+    MachineSystem, MeterWindow, MiscEstimate, MiscQuery, NodeId, PeerCandidate, PeerInput, PeerKey,
+    Probe, ProjectSummary, Provider, Resets, ResetsQuery, Session, SessionQuery, Status,
+    SystemQuery, TractiApi, TreeNode, TreeNodeKind, TreeQuery, UnresolvedDir, UsageQuery, UsageRow,
+    UsageTable, WindowForecast,
 };
 
 /// Name of the worker thread (the panic hook keeps the terminal intact
@@ -55,7 +57,12 @@ pub enum Slot {
     /// The values Explore's filter picker lists.
     ExploreValues,
     Efficiency,
-    /// An allocation put or delete. Every edit runs (none is superseded).
+    /// Peer candidates (configured, on the tailnet, in `~/.ssh/config`).
+    Peers,
+    /// A check of one SSH destination typed in by hand.
+    PeerProbe,
+    /// An allocation put or delete, a peer added or removed. Every edit
+    /// runs (none is superseded).
     Edit,
     /// The refresh hook (local rescan).
     Scan,
@@ -118,6 +125,10 @@ pub enum Job {
     },
     PutAllocation(AllocationInput),
     DeleteAllocation(AllocationKey),
+    DiscoverPeers(DiscoverQuery),
+    ProbePeer(PeerInput),
+    AddPeer(PeerInput),
+    RemovePeer(PeerKey),
 }
 
 impl Job {
@@ -137,7 +148,12 @@ impl Job {
             Job::Plan { .. } => Slot::Plan,
             Job::Alerts { .. } => Slot::Alerts,
             Job::Efficiency { .. } => Slot::Efficiency,
-            Job::PutAllocation(_) | Job::DeleteAllocation(_) => Slot::Edit,
+            Job::DiscoverPeers(_) => Slot::Peers,
+            Job::ProbePeer(_) => Slot::PeerProbe,
+            Job::PutAllocation(_)
+            | Job::DeleteAllocation(_)
+            | Job::AddPeer(_)
+            | Job::RemovePeer(_) => Slot::Edit,
         }
     }
 }
@@ -384,6 +400,13 @@ pub enum Payload {
     AllocationSaved(Box<Allocation>),
     /// An allocation was removed.
     AllocationDeleted(AllocationKey),
+    Peers(Vec<PeerCandidate>),
+    /// The check of a destination typed in by hand.
+    PeerProbe(Box<(PeerInput, Probe)>),
+    /// A peer was added to the config.
+    PeerAdded(Box<PeerCandidate>),
+    /// A peer was removed from the config.
+    PeerRemoved(PeerKey),
     /// The refresh hook ran and stored this many rows.
     Scanned(u64),
 }
@@ -594,6 +617,19 @@ pub fn execute(api: &dyn TractiApi, job: &Job) -> Result<Payload, String> {
         Job::DeleteAllocation(k) => api
             .delete_allocation(k)
             .map(|()| Payload::AllocationDeleted(k.clone()))
+            .map_err(msg),
+        Job::DiscoverPeers(q) => api.discover_peers(q).map(Payload::Peers).map_err(msg),
+        Job::ProbePeer(p) => api
+            .probe_peer(p)
+            .map(|probe| Payload::PeerProbe(Box::new((p.clone(), probe))))
+            .map_err(msg),
+        Job::AddPeer(p) => api
+            .add_peer(p)
+            .map(|c| Payload::PeerAdded(Box::new(c)))
+            .map_err(msg),
+        Job::RemovePeer(k) => api
+            .remove_peer(k)
+            .map(|()| Payload::PeerRemoved(k.clone()))
             .map_err(msg),
     }
 }

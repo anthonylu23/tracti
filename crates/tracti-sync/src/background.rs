@@ -5,6 +5,7 @@
 //! machine's resources every few seconds.
 
 use crate::{PeerConfig, PullOptions, Ssh, pull};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -20,10 +21,45 @@ pub const PULL_EVERY: Duration = Duration::from_secs(30);
 /// How often this machine's resources are sampled (when `sample` is on).
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 
+/// Where the loop finds its peers.
+#[derive(Debug, Clone)]
+pub enum PeerSource {
+    /// These, for as long as the loop runs.
+    Fixed(Vec<PeerConfig>),
+    /// The `[[peers]]` of this config file, read again before each pass,
+    /// so peers added or removed (by hand, `tracti peers` or the desktop
+    /// app) are pulled without a restart. A file that no longer parses
+    /// keeps the peers last read.
+    File(PathBuf),
+}
+
+impl PeerSource {
+    fn may_have_peers(&self) -> bool {
+        match self {
+            PeerSource::Fixed(p) => !p.is_empty(),
+            PeerSource::File(_) => true,
+        }
+    }
+
+    /// The peers for this pass; `last` keeps the last good read of a file.
+    pub(crate) fn current(&self, last: &mut Vec<PeerConfig>) -> Vec<PeerConfig> {
+        match self {
+            PeerSource::Fixed(p) => p.clone(),
+            PeerSource::File(path) => {
+                match tracti_engine::Config::load(path) {
+                    Ok(c) => *last = c.peers,
+                    Err(e) => tracing::warn!("keeping the peers last read: {e:#}"),
+                }
+                last.clone()
+            }
+        }
+    }
+}
+
 /// What the loop does each pass.
 #[derive(Debug, Clone)]
 pub struct Background {
-    pub peers: Vec<PeerConfig>,
+    pub peers: PeerSource,
     /// Pull `peers` (nothing to do without any).
     pub pull: bool,
     /// Poll plan meters, at most every `[meters] min_interval_secs` and
@@ -38,7 +74,7 @@ pub struct Background {
 impl Background {
     /// Whether a pass would do anything.
     pub fn is_idle(&self) -> bool {
-        !(self.pull && !self.peers.is_empty()) && !self.poll && !self.sample
+        !(self.pull && self.peers.may_have_peers()) && !self.poll && !self.sample
     }
 
     /// Start the loop on `engine` (a connection of its own). Each pass that
@@ -60,6 +96,7 @@ impl Background {
             .name("tracti-pull".into())
             .spawn(move || {
                 let mut sampler = self.sample.then(Sampler::new);
+                let mut last_peers = Vec::new();
                 let mut sample = |engine: &mut Engine| {
                     if let Some(s) = sampler.as_mut()
                         && let Err(e) = engine.record_system(&s.sample())
@@ -70,10 +107,15 @@ impl Background {
                 loop {
                     sample(&mut engine);
                     started.fetch_add(1, Ordering::SeqCst);
-                    let reports = if self.pull && !self.peers.is_empty() {
+                    let peers = if self.pull {
+                        self.peers.current(&mut last_peers)
+                    } else {
+                        Vec::new()
+                    };
+                    let reports = if !peers.is_empty() {
                         pull(
                             &mut engine,
-                            &self.peers,
+                            &peers,
                             &Ssh::default(),
                             &PullOptions::default(),
                         )

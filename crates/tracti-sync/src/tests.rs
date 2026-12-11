@@ -491,3 +491,159 @@ fn batches_with_and_without_a_sample_parse_both_ways() {
     let b: SyncBatch = serde_json::from_value(newer).unwrap();
     assert!(b.system.is_some());
 }
+
+#[test]
+fn a_probe_gets_who_answers_and_no_rows() {
+    let a = agent();
+    // Even a puller of another protocol learns the version.
+    let line = serde_json::to_string(&ExportRequest {
+        protocol: SYNC_PROTOCOL + 1,
+        probe: true,
+        ..Default::default()
+    })
+    .unwrap()
+        + "\n";
+    let mut out = Vec::new();
+    assert_eq!(
+        export(&a.engine, line.as_bytes(), &mut out, None).unwrap(),
+        1
+    );
+    let batch: SyncBatch = serde_json::from_slice(&out).unwrap();
+    assert_eq!(batch.protocol, SYNC_PROTOCOL);
+    assert_eq!(batch.machine.name, a.engine.machine());
+    assert_eq!(batch.machine.version, tracti_engine::VERSION);
+    assert_eq!(batch.rows(), 0);
+    assert!(batch.accounts.is_empty() && !batch.more);
+    // Pulls never send the field, so older exporters see what they knew.
+    let plain = serde_json::to_string(&ExportRequest::default()).unwrap();
+    assert!(!plain.contains("probe"));
+}
+
+#[test]
+fn probes_over_ssh_say_what_is_wrong() {
+    use tracti_engine::peers::probe::probe;
+    use tracti_model::ProbeState;
+    let a = agent();
+    let peer = PeerConfig {
+        ssh: "box".into(),
+        command: None,
+    };
+    let secs = std::time::Duration::from_secs;
+    let run = |script: &str, timeout| {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(dir.path(), script);
+        probe(&ssh.program, &peer, false, timeout)
+    };
+
+    // A peer that knows probes: one hello line.
+    let hello = serde_json::to_string(&a.engine.hello_batch()).unwrap();
+    let p = run(&format!("cat > /dev/null; echo '{hello}'"), secs(5));
+    assert_eq!(p.state, ProbeState::Ready, "{p:?}");
+    assert_eq!(p.machine.as_deref(), Some(a.engine.machine()));
+    assert_eq!(p.version.as_deref(), Some(tracti_engine::VERSION));
+    assert_eq!(p.protocol, Some(SYNC_PROTOCOL));
+
+    // A peer from before probes exports everything: the first batch is
+    // enough, and the rest is cut off.
+    let mut out = Vec::new();
+    let line = serde_json::to_string(&ExportRequest {
+        protocol: SYNC_PROTOCOL,
+        limit: Some(1),
+        ..Default::default()
+    })
+    .unwrap()
+        + "\n";
+    export(&a.engine, line.as_bytes(), &mut out, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let canned = dir.path().join("out.jsonl");
+    std::fs::write(&canned, &out).unwrap();
+    let started = std::time::Instant::now();
+    let p = run(
+        &format!(
+            "head -n 1 > /dev/null; cat '{}'; sleep 30",
+            canned.display()
+        ),
+        secs(20),
+    );
+    assert_eq!(p.state, ProbeState::Ready, "{p:?}");
+    assert!(started.elapsed() < secs(10));
+
+    let p = run(
+        "echo 'me@box: Permission denied (publickey).' >&2; exit 255",
+        secs(5),
+    );
+    assert_eq!(p.state, ProbeState::NeedsKey);
+    assert_eq!(
+        p.detail.as_deref(),
+        Some("me@box: Permission denied (publickey).")
+    );
+    let p = run("echo 'sh: 1: tracti: not found' >&2; exit 127", secs(5));
+    assert_eq!(p.state, ProbeState::NotInstalled);
+    let p = run("sleep 30", std::time::Duration::from_millis(300));
+    assert_eq!(p.state, ProbeState::Offline);
+}
+
+#[test]
+fn a_config_file_source_follows_edits() {
+    use crate::background::PeerSource;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = PeerSource::File(path.clone());
+    let mut last = Vec::new();
+    assert!(source.current(&mut last).is_empty());
+    std::fs::write(&path, "[[peers]]\nssh = \"box\"\n").unwrap();
+    let peers = source.current(&mut last);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].ssh, "box");
+    // A broken edit keeps the peers last read.
+    std::fs::write(&path, "[[peers]\n").unwrap();
+    assert_eq!(source.current(&mut last), peers);
+    std::fs::write(&path, "").unwrap();
+    assert!(source.current(&mut last).is_empty());
+}
+
+#[test]
+fn removing_a_peer_keeps_its_usage_and_adding_it_again_does_not_double_count() {
+    use tracti_model::{ApiErrorKind, DiscoverQuery, PeerInput, PeerKey};
+    let (t, _peer_dir, _home) = loopback(agent());
+    let (_dir, mut desk) = desk();
+    let input = PeerInput {
+        ssh: PEER.into(),
+        command: None,
+    };
+    let configured = |desk: &Engine| {
+        tracti_engine::Config::load(desk.config_path().unwrap())
+            .unwrap()
+            .peers
+    };
+
+    assert!(desk.add_peer(&input).unwrap().configured);
+    assert_eq!(configured(&desk), peers());
+    // Discovery reads the file as it is now, not as it was when opened.
+    let found = desk.discover_peers(&DiscoverQuery::default()).unwrap();
+    assert!(found.iter().any(|c| c.target == PEER && c.configured));
+
+    let now = configured(&desk);
+    let r = pull(&mut desk, &now, &t, &PullOptions::default()).unwrap();
+    assert!(r[0].rows > 0);
+    let pulled = usage(&desk);
+    assert_eq!(pulled, peer_usage(&t));
+
+    desk.remove_peer(&PeerKey { ssh: PEER.into() }).unwrap();
+    assert!(configured(&desk).is_empty());
+    assert!(desk.status().unwrap().peers.is_empty());
+    assert_eq!(usage(&desk), pulled, "what was pulled stays");
+    assert_eq!(
+        desk.remove_peer(&PeerKey { ssh: PEER.into() })
+            .unwrap_err()
+            .kind,
+        ApiErrorKind::NotFound
+    );
+
+    // Added again, it is pulled from the start: nothing counts twice.
+    desk.add_peer(&input).unwrap();
+    let now = configured(&desk);
+    let r = pull(&mut desk, &now, &t, &PullOptions::default()).unwrap();
+    assert!(r[0].rows > 0 && r[0].error.is_none(), "{r:?}");
+    assert_eq!(usage(&desk), pulled);
+}

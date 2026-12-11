@@ -12,8 +12,9 @@ installed `tracti` version.
   response unchanged (types: `tracti schema`). Show the user the plain-text
   output, or a summary of it.
 - Every command below only reads, except `tracti alloc set` and `tracti alloc rm`,
-  which change allocations on every machine. Ask the user before running
-  them, and say exactly what you will set.
+  which change allocations on every machine, and `tracti peers add` and
+  `tracti peers rm`, which edit the config's machines. Ask the user before
+  running them, and say exactly what you will set.
 - Reads bring data up to date first (scan local logs, pull other machines,
   poll plan meters when stale); that can take a few seconds. Add
   `--no-pull` (or `--no-scan`, `--no-poll`) when the answer may be a
@@ -72,6 +73,8 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Is the data fresh? Which machines report? | `tracti status`, `tracti machines` |
 | Which machine is free / busy? CPU, memory, GPU, temperatures, disk | `tracti compute [--machine NAME] [--history]` (peers as of their last pull: check `seen`) |
 | Prices in use | `tracti pricing` |
+| Which machines could this one pull from? Why can't it pull one? | `tracti peers` (tailnet nodes and `~/.ssh/config` hosts, each tried over SSH; a few seconds) or `tracti peers probe HOST` |
+| Add or remove a machine (ask first) | `tracti peers add HOST` (refuses one that does not check out) / `tracti peers rm HOST` |
 
 ## Notes
 

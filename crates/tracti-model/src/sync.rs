@@ -101,6 +101,12 @@ pub struct ExportRequest {
     /// Rows per table per batch (default [`DEFAULT_PAGE`]).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Only say who is answering: the exporter skips its scan and writes one
+    /// batch with no rows (its machine, version and protocol). Exporters
+    /// older than this field ignore it and export as usual; a prober reads
+    /// the first batch and hangs up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
 }
 
 /// Default rows per table in one batch.

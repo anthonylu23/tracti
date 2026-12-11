@@ -63,7 +63,9 @@ desktop app, agents through the CLI).
 - A machine that lists `[[peers]]` pulls their usage when it needs fresh
   data: before each CLI answer, and every 30 s in the TUI and desktop app
   (on a thread with its own connection, so a slow peer never blocks the
-  screen). Any machine can be the one you look from; nothing is relayed.
+  screen; it reads `[[peers]]` from the config file before each pass, so
+  edits apply without a restart). Any machine can be the one you look
+  from; nothing is relayed.
 - An offline peer keeps the data last pulled from it. Failures are recorded
   per peer (`tracti status`), and automatic pulls leave a failed peer alone
   for two minutes so a sleeping laptop does not slow every command.
@@ -121,6 +123,54 @@ connect timeout), writes one `ExportRequest` line to its stdin, and reads
 - `SYNC_PROTOCOL` (in `tracti-model/src/sync.rs`) must match on both ends;
   a mismatch fails with a message to install the same version. Bump it on
   any incompatible change to `SyncBatch`.
+- A request with `probe: true` asks only who answers: the exporter skips
+  its scan and writes one `SyncBatch` with no rows (its machine, version
+  and protocol), whatever protocol the request names. The field is left
+  out of ordinary pulls and is optional, so it needed no protocol bump:
+  exporters older than it ignore it and export as usual, and the prober
+  reads the first batch and hangs up.
+
+### Finding and checking peers
+
+`discover_peers`, `probe_peer`, `add_peer` and `remove_peer` act on the
+machine itself (`tracti-engine/src/peers/`), so they are `TractiApi`
+methods without an HTTP route: `HttpClient` answers them `Forbidden`.
+
+- **Candidates** come from the config's `[[peers]]` (read from disk each
+  time, not the engine's copy), `tailscale status --json` (each node's
+  MagicDNS name, OS, owner, tags, online, and whether it runs Tailscale
+  SSH) and the concrete `Host` aliases of `~/.ssh/config` and its
+  `Include`s, each resolved with `ssh -G`. They are merged by host name so
+  one machine is one candidate: an alias or `user@host` that names a node
+  is that node. Forges (`user git`, github.com, …), this machine, and
+  iOS/Android/tvOS nodes are dropped; shared, tagged and offline nodes only
+  with `all`.
+- **Probing** runs the pull's own SSH command (`peers/ssh.rs`, shared with
+  `tracti-sync`'s transport, which is why it lives in the engine) with a
+  `probe` request and a 10 s watchdog, every candidate in parallel. No
+  answer is classified from the exit code and SSH's stderr (`ProbeState`).
+  A destination that resolves to a node's MagicDNS name gets
+  `StrictHostKeyChecking=accept-new`: WireGuard already authenticates the
+  node, so trust on first use adds nothing to trust. An OS host name could
+  resolve on the LAN instead, so it does not count; a changed host key is
+  never accepted.
+- **Editing** goes through `toml_edit`, so comments and order survive; the
+  result must parse as a `Config` before it replaces the file (written to a
+  temporary file, then renamed). Removing a peer also deletes its row in
+  `peers` (cursor, last error): its pulled usage stays, and re-adding it
+  pulls from the start, which ingestion makes harmless.
+
+### Versions and releases (planned)
+
+Every batch, probes included, carries the exporter's tracti version
+(`MachineInfo.version`); `machines()` and probes report it. Today the
+only compatibility rule is the protocol number. There are no binary
+releases yet, so there is nothing to compare a version with. A release
+and update flow is planned (binary releases and a feed of the latest
+version); with it, probes and `tracti status` will compare each machine's
+version with the latest release and offer an upgrade when one falls
+behind, and protocol bumps can be rolled out across machines instead of
+breaking pulls until each one is rebuilt.
 
 Why pull over SSH: no daemon, no open port, any machine can be the one you
 look from. The cost: an offline peer shows its last-pulled data, and "live"
@@ -153,7 +203,8 @@ and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
 `tree`, `accounts`, `machines`, `projects`, `unresolved`, `meters`,
 `status`, `meter_history`, `forecast`, `resets`, `misc`, `efficiency`,
 `allocations` (`GET`/`PUT`/`DELETE`), `check`, `system`, and `GET /v1/events` (SSE,
-`UpdateEvent`).
+`UpdateEvent`). The peer methods are local only (see
+[Finding and checking peers](#finding-and-checking-peers)).
 
 `GET` and `DELETE` endpoints take their query type as a flat query string
 (lists as repeated keys: `group_by=project&group_by=model`); `PUT` takes

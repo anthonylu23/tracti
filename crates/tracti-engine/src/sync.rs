@@ -14,6 +14,26 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use tracti_model::DEFAULT_PAGE;
 
 impl Engine {
+    /// This machine, as it describes itself to pullers.
+    pub fn machine_info(&self) -> tracti_model::MachineInfo {
+        tracti_model::MachineInfo {
+            name: self.machine.clone(),
+            hostname: self.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
+            version: VERSION.to_string(),
+        }
+    }
+
+    /// The answer to a probe: who this machine is, with no rows.
+    pub fn hello_batch(&self) -> SyncBatch {
+        SyncBatch {
+            protocol: SYNC_PROTOCOL,
+            machine: self.machine_info(),
+            db_id: self.db_id.clone(),
+            ..Default::default()
+        }
+    }
+
     /// The next batch of this machine's own rows changed after `cursor` (at
     /// most `limit` per table), plus every allocation edit it knows of. `batch.upto` is the cursor for the next
     /// call; `batch.more` says whether it would return more rows.
@@ -47,12 +67,7 @@ impl Engine {
         };
         Ok(SyncBatch {
             protocol: SYNC_PROTOCOL,
-            machine: tracti_model::MachineInfo {
-                name: self.machine.clone(),
-                hostname: self.hostname.clone(),
-                os: std::env::consts::OS.to_string(),
-                version: VERSION.to_string(),
-            },
+            machine: self.machine_info(),
             db_id: self.db_id.clone(),
             reset: false,
             accounts: store.export_accounts(me)?,

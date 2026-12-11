@@ -87,4 +87,19 @@ impl TractiApi for SharedEngine {
     fn system(&self, q: &tracti_model::SystemQuery) -> ApiResult<Vec<tracti_model::MachineSystem>> {
         self.lock().system(q)
     }
+    fn discover_peers(
+        &self,
+        q: &tracti_model::DiscoverQuery,
+    ) -> ApiResult<Vec<tracti_model::PeerCandidate>> {
+        self.lock().discover_peers(q)
+    }
+    fn probe_peer(&self, p: &tracti_model::PeerInput) -> ApiResult<tracti_model::Probe> {
+        self.lock().probe_peer(p)
+    }
+    fn add_peer(&self, p: &tracti_model::PeerInput) -> ApiResult<tracti_model::PeerCandidate> {
+        self.lock().add_peer(p)
+    }
+    fn remove_peer(&self, k: &tracti_model::PeerKey) -> ApiResult<()> {
+        self.lock().remove_peer(k)
+    }
 }

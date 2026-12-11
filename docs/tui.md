@@ -15,6 +15,9 @@ every key and `q` quits.
 Data syncs on a timer (every 30 seconds), on `R` and when a peer brings
 rows. Every view is preloaded after each sync, so switching views shows
 its data at once and never syncs.
+Peers come from `[[peers]]` in the config file, read again before each
+pull, so peers added by hand or with `tracti peers add` are pulled without
+restarting the TUI ([multi-machine.md](multi-machine.md#adding-machines)).
 
 - **Overview** shows one card per account with a meter per plan window:
   the fill is the share used, then the percentage and the pace

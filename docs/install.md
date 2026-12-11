@@ -36,8 +36,11 @@ which read only what is new.
 - `tracti skill install` teaches your agents to answer usage questions with
   `tracti`, and `tracti hooks install` records who launched each session.
   See [agents.md](agents.md).
-- To see several machines from one, install `tracti` on each and list the
-  others as peers. See [multi-machine.md](multi-machine.md).
+- To see several machines from one, install `tracti` on each, then add the
+  others as peers: `tracti peers` lists the machines on your tailnet and in
+  `~/.ssh/config` and checks each one, `tracti peers add HOST` adds one, and
+  the desktop app does the same under Settings › Machines. See
+  [multi-machine.md](multi-machine.md).
 - Map directories that are not git repositories to projects, and set other
   options, in the config file. See [configuration.md](configuration.md).
 

@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 use tracti_model::{
-    AllocWindow, Allocation, AllocationInput, AllocationKey, Bucket, Dim, EfficiencyQuery, Limit,
-    NodeId, Provider, TractiApi, TreeNode, TreeNodeKind, UpdateEvent, UsageQuery, UsageRow,
+    AllocWindow, Allocation, AllocationInput, AllocationKey, Bucket, Dim, DiscoverQuery,
+    EfficiencyQuery, Limit, NodeId, PeerCandidate, PeerInput, PeerKey, Probe, Provider, TractiApi,
+    TreeNode, TreeNodeKind, UpdateEvent, UsageQuery, UsageRow,
 };
 use tracti_sync::background::SyncNow;
 use tracti_view::cache::Freshness;
@@ -253,6 +254,31 @@ pub struct AllocForm {
     pub saving: Option<u64>,
 }
 
+/// Settings › Machines: machines to pull from, found and checked when asked.
+#[derive(Clone, Default)]
+pub struct PeersForm {
+    /// What the last search found (`None`: not searched yet).
+    pub candidates: Option<Vec<PeerCandidate>>,
+    pub searching: bool,
+    /// Also tailnet nodes that are shared, tagged or offline.
+    pub all: bool,
+    /// A destination typed in by hand.
+    pub address: TextEdit,
+    pub checking: bool,
+    /// The last check of a typed destination.
+    pub checked: Option<(PeerInput, Probe)>,
+    pub error: Option<String>,
+    /// Adds and removes in flight: generation → destination.
+    pub edits: BTreeMap<u64, String>,
+}
+
+impl PeersForm {
+    /// An add or remove of `target` is in flight.
+    pub fn busy(&self, target: &str) -> bool {
+        self.edits.values().any(|t| t == target)
+    }
+}
+
 /// Explore: a filter path, grouped dimensions and an optional time bucket.
 #[derive(Debug)]
 pub struct Explore {
@@ -421,6 +447,7 @@ pub struct State {
 
     pub tree: TreeState,
     pub alloc: Option<AllocForm>,
+    pub peers: PeersForm,
     /// Sessions as a flat list instead of the tree.
     pub flat: bool,
     pub sessions: Option<Vec<tracti_model::Session>>,
@@ -491,6 +518,7 @@ impl State {
             chart_hover: None,
             tree: TreeState::default(),
             alloc: None,
+            peers: PeersForm::default(),
             flat: false,
             sessions: None,
             session_sel: None,
@@ -829,6 +857,12 @@ impl State {
             Ok(p) => p,
             Err(e) => {
                 self.fresh.forget(reply.slot);
+                if matches!(reply.slot, Slot::Peers | Slot::PeerProbe) {
+                    self.peers.searching &= reply.slot != Slot::Peers;
+                    self.peers.checking &= reply.slot != Slot::PeerProbe;
+                    self.peers.error = Some(e);
+                    return;
+                }
                 if reply.slot == Slot::Efficiency {
                     self.efficiency_error = Some(e);
                     self.efficiency = None;
@@ -879,11 +913,30 @@ impl State {
                 self.efficiency = Some(*e);
                 self.efficiency_error = None;
             }
-            Payload::AllocationSaved(_) | Payload::AllocationDeleted(_) | Payload::Scanned(_) => {}
+            Payload::Peers(list) => {
+                self.peers.searching = false;
+                self.peers.candidates = Some(list);
+            }
+            Payload::PeerProbe(checked) => {
+                self.peers.checking = false;
+                // Only if the field still says what was checked.
+                if self.peers.address.text.trim() == checked.0.ssh {
+                    self.peers.checked = Some(*checked);
+                }
+            }
+            Payload::AllocationSaved(_)
+            | Payload::AllocationDeleted(_)
+            | Payload::PeerAdded(_)
+            | Payload::PeerRemoved(_)
+            | Payload::Scanned(_) => {}
         }
     }
 
     fn apply_edit(&mut self, generation: u64, result: Result<Payload, String>) {
+        if self.peers.edits.remove(&generation).is_some() {
+            self.apply_peer_edit(result);
+            return;
+        }
         let ours = self
             .alloc
             .as_ref()
@@ -915,6 +968,139 @@ impl State {
         self.fresh.forget(Slot::Alerts);
         self.fresh.forget(Slot::Tree);
         self.load();
+    }
+
+    /// A peer was added or removed: the config changed, and the pull loop
+    /// reads it again on its next pass, which an add runs now.
+    fn apply_peer_edit(&mut self, result: Result<Payload, String>) {
+        let added = match result {
+            Ok(Payload::PeerAdded(c)) => {
+                self.info(format!("Added {}: pulling its usage now", c.label));
+                self.set_configured(&c.target, true);
+                if self.peers.address.text.trim() == c.target {
+                    self.peers.address = TextEdit::default();
+                    self.peers.checked = None;
+                }
+                true
+            }
+            Ok(Payload::PeerRemoved(k)) => {
+                self.info(format!(
+                    "Removed {}; its usage so far stays",
+                    self.peer_name(&k.ssh)
+                ));
+                self.set_configured(&k.ssh, false);
+                false
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.peers.error = Some(e.clone());
+                self.error(e);
+                return;
+            }
+        };
+        self.peers.error = None;
+        for slot in [Slot::Header, Slot::Machines, Slot::Compute] {
+            self.fresh.forget(slot);
+        }
+        if added && self.sync.is_some() {
+            self.sync_now();
+        } else {
+            self.load();
+        }
+    }
+
+    fn set_configured(&mut self, target: &str, configured: bool) {
+        for c in self.peers.candidates.iter_mut().flatten() {
+            if c.target == target {
+                c.configured = configured;
+            }
+        }
+    }
+
+    /// The machine name a peer reported, else its destination.
+    pub fn peer_name(&self, ssh: &str) -> String {
+        self.header
+            .as_ref()
+            .and_then(|h| h.status.peers.iter().find(|p| p.peer == ssh))
+            .and_then(|p| p.machine.clone())
+            .unwrap_or_else(|| ssh.to_string())
+    }
+
+    /// Showing another machine's `tracti serve`: peers are its own business.
+    pub fn is_remote(&self) -> bool {
+        self.header
+            .as_ref()
+            .is_some_and(|h| h.status.source == tracti_model::DataSource::Server)
+    }
+
+    /// Look for machines (configured, tailnet, `~/.ssh/config`) and check
+    /// each over SSH.
+    pub fn find_peers(&mut self) {
+        if self.is_remote() || self.peers.searching {
+            return;
+        }
+        self.peers.searching = true;
+        self.peers.error = None;
+        let job = self.job(Job::DiscoverPeers(DiscoverQuery {
+            probe: true,
+            all: self.peers.all,
+        }));
+        self.send(Request::jobs(vec![job]));
+    }
+
+    pub fn toggle_all_peers(&mut self) {
+        self.peers.all = !self.peers.all;
+        if self.peers.candidates.is_some() {
+            self.find_peers();
+        }
+    }
+
+    /// Check the destination typed in.
+    pub fn check_address(&mut self) {
+        let ssh = self.peers.address.text.trim().to_string();
+        if ssh.is_empty() || self.is_remote() {
+            return;
+        }
+        self.peers.checking = true;
+        self.peers.checked = None;
+        self.peers.error = None;
+        let job = self.job(Job::ProbePeer(PeerInput { ssh, command: None }));
+        self.send(Request::jobs(vec![job]));
+    }
+
+    /// Put a candidate's destination in the field, to change its user.
+    pub fn edit_address(&mut self, target: &str) {
+        let mut edit = TextEdit::default();
+        edit.text = target.to_string();
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        self.peers.address = edit;
+        self.peers.checked = None;
+    }
+
+    pub fn add_address(&mut self) {
+        let ssh = self.peers.address.text.trim().to_string();
+        if !ssh.is_empty() {
+            self.add_peer(ssh);
+        }
+    }
+
+    pub fn add_peer(&mut self, ssh: String) {
+        self.peer_edit(ssh.clone(), Job::AddPeer(PeerInput { ssh, command: None }));
+    }
+
+    pub fn remove_peer(&mut self, ssh: String) {
+        self.peer_edit(ssh.clone(), Job::RemovePeer(PeerKey { ssh }));
+    }
+
+    fn peer_edit(&mut self, target: String, job: Job) {
+        if self.is_remote() || self.peers.busy(&target) {
+            return;
+        }
+        self.generation += 1;
+        let g = self.generation;
+        self.peers.edits.insert(g, target);
+        self.send(Request::jobs(vec![(g, job)]));
     }
 
     // ------------------------------------------------------------ sessions

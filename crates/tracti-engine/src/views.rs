@@ -2,14 +2,16 @@
 //! projects and accounts.
 
 use crate::Engine;
+use crate::peers::peer_config;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracti_model::api::{ApiResult, RangeQuery};
 use tracti_model::{
     Account, Allocation, AllocationInput, AllocationKey, ApiError, CheckQuery, CheckResult, Cost,
-    EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MachineSystem, MeterHistoryQuery,
-    MeterSeries, MeterWindow, MiscEstimate, MiscQuery, NodeId, PlanShare, Project, ProjectSummary,
-    Provider, Session, SessionKind, SessionQuery, Status, SystemQuery, TokenCounts, TractiApi,
-    TreeNode, TreeNodeKind, TreeQuery, UnresolvedDir, UsageQuery, UsageTable, WindowForecast,
+    DiscoverQuery, EfficiencyQuery, EfficiencyTable, ForecastQuery, Machine, MachineSystem,
+    MeterHistoryQuery, MeterSeries, MeterWindow, MiscEstimate, MiscQuery, NodeId, PeerCandidate,
+    PeerInput, PeerKey, PlanShare, Probe, Project, ProjectSummary, Provider, Session, SessionKind,
+    SessionQuery, Status, SystemQuery, TokenCounts, TractiApi, TreeNode, TreeNodeKind, TreeQuery,
+    UnresolvedDir, UsageQuery, UsageTable, WindowForecast,
 };
 use tracti_store::usage::{SessionTotals, UNASSIGNED};
 
@@ -614,5 +616,52 @@ impl TractiApi for Engine {
         }
         out.extend(samples);
         Ok(out)
+    }
+
+    fn discover_peers(&self, q: &DiscoverQuery) -> ApiResult<Vec<PeerCandidate>> {
+        let found = self.peers_found(None)?;
+        let program = crate::peers::ssh::ssh_program();
+        Ok(crate::peers::discover(
+            &found,
+            q,
+            &program,
+            crate::peers::probe::PROBE_TIMEOUT,
+        ))
+    }
+
+    fn probe_peer(&self, p: &PeerInput) -> ApiResult<Probe> {
+        let peer = peer_config(p)?;
+        let found = self.peers_found(Some(&peer.ssh))?;
+        let program = crate::peers::ssh::ssh_program();
+        Ok(crate::peers::probe_one(
+            &found,
+            &peer,
+            &program,
+            crate::peers::probe::PROBE_TIMEOUT,
+        ))
+    }
+
+    fn add_peer(&self, p: &PeerInput) -> ApiResult<PeerCandidate> {
+        let peer = peer_config(p)?;
+        crate::peers::config_edit::add_peer(self.config_file()?, &peer)?;
+        Ok(PeerCandidate {
+            label: peer.ssh.clone(),
+            target: peer.ssh,
+            sources: vec![tracti_model::CandidateSource::Configured],
+            configured: true,
+            command: peer.command,
+            tailnet: None,
+            probe: None,
+        })
+    }
+
+    fn remove_peer(&self, k: &PeerKey) -> ApiResult<()> {
+        crate::peers::config_edit::remove_peer(self.config_file()?, k.ssh.trim())?;
+        // What was pulled from it stays; its position goes, so adding it
+        // again pulls from the start (ingestion never double counts).
+        self.store
+            .delete_peer_state(k.ssh.trim())
+            .map_err(internal)?;
+        Ok(())
     }
 }

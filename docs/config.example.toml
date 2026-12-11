@@ -40,6 +40,8 @@ session_titles = true
 
 # Machines to pull usage from, over SSH (`tracti sync export` runs there).
 # Read commands and the TUI pull before showing data; see docs/multi-machine.md.
+# `tracti peers add HOST` (or the desktop app's Settings › Machines) adds
+# these for you, keeping the rest of this file as it is.
 # [[peers]]
 # ssh = "you@desktop"                    # any ssh destination or ~/.ssh/config host
 #

@@ -1060,6 +1060,21 @@ impl TractiApi for Fake {
             },
         ])
     }
+    fn discover_peers(
+        &self,
+        _q: &tracti_model::DiscoverQuery,
+    ) -> ApiResult<Vec<tracti_model::PeerCandidate>> {
+        Ok(Vec::new())
+    }
+    fn probe_peer(&self, _p: &tracti_model::PeerInput) -> ApiResult<tracti_model::Probe> {
+        Err(ApiError::not_found("no such peer"))
+    }
+    fn add_peer(&self, _p: &tracti_model::PeerInput) -> ApiResult<tracti_model::PeerCandidate> {
+        Err(ApiError::forbidden("read-only fake"))
+    }
+    fn remove_peer(&self, _k: &tracti_model::PeerKey) -> ApiResult<()> {
+        Err(ApiError::forbidden("read-only fake"))
+    }
 }
 
 // ------------------------------------------------------------ helpers
