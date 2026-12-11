@@ -50,7 +50,9 @@ Check [GitHub Releases](https://github.com/anthonylu23/tracti/releases)
 for Linux and macOS downloads. To build from source you need Rust 1.90 or
 newer and a C compiler. See [installation and upgrades](docs/install.md).
 
-The TUI and desktop app check for a newer stable release on launch.
+The TUI and desktop app check for stable releases at launch, every six
+hours and after sleep. Desktop **Settings → Updates** lets you check now
+or opt into automatic desktop updates on the next launch.
 Press `U` in the TUI when an update appears, or click **Update available**
 in the desktop sidebar. Set `TRACTI_NO_UPDATE_CHECK=1` to opt out.
 

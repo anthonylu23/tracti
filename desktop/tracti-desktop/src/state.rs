@@ -417,8 +417,7 @@ pub struct State {
     pub replies: Option<Receiver<Reply>>,
     pub events: Option<Receiver<UpdateEvent>>,
     pub events_live: bool,
-    pub update_check: Option<Receiver<tracti_model::Release>>,
-    pub update: Option<tracti_model::Release>,
+    pub updates: crate::updates::Updates,
     pub can_rescan: bool,
     /// A headless run: no worker; requests are answered synchronously.
     pub headless: bool,
@@ -502,8 +501,7 @@ impl State {
             replies: None,
             events: None,
             events_live: false,
-            update_check: None,
-            update: None,
+            updates: crate::updates::Updates::default(),
             can_rescan,
             headless: false,
             generation: 0,
@@ -1365,6 +1363,24 @@ impl State {
         self.save_settings();
     }
 
+    pub fn toggle_auto_update(&mut self) {
+        let on = !self.settings.auto_update;
+        if on && !self.updates.supported() {
+            return;
+        }
+        self.settings.auto_update = on;
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.settings.save(path)
+        {
+            self.error(format!("can't save settings: {e:#}"));
+            if on {
+                self.settings.auto_update = false;
+                return;
+            }
+        }
+        self.updates.set_auto(on);
+    }
+
     pub fn set_refresh_secs(&mut self, secs: u64) {
         self.settings.refresh_secs = secs;
         self.save_settings();
@@ -1468,11 +1484,7 @@ impl State {
     /// Drain replies and events, and refresh on a timer. Called at the
     /// start of every frame; true when anything changed.
     pub fn poll(&mut self, t: f64) -> bool {
-        let mut changed = false;
-        if let Some(release) = tracti_view::updates::poll(&mut self.update_check) {
-            self.update = Some(release);
-            changed = true;
-        }
+        let mut changed = self.updates.poll(self.settings.auto_update);
         let replies: Vec<Reply> = self
             .replies
             .as_ref()

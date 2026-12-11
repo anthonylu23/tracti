@@ -64,7 +64,9 @@ Misc (plan use not in local logs) is an estimate: muted, with a light
 
 **Update notice.** A newer release adds `U update` and its tag to the
 header. Only pressing `U` opens the details. The desktop uses a sidebar
-button above the machine summary, visible across views.
+button above the machine summary, visible across views. After an automatic
+installation, this becomes a relaunch notice. Settings shows the installed
+version, check status, manual check button and auto-update preference.
 
 **Section label.** `PLANS  aside`: uppercase label, optional muted aside on
 the same line. Entity headings (a session, a project) use **title**

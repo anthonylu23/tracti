@@ -36,16 +36,22 @@ reach the database.
 
 ## Update checks
 
-The TUI and desktop app make one background request to
-`https://api.github.com/repos/anthonylu23/tracti/releases/latest` on launch,
-including in remote mode. GitHub sees the requesting IP address and a
-`tracti` user agent. The request includes no credentials, installed
+The TUI and desktop app request
+`https://api.github.com/repos/anthonylu23/tracti/releases/latest` at launch,
+every six hours and after sleep, including in remote mode. Desktop Settings
+also offers an on-demand check. GitHub sees the requesting IP address and
+a `tracti` user agent. The request includes no credentials, installed
 version, machine name or usage data. Version comparison happens locally.
-Offline or failed checks stay silent. Other commands and headless desktop
-runs skip the check.
+Other commands and headless desktop runs skip checks.
 
-Set `TRACTI_NO_UPDATE_CHECK=1` to skip only this request. Passing
-`--no-poll` skips both the check and automatic plan-usage polls.
+With desktop auto-update enabled, Tracti also requests the selected
+release's checksum file and desktop archive from GitHub and its download
+service. The archive name identifies the release, OS and CPU architecture.
+This preference defaults to off and is stored locally in `desktop.toml`.
+
+Set `TRACTI_NO_UPDATE_CHECK=1` to disable release checks and downloads,
+including manual checks. Passing `--no-poll` also disables automatic
+plan-usage polls.
 
 ## Plan-usage polling
 

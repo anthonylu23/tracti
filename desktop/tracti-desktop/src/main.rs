@@ -11,10 +11,12 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod install;
 mod settings;
 mod state;
 mod theme;
 mod ui;
+mod updates;
 
 #[cfg(test)]
 mod tests;
@@ -63,7 +65,8 @@ fn init() -> State {
         s.headless = true;
         s.can_rescan = false;
     } else if let Some(api) = s.api.clone() {
-        s.update_check = tracti_view::updates::check(api, env!("CARGO_PKG_VERSION"), boot.no_poll);
+        let checks = tracti_view::updates::check(api, env!("CARGO_PKG_VERSION"), boot.no_poll);
+        s.updates.init(checks, s.settings_path.is_some());
     }
     s
 }
@@ -276,7 +279,7 @@ fn scene_settings(s: &mut State) {
 }
 fn scene_update(s: &mut State) {
     scene_overview(s);
-    s.update = Some(tracti_model::Release {
+    s.updates.available = Some(tracti_model::Release {
         tag: "v0.2.0".into(),
     });
 }

@@ -96,7 +96,10 @@ synthetic logs (`src/tests.rs`).
 
 The `compute` scene shows the resource cards and `machines` shows sync status,
 usage and accounts. The `update` scene shows a synthetic newer release in the sidebar.
-Interactive runs pick up the one-shot check on the regular UI tick.
+Interactive runs poll the [shared release checker](architecture.md#versions-and-releases)
+on the regular UI tick. Settings persists `auto_update` in `desktop.toml`.
+The desktop download worker stages a verified package, and only the UI
+can commit it while the switch is still enabled.
 Headless runs never fetch release metadata.
 
 ## Updating Rune

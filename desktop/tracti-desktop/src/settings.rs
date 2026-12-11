@@ -69,6 +69,7 @@ pub struct Settings {
     pub range: String,
     /// Rescan and reload this often, in seconds; 0 turns the timer off.
     pub refresh_secs: u64,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +78,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             range: Range::Week.label().into(),
             refresh_secs: 60,
+            auto_update: false,
         }
     }
 }
@@ -128,6 +130,7 @@ mod tests {
             appearance: Appearance::Dark,
             range: "30d".into(),
             refresh_secs: 300,
+            auto_update: true,
         };
         s.save(&path).expect("save");
         assert_eq!(Settings::load(&path), s);
@@ -136,5 +139,6 @@ mod tests {
         let partial = Settings::load(&path);
         assert_eq!(partial.appearance, Appearance::Light);
         assert_eq!(partial.refresh_secs, 60);
+        assert!(!partial.auto_update);
     }
 }

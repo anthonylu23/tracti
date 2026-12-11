@@ -652,6 +652,7 @@ pub struct App {
     pub show_help: bool,
     pub update: Option<tracti_model::Release>,
     pub show_update: bool,
+    dismissed_update: Option<tracti_model::Release>,
     pub quit: bool,
     /// A live update stream was attached (peer pulls, or `tracti serve` events).
     pub has_events: bool,
@@ -712,6 +713,7 @@ impl App {
             show_help: false,
             update: None,
             show_update: false,
+            dismissed_update: None,
             quit: false,
             has_events,
             events_live: has_events,
@@ -1322,6 +1324,11 @@ impl App {
         Vec::new()
     }
 
+    pub(crate) fn set_update(&mut self, release: Option<tracti_model::Release>) {
+        self.update = release.filter(|r| Some(r) != self.dismissed_update.as_ref());
+        self.show_update &= self.update.is_some();
+    }
+
     /// Handle one key press.
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Request> {
         if key.kind == KeyEventKind::Release {
@@ -1337,7 +1344,7 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => self.quit = true,
                 KeyCode::Char('d') => {
-                    self.update = None;
+                    self.dismissed_update = self.update.take();
                     self.show_update = false;
                 }
                 KeyCode::Esc | KeyCode::Char('U') => self.show_update = false,

@@ -89,11 +89,22 @@ See [desktop.md](desktop.md) for using it.
 
 ## Upgrade
 
-The TUI and desktop app check GitHub once at startup. When a newer stable
-release exists, press `U` in the TUI or select **Update available** in the
-desktop sidebar. You choose when to install it. For downloaded builds,
-quit the app, verify the new archive and replace the old binary or bundle
-at the same path. Restart to use the new version.
+The TUI and desktop app check GitHub on launch, every six hours and after
+sleep. Press `U` in the TUI or select **Update available** in the desktop
+sidebar for the release link. You can also check now in desktop Settings.
+
+**Settings → Updates → Auto-update** is optional. It replaces the local
+desktop app when a newer stable release is available. Use the standard
+`tracti-desktop` executable on Linux x86-64 (glibc) or `tracti.app` on
+Apple silicon. Install it outside the Cargo build tree in a directory
+you can write to, such as `~/.local/bin` or `~/Applications`. The updater
+verifies the package against the release's `SHA256SUMS` before replacing
+the app. Relaunch when ready. If an update fails, Settings shows the
+error and you can retry with **Check for Updates**.
+
+For manual upgrades, quit the app, verify the new archive and replace
+the old binary or bundle at the same path. Restart to use the new version.
+The CLI (including the TUI) always uses manual upgrades.
 
 For a source checkout, update your branch and reinstall the CLI.
 The TUI also shows a Cargo command for the specific release tag.

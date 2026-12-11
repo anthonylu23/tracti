@@ -154,7 +154,24 @@ fn sidebar(s: &State, c: Ctx, height: f32) -> El {
         nav = nav.child(nav_row(s, p, v, tab_height));
     }
     let mut bottom = col().gap(8.0);
-    if let Some(release) = &s.update {
+    if let Some(release) = &s.updates.installed {
+        bottom = bottom.child(
+            col()
+                .key("update-ready")
+                .px(20.0)
+                .gap(3.0)
+                .child(
+                    text(format!("{} installed", release.tag))
+                        .font(theme::STRONG)
+                        .color(p.text),
+                )
+                .child(
+                    text("Relaunch to finish")
+                        .font(theme::LABEL)
+                        .color(p.accent),
+                ),
+        );
+    } else if let Some(release) = &s.updates.available {
         bottom = bottom.child(update_button(release, p).key("update"));
     }
     col()

@@ -53,7 +53,7 @@ desktop app pick up added and removed peers on their next pull;
 `tracti serve` must be restarted.
 
 Probes record each peer's tracti version. Only the sync protocol has to
-match. The [startup update check](privacy.md#update-checks) compares the
+match. The [update check](privacy.md#update-checks) compares the
 running client with the latest release. Upgrade each peer separately.
 
 ## Peers

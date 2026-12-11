@@ -12,6 +12,13 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2 = "1.1.11"
+rustix = { version = "1.1.6", features = ["fs"] }
+semver = "1.0.28"
+sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"
+ureq = "3.6.0"
 anyhow = "1.0.105"
 chrono = "0.4.45"
 rune = { workspace = true }
@@ -28,5 +35,4 @@ tracti-view = { path = "../../crates/tracti-view" }
 tooling = ["rune/tooling"]
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tracti-collect = { path = "../../crates/tracti-collect" }

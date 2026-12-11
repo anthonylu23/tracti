@@ -165,9 +165,23 @@ methods without an HTTP route: `HttpClient` answers them `Forbidden`.
 
 `TractiApi::available_update` checks the running client's version, including
 in remote mode. Both implementations call `tracti-release` locally.
-`tracti-view::updates` runs it once on a separate thread without locking
-the engine. Only a newer stable tag reaches the UI. The download link
-uses the compiled repository URL. UI refreshes never repeat the request.
+`tracti-view::updates` runs one lookup at a time outside the data worker.
+Both UIs request a check on launch, every six hours, and after a gap of
+at least 30 seconds between UI ticks (a wake heuristic that also catches
+a suspended process). A desktop manual check shares an in-flight request.
+Usage refreshes never trigger a check. Failures leave existing notices
+intact. The TUI remembers which tag was dismissed for the session.
+
+Desktop installation is a local preference and filesystem operation.
+Only the app that opted in can replace itself. The download worker uses
+the compiled repository URL, a stable version and a fixed platform name.
+It verifies SHA-256 against the published manifest, stages only expected
+files under a temporary sibling directory and checks the macOS signature.
+The UI rechecks consent before exchanging the staged package and original
+atomically. If the original executable has changed, installation stops.
+The running process keeps its existing code until the user relaunches.
+The manifest and packages come from the same release, so verification
+relies on GitHub and the release publisher.
 
 To cut a stable release, set the workspace versions in `Cargo.toml` and
 `desktop/Cargo.toml` together, adjust incompatible path dependency versions,
@@ -179,7 +193,7 @@ generated notes. The macOS bundle uses the existing ad hoc signature.
 
 Every sync batch, probes included, carries `MachineInfo.version`.
 `machines()` and probes report it. Only the sync protocol number determines
-compatibility. Startup checks leave peers alone.
+compatibility. Release checks leave peers alone.
 
 Why pull over SSH: no daemon, no open port, any machine can be the one you
 look from. The cost: an offline peer shows its last-pulled data, and "live"

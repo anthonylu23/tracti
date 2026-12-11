@@ -3398,7 +3398,15 @@ fn update_is_non_modal_until_requested_and_can_be_dismissed() {
     ch(&mut app, &fake, 'U');
     ch(&mut app, &fake, 'd');
     assert!(app.update.is_none());
+    app.set_update(fake.available_update("0.1.0").unwrap());
     assert!(!render(&mut app, 80, 24).contains("U update"));
+    app.set_update(Some(tracti_model::Release {
+        tag: "v2.0.1".into(),
+    }));
+    assert_has(&render(&mut app, 80, 24), "U update v2.0.1");
+    ch(&mut app, &fake, 'U');
+    app.set_update(None);
+    assert!(!app.show_update);
 }
 
 #[test]

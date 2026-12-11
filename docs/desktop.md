@@ -10,10 +10,22 @@ applies to usage reports and is hidden on Compute Usage.
 
 [install.md](install.md#the-desktop-app-optional) covers building it.
 
-When a newer stable version is available, **Update available** appears
-above the machine name in the sidebar. Click it to open the release notes
-and downloads on GitHub. The app [checks once on launch](privacy.md#update-checks)
-and leaves [installation](install.md#upgrade) to you.
+## Updates
+
+The app [checks GitHub](privacy.md#update-checks) on launch, every six
+hours and after waking. **Settings → Updates → Check for Updates** runs
+the same check on demand. **Refresh** still syncs usage only. When a newer
+stable version is available, click **Update available** in the sidebar to
+open the release notes and downloads.
+
+**Auto-update** is off by default. Turn it on in **Settings → Updates**
+to check immediately and install new desktop releases in the background.
+When the sidebar says the update is installed, quit and reopen Tracti
+whenever convenient. Turning the switch off before installation cancels
+the pending replacement. After installation it affects future updates.
+
+Only this desktop copy changes. The CLI, TUI and other machines are
+upgraded separately. See [upgrade requirements](install.md#upgrade).
 
 ## Running it
 
@@ -52,6 +64,7 @@ Changes apply at once and are saved to `desktop.toml` beside
 - **Open on**: the range a new window shows.
 - **Launch at login** (macOS, from an installed tracti.app).
 - **Refresh automatically**: off, 30 s, 1 min (the default) or 5 min.
+- **[Auto-update](#updates)** installs desktop releases and defaults to off.
 
 The **Machines** group lists the machines this one pulls from, each with
 its last pull and a Remove button (what was pulled from it stays). **Find

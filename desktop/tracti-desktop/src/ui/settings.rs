@@ -82,8 +82,45 @@ pub fn view(s: &State, c: Ctx) -> El {
     groups = groups
         .child(group(p, "General", general))
         .child(group(p, "Sync", sync))
+        .child(group(p, "Updates", update_rows(s, p)))
         .child(group(p, "Machines", machine_rows(s, p)));
     groups.child(group(p, "Data", data_rows(s, p)))
+}
+
+fn update_rows(s: &State, p: Paint) -> Vec<El> {
+    let updates = &s.updates;
+    let check = if updates.checks.is_some() && !updates.busy() {
+        button(p, "check-updates", "Check for Updates", |s| {
+            s.updates.request()
+        })
+    } else {
+        el()
+    };
+    let auto = if updates.supported() || s.settings.auto_update {
+        switch(
+            p,
+            "set-auto-update",
+            "Auto-update",
+            s.settings.auto_update,
+            State::toggle_auto_update,
+        )
+    } else {
+        value(p, "Off")
+    };
+    vec![
+        two_line(
+            p,
+            concat!("Tracti ", env!("CARGO_PKG_VERSION")),
+            &updates.status(),
+            if updates.failure.is_some() {
+                p.warn
+            } else {
+                p.muted
+            },
+            check,
+        ),
+        two_line(p, "Auto-update", updates.auto_detail(), p.muted, auto),
+    ]
 }
 
 /// The machines this one pulls from, and finding more: on the tailnet, in

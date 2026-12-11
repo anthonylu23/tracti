@@ -29,8 +29,8 @@ use tracti_model::{TractiApi, UpdateEvent};
 pub use tracti_view::RefreshHook;
 
 pub struct TuiOptions {
-    /// One-shot startup check, separate from usage refreshes.
-    pub update_check: Option<Receiver<tracti_model::Release>>,
+    /// Release checks, separate from usage refreshes.
+    pub update_check: Option<tracti_view::updates::Checks>,
     /// How often to rescan (local) or reload (remote). With live events
     /// these and the events are the only syncs; navigation never syncs.
     pub refresh: Duration,
@@ -148,7 +148,7 @@ fn event_loop<B: Backend>(
     rep_rx: &Receiver<worker::Reply>,
     mut events: Option<Receiver<UpdateEvent>>,
     refresh_every: Duration,
-    mut update_check: Option<Receiver<tracti_model::Release>>,
+    mut update_check: Option<tracti_view::updates::Checks>,
 ) -> anyhow::Result<()>
 where
     B::Error: Send + Sync + 'static,
@@ -192,8 +192,8 @@ where
             return Ok(());
         }
 
-        if let Some(release) = tracti_view::updates::poll(&mut update_check) {
-            app.update = Some(release);
+        if let Some(Ok(release)) = update_check.as_mut().and_then(|checks| checks.poll()) {
+            app.set_update(release);
             dirty = true;
         }
 

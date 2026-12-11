@@ -30,7 +30,7 @@ pub struct Cli {
     /// Do not pull from peers before answering (show what was pulled last).
     #[arg(long, global = true)]
     pub no_pull: bool,
-    /// Skip plan-usage polls and the TUI's startup update check.
+    /// Skip plan-usage polls and the TUI's release checks.
     #[arg(long, global = true)]
     pub no_poll: bool,
     /// Machine name to record usage under (default: config, else the Tailscale name, else hostname).

@@ -462,21 +462,26 @@ fn overview_panels_reflow_with_the_window() {
 }
 
 #[test]
-fn update_appears_once_and_stays_visible_across_views() {
+fn update_appears_after_manual_check_and_stays_visible_across_views() {
     let (_dir, s) = state();
     let mut rt = runtime(s);
     assert!(rt.find("update-available").is_none());
-    let (tx, rx) = std::sync::mpsc::channel();
-    rt.state.update_check = Some(rx);
-    tx.send(tracti_model::Release {
-        tag: "v0.2.0".into(),
-    })
-    .unwrap();
-    rt.update(|s, _| {
-        assert!(s.poll(0.0));
-        assert!(s.update_check.is_none());
-    });
-    rt.frame(0.1);
+    click(&mut rt, "nav-settings");
+    assert!(rt.find("check-updates").is_none(), "headless by default");
+    let first = std::sync::atomic::AtomicBool::new(true);
+    rt.state.updates.checks = Some(tracti_view::updates::Checks::start(move || {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            Ok(None)
+        } else {
+            Ok(Some(tracti_model::Release {
+                tag: "v0.2.0".into(),
+            }))
+        }
+    }));
+    finish_check(&mut rt);
+    assert_eq!(rt.state.updates.status(), "Up to date");
+    click(&mut rt, "check-updates");
+    finish_check(&mut rt);
     assert!(rt.find("update-available").is_some());
     // All eight tabs, the update and Settings fit below the macOS titlebar.
     rt.set_viewport((720.0, 480.0), 1.0);
@@ -498,4 +503,33 @@ fn update_appears_once_and_stays_visible_across_views() {
         rt.take_url_requests(),
         ["https://github.com/anthonylu23/tracti/releases/tag/v0.2.0"]
     );
+}
+
+fn finish_check(rt: &mut Runtime<State>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    rt.update(|s, _| {
+        while s.updates.busy() {
+            s.poll(0.0);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    });
+    rt.frame(0.1);
+}
+
+#[test]
+fn automatic_updates_require_consent_and_can_be_turned_off() {
+    let (dir, mut s) = state();
+    let path = dir.path().join("desktop.toml");
+    s.settings_path = Some(path.clone());
+    s.view = View::Settings;
+    s.updates = crate::updates::Updates::fixture(dir.path());
+    let mut rt = runtime(s);
+    finish_check(&mut rt);
+    assert!(!rt.state.settings.auto_update);
+    click(&mut rt, "set-auto-update");
+    finish_check(&mut rt);
+    assert!(crate::settings::Settings::load(&path).auto_update);
+    click(&mut rt, "set-auto-update");
+    assert!(!crate::settings::Settings::load(&path).auto_update);
 }
