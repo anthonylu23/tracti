@@ -23,6 +23,7 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing = "0.1.44"
 tracti-collect = { version = "0.1.0", path = "../tracti-collect" }
+tracti-release = { version = "0.1.0", path = "../tracti-release" }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
 tracti-store = { version = "0.1.0", path = "../tracti-store" }
 

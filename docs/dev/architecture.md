@@ -82,6 +82,7 @@ desktop app, agents through the CLI).
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
+| `tracti-release` | GitHub release lookup and version comparison for both API implementations. |
 | `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
 | `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
@@ -160,17 +161,25 @@ methods without an HTTP route: `HttpClient` answers them `Forbidden`.
   `peers` (cursor, last error): its pulled usage stays, and re-adding it
   pulls from the start, which ingestion makes harmless.
 
-### Versions and releases (planned)
+### Versions and releases
 
-Every batch, probes included, carries the exporter's tracti version
-(`MachineInfo.version`); `machines()` and probes report it. Today the
-only compatibility rule is the protocol number. There are no binary
-releases yet, so there is nothing to compare a version with. A release
-and update flow is planned (binary releases and a feed of the latest
-version); with it, probes and `tracti status` will compare each machine's
-version with the latest release and offer an upgrade when one falls
-behind, and protocol bumps can be rolled out across machines instead of
-breaking pulls until each one is rebuilt.
+`TractiApi::available_update` checks the running client's version, including
+in remote mode. Both implementations call `tracti-release` locally.
+`tracti-view::updates` runs it once on a separate thread without locking
+the engine. Only a newer stable tag reaches the UI. The download link
+uses the compiled repository URL. UI refreshes never repeat the request.
+
+To cut a stable release, set the workspace versions in `Cargo.toml` and
+`desktop/Cargo.toml` together, adjust incompatible path dependency versions,
+regenerate both lockfiles and run CI on the commit. Push a matching
+`vMAJOR.MINOR.PATCH` tag. The [release workflow](../../.github/workflows/release.yml)
+checks both versions, builds native Linux and macOS archives for the CLI
+and desktop, and publishes them together with SHA-256 checksums and
+generated notes. The macOS bundle uses the existing ad hoc signature.
+
+Every sync batch, probes included, carries `MachineInfo.version`.
+`machines()` and probes report it. Only the sync protocol number determines
+compatibility. Startup checks leave peers alone.
 
 Why pull over SSH: no daemon, no open port, any machine can be the one you
 look from. The cost: an offline peer shows its last-pulled data, and "live"
@@ -203,7 +212,7 @@ and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
 `tree`, `accounts`, `machines`, `projects`, `unresolved`, `meters`,
 `status`, `meter_history`, `forecast`, `resets`, `misc`, `efficiency`,
 `allocations` (`GET`/`PUT`/`DELETE`), `check`, `system`, and `GET /v1/events` (SSE,
-`UpdateEvent`). The peer methods are local only (see
+`UpdateEvent`). Release checks and peer methods are local only (see
 [Finding and checking peers](#finding-and-checking-peers)).
 
 `GET` and `DELETE` endpoints take their query type as a flat query string

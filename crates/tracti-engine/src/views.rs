@@ -160,6 +160,10 @@ impl Engine {
 }
 
 impl TractiApi for Engine {
+    fn available_update(&self, current: &str) -> ApiResult<Option<tracti_model::Release>> {
+        tracti_release::available_update(current)
+    }
+
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         validate_filter(&q.filter)?;
         self.store.usage(q).map_err(internal)

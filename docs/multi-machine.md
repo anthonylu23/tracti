@@ -52,10 +52,9 @@ pulls it from the start, and nothing is counted twice. The TUI and the
 desktop app pick up added and removed peers on their next pull;
 `tracti serve` must be restarted.
 
-Probes record each peer's tracti version. Today only the sync protocol has
-to match. A release and update flow is planned, and with it probes and
-`tracti status` will compare versions with the latest release and offer an
-upgrade when a machine falls behind.
+Probes record each peer's tracti version. Only the sync protocol has to
+match. The [startup update check](privacy.md#update-checks) compares the
+running client with the latest release. Upgrade each peer separately.
 
 ## Peers
 

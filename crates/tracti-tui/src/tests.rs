@@ -405,6 +405,12 @@ fn add(r: &mut UsageRow, e: &Ev) {
 }
 
 impl TractiApi for Fake {
+    fn available_update(&self, _: &str) -> ApiResult<Option<tracti_model::Release>> {
+        Ok(Some(tracti_model::Release {
+            tag: "v2.0.0".into(),
+        }))
+    }
+
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         let mut groups: BTreeMap<GroupKey, UsageRow> = BTreeMap::new();
         let mut sessions: BTreeMap<GroupKey, BTreeSet<&str>> = BTreeMap::new();
@@ -3344,4 +3350,44 @@ fn control_labels_line_up() {
     let group = col(&render(&mut app, 100, 30), "GROUP");
     assert_eq!(view, by);
     assert_eq!(by, group);
+}
+
+#[test]
+fn update_is_non_modal_until_requested_and_can_be_dismissed() {
+    let (mut app, fake) = loaded();
+    ch(&mut app, &fake, 'U');
+    assert!(!app.show_update);
+    app.update = fake.available_update("0.1.0").unwrap();
+    assert_has(&render(&mut app, 80, 24), "U update v2.0.0");
+    ch(&mut app, &fake, 'U');
+    let screen = render(&mut app, 80, 24);
+    assert_has(
+        &screen,
+        "https://github.com/anthonylu23/tracti/releases/tag/v2.0.0",
+    );
+    assert_has(&screen, "cargo install --locked --git");
+    assert_has(&screen, "quit and print instructions");
+    assert_has(&render(&mut app, 40, 18), "d  dismiss");
+    ch(&mut app, &fake, '3');
+    assert_eq!(app.tab, Tab::Overview);
+    key(&mut app, &fake, KeyCode::Esc);
+    assert!(!app.show_update);
+    assert!(app.update.is_some());
+    ch(&mut app, &fake, 'U');
+    ch(&mut app, &fake, 'd');
+    assert!(app.update.is_none());
+    assert!(!render(&mut app, 80, 24).contains("U update"));
+}
+
+#[test]
+fn update_can_be_skipped_or_quit_with_a_tagged_install_command() {
+    let (mut app, fake) = loaded();
+    assert!(tracti_view::updates::check(Fake::new(), "0.1.0", true).is_none());
+    app.update = fake.available_update("0.1.0").unwrap();
+    ch(&mut app, &fake, 'U');
+    ch(&mut app, &fake, 'q');
+    assert!(app.quit && app.show_update);
+    assert!(
+        crate::app::install_command(app.update.as_ref().unwrap()).ends_with("--tag v2.0.0 tracti")
+    );
 }

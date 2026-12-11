@@ -82,7 +82,44 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, foot, app);
     if app.show_help {
         draw_help(f, f.area());
+    } else if app.show_update
+        && let Some(release) = &app.update
+    {
+        draw_update(f, release);
     }
+}
+
+fn draw_update(f: &mut Frame, release: &tracti_model::Release) {
+    let height = if f.area().width < 64 { 17 } else { 13 };
+    let area = f
+        .area()
+        .centered(Constraint::Length(94), Constraint::Length(height));
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title(Span::styled(" Update available ", theme::strong()));
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let lines = vec![
+        Line::styled(
+            format!("tracti v{} → {}", env!("CARGO_PKG_VERSION"), release.tag),
+            theme::strong(),
+        ),
+        Line::raw(""),
+        Line::raw("Downloads and release notes"),
+        Line::styled(release.url(), theme::accent()),
+        Line::raw(""),
+        Line::raw("To install from source, run"),
+        Line::styled(crate::app::install_command(release), theme::accent()),
+        Line::raw(""),
+        Line::raw("q  quit and print instructions"),
+        Line::raw("esc  back    d  dismiss"),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------- header
@@ -93,6 +130,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         " tracti ",
         theme::accent().add_modifier(ratatui::style::Modifier::BOLD),
     )];
+    if let Some(release) = &app.update {
+        left.push(Span::styled(
+            format!(" U update {} ", release.tag),
+            theme::accent(),
+        ));
+    }
     if let Some(h) = &app.header {
         let t = &h.total.total;
         left.push(Span::raw("  "));
@@ -356,6 +399,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("r", "range: 24h → 7d → 30d → all"),
         ("R", "sync now: logs, peers, plan meters"),
         ("j k ↑ ↓", "move · PgUp PgDn · g G ends"),
+        ("U", "update details when available"),
         ("q", "quit (also ctrl-c)"),
         ("", "reading the numbers"),
         ("$", "API-equivalent cost at list prices"),

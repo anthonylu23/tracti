@@ -30,7 +30,7 @@ pub struct Cli {
     /// Do not pull from peers before answering (show what was pulled last).
     #[arg(long, global = true)]
     pub no_pull: bool,
-    /// Do not poll the providers' plan-usage endpoints before answering.
+    /// Skip plan-usage polls and the TUI's startup update check.
     #[arg(long, global = true)]
     pub no_poll: bool,
     /// Machine name to record usage under (default: config, else the Tailscale name, else hostname).
@@ -1031,7 +1031,15 @@ fn run_tui(cli: &Cli) -> Result<()> {
     if let Some(url) = &cli.remote {
         let client = tracti_client::HttpClient::new(url).map_err(api_err)?;
         let events = client.subscribe().ok();
-        return tracti_tui::run(Box::new(client), events, tracti_tui::TuiOptions::default());
+        let opts = tracti_tui::TuiOptions {
+            update_check: tracti_view::updates::check(
+                client.clone(),
+                env!("CARGO_PKG_VERSION"),
+                cli.no_poll,
+            ),
+            ..Default::default()
+        };
+        return tracti_tui::run(Box::new(client), events, opts);
     }
     let engine = open(cli)?;
     let background = tracti_sync::background::Background {
@@ -1053,10 +1061,13 @@ fn run_tui(cli: &Cli) -> Result<()> {
         background.spawn(open(cli)?)?
     };
     let (events, sync) = running.map(|r| (r.events, r.sync)).unzip();
+    let update_check =
+        tracti_view::updates::check(shared.clone(), env!("CARGO_PKG_VERSION"), cli.no_poll);
     tracti_tui::run(
         Box::new(shared),
         events,
         tracti_tui::TuiOptions {
+            update_check,
             before_refresh: Some(Box::new(move || {
                 if no_scan {
                     return Ok(0);

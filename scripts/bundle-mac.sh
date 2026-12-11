@@ -25,7 +25,7 @@ esac
 
 cd "$(dirname "$0")/../desktop"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-cargo build --release
+cargo build --release --locked
 
 app=target/tracti.app
 rm -rf "$app"

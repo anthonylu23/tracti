@@ -33,6 +33,7 @@ use tracti_view::worker;
 struct Boot {
     backend: Option<Backend>,
     headless: bool,
+    no_poll: bool,
     settings: Settings,
     settings_path: Option<std::path::PathBuf>,
 }
@@ -61,6 +62,8 @@ fn init() -> State {
         // Scenes load what they show, synchronously.
         s.headless = true;
         s.can_rescan = false;
+    } else if let Some(api) = s.api.clone() {
+        s.update_check = tracti_view::updates::check(api, env!("CARGO_PKG_VERSION"), boot.no_poll);
     }
     s
 }
@@ -268,6 +271,12 @@ fn scene_efficiency(s: &mut State) {
 fn scene_settings(s: &mut State) {
     scene(View::Settings, false, None)(s)
 }
+fn scene_update(s: &mut State) {
+    scene_overview(s);
+    s.update = Some(tracti_model::Release {
+        tag: "v0.2.0".into(),
+    });
+}
 fn scene_syncing(s: &mut State) {
     scene(View::Overview, false, None)(s);
     s.scanning = true;
@@ -365,6 +374,7 @@ const SCENES: &[Scene] = &[
     ("efficiency", scene_efficiency),
     ("settings", scene_settings),
     ("peers", scene_peers),
+    ("update", scene_update),
     ("syncing", scene_syncing),
 ];
 
@@ -395,6 +405,7 @@ fn main() {
     *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boot {
         backend,
         headless: args.headless,
+        no_poll: args.no_poll,
         settings: settings.clone(),
         settings_path,
     });

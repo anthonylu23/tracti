@@ -6,6 +6,11 @@ explore and efficiency. macOS is the main target; it also runs on Linux.
 
 [install.md](install.md#the-desktop-app-optional) covers building it.
 
+When a newer stable version is available, **Update available** appears
+above the machine name in the sidebar. Click it to open the release notes
+and downloads on GitHub. The app [checks once on launch](privacy.md#update-checks)
+and leaves [installation](install.md#upgrade) to you.
+
 ## Running it
 
 ```sh

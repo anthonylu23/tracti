@@ -3,7 +3,7 @@
 //! Two implementations: `Engine` (in `tracti-engine`, reads a store in-process)
 //! and `HttpClient` (in `tracti-client`, talks to `tracti serve`). The TUI and CLI
 //! (which agents use through the `tracti` skill) depend only on this trait. Each method maps 1:1 to an
-//! HTTP endpoint ([`routes`]), except the peer methods, which act on the
+//! HTTP endpoint ([`routes`]), except release checks and peer methods, which act on the
 //! machine itself and are not served; see `docs/dev/architecture.md`.
 
 use crate::alloc::{Allocation, AllocationInput, AllocationKey, CheckQuery, CheckResult};
@@ -84,6 +84,9 @@ pub struct RangeQuery {
 }
 
 pub trait TractiApi {
+    /// Stable release newer than the running client. Always checked on this
+    /// machine, including when usage comes from a remote server.
+    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>>;
     /// `GET /v1/usage`: grouped, filtered, optionally bucketed usage.
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable>;
     /// `GET /v1/sessions`.
@@ -142,6 +145,9 @@ pub trait TractiApi {
 }
 
 impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
+    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>> {
+        (**self).available_update(current)
+    }
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         (**self).usage(q)
     }
@@ -218,6 +224,9 @@ impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
 
 /// Shared between a client's worker and its UI thread (the desktop app).
 impl<T: TractiApi + ?Sized> TractiApi for std::sync::Arc<T> {
+    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>> {
+        (**self).available_update(current)
+    }
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         (**self).usage(q)
     }

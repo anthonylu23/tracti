@@ -2925,6 +2925,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracti-model",
+ "tracti-release",
  "ureq",
 ]
 
@@ -2967,6 +2968,7 @@ dependencies = [
  "tracing",
  "tracti-collect",
  "tracti-model",
+ "tracti-release",
  "tracti-store",
 ]
 
@@ -2979,6 +2981,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tracti-release"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "tracti-model",
+ "ureq",
 ]
 
 [[package]]

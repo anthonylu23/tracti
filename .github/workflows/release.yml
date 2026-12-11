@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check stable tag against both workspace versions
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          for manifest in Cargo.toml desktop/Cargo.toml; do
+            grep -Fxq "version = \"${GITHUB_REF_NAME#v}\"" "$manifest" || {
+              echo "$GITHUB_REF_NAME does not match $manifest" >&2
+              exit 1
+            }
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop
+      - name: Build and package CLI and desktop
+        shell: bash
+        run: |
+          target=$(rustc -vV | awk '/^host:/ {print $2}')
+          suffix="$GITHUB_REF_NAME-$target.tar.gz"
+          mkdir dist
+          cargo build --release --locked -p tracti
+          tar -czf "dist/tracti-$suffix" -C target/release tracti
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            scripts/bundle-mac.sh
+            tar -czf "dist/tracti-desktop-$suffix" -C desktop/target tracti.app
+          else
+            (cd desktop && cargo build --release --locked)
+            tar -czf "dist/tracti-desktop-$suffix" -C desktop/target/release tracti-desktop
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives-${{ matrix.os }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archives-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "tracti $GITHUB_REF_NAME" \
+            --notes "See the [install guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/install.md) for upgrades. The macOS app is signed ad hoc and is not notarized." \
+            *.tar.gz SHA256SUMS

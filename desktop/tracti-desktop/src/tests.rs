@@ -452,3 +452,29 @@ fn overview_panels_reflow_with_the_window() {
     let rt = sized(1700.0);
     assert!(rt.find("shares-col-2").is_some());
 }
+
+#[test]
+fn update_appears_once_and_stays_visible_across_views() {
+    let (_dir, s) = state();
+    let mut rt = runtime(s);
+    assert!(rt.find("update-available").is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.state.update_check = Some(rx);
+    tx.send(tracti_model::Release {
+        tag: "v0.2.0".into(),
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.poll(0.0));
+        assert!(s.update_check.is_none());
+    });
+    rt.frame(0.1);
+    assert!(rt.find("update-available").is_some());
+    click(&mut rt, "nav-settings");
+    assert!(rt.take_url_requests().is_empty());
+    click(&mut rt, "update-available");
+    assert_eq!(
+        rt.take_url_requests(),
+        ["https://github.com/anthonylu23/tracti/releases/tag/v0.2.0"]
+    );
+}

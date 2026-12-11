@@ -647,6 +647,8 @@ pub struct App {
     pub sync_now: Option<Box<dyn Fn() + Send>>,
     pub range: Range,
     pub show_help: bool,
+    pub update: Option<tracti_model::Release>,
+    pub show_update: bool,
     pub quit: bool,
     /// A live update stream was attached (peer pulls, or `tracti serve` events).
     pub has_events: bool,
@@ -689,6 +691,14 @@ pub struct App {
     tz_offset_secs: i32,
 }
 
+pub fn install_command(release: &tracti_model::Release) -> String {
+    format!(
+        "cargo install --locked --git {} --tag {} tracti",
+        env!("CARGO_PKG_REPOSITORY"),
+        release.tag
+    )
+}
+
 impl App {
     pub fn new(has_events: bool) -> App {
         App {
@@ -697,6 +707,8 @@ impl App {
             sync_now: None,
             range: Range::Week,
             show_help: false,
+            update: None,
+            show_update: false,
             quit: false,
             has_events,
             events_live: has_events,
@@ -1312,7 +1324,20 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c')) {
+            self.show_update = false;
             self.quit = true;
+            return Vec::new();
+        }
+        if self.show_update {
+            match key.code {
+                KeyCode::Char('q') => self.quit = true,
+                KeyCode::Char('d') => {
+                    self.update = None;
+                    self.show_update = false;
+                }
+                KeyCode::Esc | KeyCode::Char('U') => self.show_update = false,
+                _ => {}
+            }
             return Vec::new();
         }
         if self.explore.picker.is_some() && self.tab == Tab::Explore {
@@ -1331,6 +1356,10 @@ impl App {
         match key.code {
             KeyCode::Char('q') => {
                 self.quit = true;
+                return Vec::new();
+            }
+            KeyCode::Char('U') if self.update.is_some() => {
+                self.show_update = true;
                 return Vec::new();
             }
             KeyCode::Char('?') => {
@@ -1409,7 +1438,7 @@ impl App {
     /// Hover over the overview chart picks its bucket; leaving clears it.
     /// Whether anything changed.
     pub fn on_mouse(&mut self, m: MouseEvent) -> bool {
-        if self.tab != Tab::Overview || self.show_help {
+        if self.tab != Tab::Overview || self.show_help || self.show_update {
             return false;
         }
         if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {

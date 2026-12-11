@@ -148,6 +148,10 @@ fn sidebar(s: &State, c: Ctx) -> El {
     for v in View::ALL {
         nav = nav.child(nav_row(s, p, v));
     }
+    let mut bottom = col().gap(8.0);
+    if let Some(release) = &s.update {
+        bottom = bottom.child(update_button(release, p));
+    }
     col()
         .key("sidebar")
         .w(SIDEBAR_W)
@@ -172,11 +176,37 @@ fn sidebar(s: &State, c: Ctx) -> El {
         .child(nav)
         .child(el().grow(1.0))
         .child(
-            col()
-                .gap(8.0)
+            bottom
                 .child(machines_line(s, p))
                 .child(col().px(10.0).child(nav_row(s, p, View::Settings))),
         )
+}
+
+fn update_button(release: &tracti_model::Release, p: Paint) -> El {
+    let url = release.url();
+    let button = col()
+        .key("update-available")
+        .role("button")
+        .label(format!("Update available. View {} on GitHub", release.tag))
+        .px(10.0)
+        .py(8.0)
+        .gap(3.0)
+        .radius(7.0)
+        .fill(p.accent.alpha(0.10))
+        .hover_fill(p.selected)
+        .on_press_tx(move |s: &mut State, tx| {
+            if tx.open_url(&url).is_err() {
+                s.error(format!("Open {url} in a browser"));
+            }
+        })
+        .child(text("Update available").font(theme::STRONG).color(p.text))
+        .child(
+            text(format!("{} · View release ↗", release.tag))
+                .font(theme::LABEL)
+                .color(p.accent)
+                .nowrap(),
+        );
+    col().px(10.0).child(button)
 }
 
 /// `3 machines` or `via host`, and peers that failed to pull.

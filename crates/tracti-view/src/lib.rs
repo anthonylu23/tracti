@@ -14,6 +14,7 @@ pub mod fmt;
 pub mod nav;
 pub mod peers;
 pub mod plan;
+pub mod updates;
 pub mod usage;
 pub mod worker;
 

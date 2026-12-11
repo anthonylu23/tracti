@@ -11,7 +11,7 @@ use tracti_model::{
     TreeNode, TreeQuery, UnresolvedDir, UsageQuery, UsageTable, WindowForecast,
 };
 
-/// A cloneable handle to one engine; every call takes the lock.
+/// A cloneable handle to one engine; release checks need no engine lock.
 #[derive(Clone)]
 pub struct SharedEngine(Arc<Mutex<Engine>>);
 
@@ -27,6 +27,10 @@ impl SharedEngine {
 }
 
 impl TractiApi for SharedEngine {
+    fn available_update(&self, current: &str) -> ApiResult<Option<tracti_model::Release>> {
+        tracti_release::available_update(current)
+    }
+
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         self.lock().usage(q)
     }

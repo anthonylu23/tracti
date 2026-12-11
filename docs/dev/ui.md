@@ -21,7 +21,7 @@ view; what both clients compute (plan cards, shares, formatting) is in
    (a test asserts no RGB or 256-color cell is drawn), so it follows the
    terminal's theme, dark or light.
 4. **Borderless.** Sections are separated by whitespace and a small
-   uppercase label, not boxes or rules. Only overlays (help) get a border.
+   uppercase label, not boxes or rules. Only overlays (help and update details) get a border.
 5. **Built for several accounts.** Plan usage is grouped per account, so a
    second login of a provider adds a card rather than changing the layout.
 
@@ -61,6 +61,10 @@ Misc (plan use not in local logs) is an estimate: muted, with a light
 | `~$`, `$*`  | partly estimated cost; some requests unpriced            |
 
 ## Components
+
+**Update notice.** A newer release adds `U update` and its tag to the
+header. Only pressing `U` opens the details. The desktop uses a sidebar
+button above the machine summary, visible across views.
 
 **Section label.** `PLANS  aside`: uppercase label, optional muted aside on
 the same line. Entity headings (a session, a project) use **title**

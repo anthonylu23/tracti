@@ -791,6 +791,7 @@ pub fn schemas() -> serde_json::Value {
         "TreeQuery": schema_for!(tracti_model::TreeQuery),
         "TreeNode": schema_for!(tracti_model::TreeNode),
         "Account": schema_for!(tracti_model::Account),
+        "Release": schema_for!(tracti_model::Release),
         "Machine": schema_for!(tracti_model::Machine),
         "ProjectSummary": schema_for!(tracti_model::ProjectSummary),
         "UnresolvedDir": schema_for!(tracti_model::UnresolvedDir),

@@ -45,8 +45,13 @@ Nothing runs in the background.
 
 ## Quick start
 
-You need Rust (1.90 or newer, via [rustup](https://rustup.rs)) and a C
-compiler. See [docs/install.md](docs/install.md) for details.
+Check [GitHub Releases](https://github.com/anthonylu23/tracti/releases)
+for Linux and macOS downloads. To build from source you need Rust 1.90 or
+newer and a C compiler. See [installation and upgrades](docs/install.md).
+
+The TUI and desktop app check for a newer stable release on launch.
+Press `U` in the TUI when an update appears, or click **Update available**
+in the desktop sidebar. Set `TRACTI_NO_UPDATE_CHECK=1` to opt out.
 
 ```sh
 git clone https://github.com/anthonylu23/tracti && cd tracti
@@ -92,14 +97,12 @@ docs: architecture, data sources, UI design and desktop internals.
 ## Status and future work
 
 `tracti` is pre-1.0. It runs on Linux and macOS; the CLI, the JSON output
-and the database schema may still change. There are no binary
-releases yet: build from source.
+and the database schema may still change.
 
 Planned:
 
-- Binary releases, and a signed and notarized macOS desktop app.
-- A release and update flow: versions checked across your machines (peers
-  already report theirs), with an upgrade offered when one falls behind.
+- Developer ID signing and notarization for the macOS app.
+- Comparing peer versions with the latest release and offering upgrades.
 - A web UI served by `tracti serve`.
 - Windows support.
 

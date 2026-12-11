@@ -1,9 +1,9 @@
 # Privacy
 
 `tracti` reads the logs your agents already write, and keeps only the
-metadata needed to count and attribute usage. Everything stays on your
-machines; the only network calls are the plan-usage polls described below
-and the SSH pulls between your own machines.
+metadata needed to count and attribute usage. Usage data stays on your
+machines. The apps can also check GitHub for updates and poll providers
+for plan usage.
 
 ## What is stored
 
@@ -33,6 +33,19 @@ hours.
 
 The test suite checks that secrets in synthetic logs and credentials do not
 reach the database.
+
+## Update checks
+
+The TUI and desktop app make one background request to
+`https://api.github.com/repos/anthonylu23/tracti/releases/latest` on launch,
+including in remote mode. GitHub sees the requesting IP address and a
+`tracti` user agent. The request includes no credentials, installed
+version, machine name or usage data. Version comparison happens locally.
+Offline or failed checks stay silent. Other commands and headless desktop
+runs skip the check.
+
+Set `TRACTI_NO_UPDATE_CHECK=1` to skip only this request. Passing
+`--no-poll` skips both the check and automatic plan-usage polls.
 
 ## Plan-usage polling
 

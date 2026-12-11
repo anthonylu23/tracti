@@ -413,6 +413,8 @@ pub struct State {
     pub replies: Option<Receiver<Reply>>,
     pub events: Option<Receiver<UpdateEvent>>,
     pub events_live: bool,
+    pub update_check: Option<Receiver<tracti_model::Release>>,
+    pub update: Option<tracti_model::Release>,
     pub can_rescan: bool,
     /// A headless run: no worker; requests are answered synchronously.
     pub headless: bool,
@@ -496,6 +498,8 @@ impl State {
             replies: None,
             events: None,
             events_live: false,
+            update_check: None,
+            update: None,
             can_rescan,
             headless: false,
             generation: 0,
@@ -1463,6 +1467,10 @@ impl State {
     /// start of every frame; true when anything changed.
     pub fn poll(&mut self, t: f64) -> bool {
         let mut changed = false;
+        if let Some(release) = tracti_view::updates::poll(&mut self.update_check) {
+            self.update = Some(release);
+            changed = true;
+        }
         let replies: Vec<Reply> = self
             .replies
             .as_ref()

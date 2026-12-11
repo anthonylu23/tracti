@@ -86,6 +86,7 @@ The logs `tracti` reads are the tools' own: `~/.claude` (or
 | `TRACTI_DB` | Database path |
 | `TRACTI_TAG` | Tags for a session, read by the session-start hook ([agents.md](agents.md)) |
 | `TRACTI_DEBUG` | `1`: the hook prints one line on stderr when it fails |
+| `TRACTI_NO_UPDATE_CHECK` | If set, skip the TUI and desktop [startup update check](privacy.md#update-checks) |
 | `TRACTI_LOG` | Log filter for stderr diagnostics (e.g. `debug`, `tracti_sync=debug`; default `warn`) |
 | `TRACTI_SSH` | The SSH program used to pull and check peers (default `ssh`) |
 | `TRACTI_AGY` | Path of the `agy` binary polled for Antigravity's quota (default: `agy` on `PATH`, else `~/.local/bin/agy`) |

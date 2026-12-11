@@ -6,6 +6,18 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// A stable GitHub release. Only the validated tag comes from the feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Release {
+    pub tag: String,
+}
+
+impl Release {
+    pub fn url(&self) -> String {
+        format!("{}/releases/tag/{}", env!("CARGO_PKG_REPOSITORY"), self.tag)
+    }
+}
+
 /// One login on one provider. Several accounts per provider are supported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Account {

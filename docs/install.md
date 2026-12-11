@@ -1,8 +1,21 @@
 # Installing tracti
 
-`tracti` is built from source. There are no binary releases yet.
+## Release downloads
 
-## Prerequisites
+[GitHub Releases](https://github.com/anthonylu23/tracti/releases) lists
+available builds. Pick the archive for your operating system and CPU
+(`uname -sm`). The CLI includes the TUI. The desktop app has a separate
+archive. If there is no matching binary, use the source instructions below.
+
+1. Download the archive and `SHA256SUMS`. Compare the archive's
+   `shasum -a 256` output with its entry in `SHA256SUMS`.
+2. Extract it with `tar -xzf <archive>`. Put `tracti` on your `PATH`, for
+   example in `~/.local/bin`, and check `tracti --version`.
+3. For desktop, put `tracti.app` in Applications on macOS or run
+   `tracti-desktop` on Linux. The app's [runtime requirements and macOS
+   signing limitations](#the-desktop-app-optional) apply to downloads too.
+
+## Prerequisites for building from source
 
 - **Rust 1.90 or newer**, installed with [rustup](https://rustup.rs).
 - **A C compiler.** The bundled SQLite and the TLS library (aws-lc) are
@@ -76,6 +89,15 @@ See [desktop.md](desktop.md) for using it.
 
 ## Upgrade
 
+The TUI and desktop app check GitHub once at startup. When a newer stable
+release exists, press `U` in the TUI or select **Update available** in the
+desktop sidebar. You choose when to install it. For downloaded builds,
+quit the app, verify the new archive and replace the old binary or bundle
+at the same path. Restart to use the new version.
+
+For a source checkout, update your branch and reinstall the CLI.
+The TUI also shows a Cargo command for the specific release tag.
+
 ```sh
 cd tracti && git pull
 cargo install --locked --path crates/tracti
@@ -88,6 +110,9 @@ working: the skill reads its instructions from the installed `tracti`, and
 hooks run the installed binary by path.
 
 ## Uninstall
+
+Remove hooks and the skill before deleting a downloaded binary. For a
+Cargo installation, use `cargo uninstall` as shown below.
 
 ```sh
 tracti hooks uninstall      # remove tracti's session-start hooks

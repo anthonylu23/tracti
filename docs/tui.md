@@ -12,6 +12,12 @@ projects, models, machines & compute, explore and efficiency. `r` cycles the ran
 `R` syncs now (rescans local logs, pulls peers, polls meters), `?` lists
 every key and `q` quits.
 
+At launch the TUI checks GitHub for a newer stable release. If the header
+shows `U update`, press `U` for the download link and a Cargo install
+command. Press `q` in that panel to quit and print both in your terminal,
+`Esc` to return or `d` to hide the notice until next launch.
+[Update checks](privacy.md#update-checks) work the same with `--remote`.
+
 Data syncs on a timer (every 30 seconds), on `R` and when a peer brings
 rows. Every view is preloaded after each sync, so switching views shows
 its data at once and never syncs.

@@ -29,6 +29,8 @@ use tracti_model::{TractiApi, UpdateEvent};
 pub use tracti_view::RefreshHook;
 
 pub struct TuiOptions {
+    /// One-shot startup check, separate from usage refreshes.
+    pub update_check: Option<Receiver<tracti_model::Release>>,
     /// How often to rescan (local) or reload (remote). With live events
     /// these and the events are the only syncs; navigation never syncs.
     pub refresh: Duration,
@@ -43,6 +45,7 @@ pub struct TuiOptions {
 impl Default for TuiOptions {
     fn default() -> Self {
         TuiOptions {
+            update_check: None,
             refresh: Duration::from_secs(10),
             before_refresh: None,
             sync_now: None,
@@ -106,19 +109,25 @@ pub fn run(
             let mut app = app::App::new(events.is_some());
             app.can_rescan = can_rescan;
             app.sync_now = opts.sync_now;
-            event_loop(
+            let result = event_loop(
                 &mut terminal,
                 &mut app,
                 &req_tx,
                 &rep_rx,
                 events,
                 opts.refresh,
-            )
+                opts.update_check,
+            );
+            result.map(|()| app.update.filter(|_| app.show_update))
         });
     restore_terminal();
+    if let Some(release) = result? {
+        // Leave a selectable URL and command in the normal shell buffer.
+        println!("{}\n{}", release.url(), app::install_command(&release));
+    }
     // The worker exits once it sees the closed channels; it is not joined
     // so quitting never waits on a slow scan.
-    result
+    Ok(())
 }
 
 fn send(app: &mut app::App, tx: &Sender<worker::Request>, reqs: Vec<worker::Request>) {
@@ -139,6 +148,7 @@ fn event_loop<B: Backend>(
     rep_rx: &Receiver<worker::Reply>,
     mut events: Option<Receiver<UpdateEvent>>,
     refresh_every: Duration,
+    mut update_check: Option<Receiver<tracti_model::Release>>,
 ) -> anyhow::Result<()>
 where
     B::Error: Send + Sync + 'static,
@@ -180,6 +190,11 @@ where
         }
         if app.quit {
             return Ok(());
+        }
+
+        if let Some(release) = tracti_view::updates::poll(&mut update_check) {
+            app.update = Some(release);
+            dirty = true;
         }
 
         for reply in rep_rx.try_iter() {
