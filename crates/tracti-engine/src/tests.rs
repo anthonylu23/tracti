@@ -391,7 +391,9 @@ fn worktree_deleted_before_any_scan_maps_through_the_launch_spool() {
     // The SessionStart hook ran in the worktree: it spooled the directory
     // and the repository's root (the main checkout).
     let root = tracti_collect::project::repo_root(&wt).unwrap();
-    assert_eq!(root, f.repo);
+    // The main checkout is canonicalized through the worktree gitdir.
+    // macOS temporary paths can start with the /var symlink.
+    assert_eq!(root, f.repo.canonicalize().unwrap());
     let line = crate::spool::SpoolLine {
         launch: tracti_model::SessionLaunch {
             provider: Provider::Claude,
