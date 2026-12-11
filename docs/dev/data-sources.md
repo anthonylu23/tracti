@@ -51,6 +51,11 @@ Account and plan:
   `default_claude_max_5x`). The access token is used only to poll the
   plan-usage endpoint (below); it is never stored, logged or refreshed.
 
+On 2026-12-11, the same Ultra display name appeared with different
+internal multipliers on Linux and macOS. A profile name identifies the
+plan when present. The raw tier remains available as metadata. Without
+a display name, the derived name includes the multiplier.
+
 ## Codex CLI
 
 Location: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` and

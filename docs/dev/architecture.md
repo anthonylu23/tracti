@@ -369,7 +369,7 @@ migration needs no log replay. Codex uses explicit plan-wide readings
 when available, with API ahead of logs at the same instant. Otherwise it
 uses login history. Claude meter labels come from login metadata, so only
 older readings before the first profile observation extend that history.
-Adjacent equal observations form one period. Its source and machine refer
+Adjacent equal display names form one period. Its source and machine refer
 to the last confirming observation. The store caches periods by revision.
 
 `Account.plan_history` lists periods oldest first. Current windows start

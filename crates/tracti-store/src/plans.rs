@@ -208,12 +208,10 @@ fn push(history: &mut Vec<PlanPeriod>, mut p: PlanPeriod) {
         if last.last_observed == p.since {
             return;
         }
-        if last.plan.eq_ignore_ascii_case(&p.plan)
-            && match (&last.tier, &p.tier) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => true,
-            }
-        {
+        // The effective label includes the multiplier for credential-
+        // derived plans (Max 5x, Max 20x). A named profile such as Ultra
+        // can have different internal user and organization tier strings.
+        if last.plan.eq_ignore_ascii_case(&p.plan) {
             p.since = last.since;
             *last = p;
             return;

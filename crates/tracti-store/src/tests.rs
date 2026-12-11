@@ -432,3 +432,37 @@ fn login_only_changes_are_stable_across_scans_and_peer_imports() {
         1
     );
 }
+
+#[test]
+fn same_display_plan_with_different_internal_tiers_is_one_period() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.tx(|tx| {
+        for (hour, machine, name, tier) in [
+            (1, "linux", "Ultra", "5x"),
+            (2, "mac", "Ultra", "20x"),
+            (3, "linux", "Max 5x", "5x"),
+            (4, "linux", "Max 20x", "20x"),
+        ] {
+            tx.observe_login(
+                &DetectedAccount {
+                    provider: Provider::Claude,
+                    account_id: "a".into(),
+                    plan: Some(name.into()),
+                    tier: Some(tier.into()),
+                    source: "profile".into(),
+                },
+                machine,
+                ts(hour),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let h = s.plan_history(Provider::Claude, "a").unwrap();
+    assert_eq!(
+        h.iter().map(|p| p.plan.as_str()).collect::<Vec<_>>(),
+        ["Ultra", "Max 5x", "Max 20x"]
+    );
+    assert_eq!(h[0].since, ts(1));
+    assert_eq!(h[0].tier.as_deref(), Some("20x"));
+}
