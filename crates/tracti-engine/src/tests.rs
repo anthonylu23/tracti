@@ -340,6 +340,50 @@ fn rescans_are_incremental_and_idempotent() {
 }
 
 #[test]
+fn compressed_codex_rollouts_are_read_once_without_double_counting() {
+    let f = fixture();
+    let mut e = engine(&f);
+    e.scan(false).unwrap();
+    let before = e.usage(&UsageQuery::default()).unwrap().total.requests;
+
+    let zst = |p: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, zstd::stream::encode_all(text.as_bytes(), 0).unwrap()).unwrap();
+    };
+    // Codex compresses a finished rollout: the plain file (already read) is
+    // replaced by `.jsonl.zst`, written without a final newline.
+    let plain = f.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl");
+    let text = std::fs::read_to_string(&plain).unwrap();
+    std::fs::remove_file(&plain).unwrap();
+    zst(&plain.with_extension("jsonl.zst"), text.trim_end());
+    // An older finished rollout, never seen uncompressed.
+    zst(
+        &f.home.join(".codex/archived_sessions/rollout-old.jsonl.zst"),
+        &[
+            r#"{"timestamp":"2026-11-20T09:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"T0","creator_account_id":"OA-1","cwd":"/w"}}"#,
+            r#"{"timestamp":"2026-11-20T09:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"U0","model":"gpt-6.2-sol"}}"#,
+            r#"{"timestamp":"2026-11-20T09:00:02Z","ordinal":2,"type":"token_usage_record","payload":{"thread_id":"T0","turn_id":"U0","response_id":"resp_0","usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    let r = e.scan(false).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.files_scanned, 2);
+    let t = e.usage(&UsageQuery::default()).unwrap();
+    assert_eq!(
+        t.total.requests,
+        before + 1,
+        "the compressed copy of a rollout already read is not counted again"
+    );
+    assert_eq!(
+        e.scan(false).unwrap().files_scanned,
+        0,
+        "unchanged compressed files are skipped"
+    );
+}
+
+#[test]
 fn a_parser_version_change_rereads_that_providers_files_once() {
     let f = fixture();
     let mut e = engine(&f);

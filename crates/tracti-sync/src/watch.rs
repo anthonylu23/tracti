@@ -1,7 +1,7 @@
 //! Waiting for new agent log data.
 //!
 //! [`Watcher`] watches the log directories recursively (inotify on Linux,
-//! FSEvents on macOS) and wakes up when a `.jsonl` file is created or
+//! FSEvents on macOS) and wakes up when a `.jsonl` or `.jsonl.zst` file is created or
 //! written. It is only a trigger: whatever it misses (a directory that did
 //! not exist yet, a full event queue, a backend that failed to start) is
 //! picked up by the periodic `max_wait` timeout, because the scan itself
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, info, warn};
-use tracti_collect::Roots;
+use tracti_collect::{Roots, is_compressed_jsonl};
 
 /// Why [`Watcher::wait`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub fn log_dirs(roots: &Roots) -> Vec<PathBuf> {
     ]
 }
 
-/// Watches log directories for new `.jsonl` data.
+/// Watches log directories for new plain or compressed JSONL data.
 pub struct Watcher {
     dirs: Vec<PathBuf>,
     watched: Vec<bool>,
@@ -170,7 +170,7 @@ impl Watcher {
     }
 }
 
-/// Whether an event may mean new log data: a `.jsonl` file created,
+/// Whether an event may mean new log data: a JSONL file created,
 /// written or renamed, a new directory, or a hint that events were lost.
 /// Opens, reads and metadata changes (our own scans cause those) are
 /// ignored.
@@ -191,7 +191,7 @@ fn relevant(ev: &Event) -> bool {
     kind && ev
         .paths
         .iter()
-        .any(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .any(|p| p.extension().is_some_and(|e| e == "jsonl") || is_compressed_jsonl(p))
 }
 
 /// The wall clock moved much further than the monotonic clock: the system
@@ -228,6 +228,18 @@ mod tests {
     }
 
     #[test]
+    fn wakes_on_compressed_rollouts_in_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut w = Watcher::new(vec![root.clone()]);
+        // Creating a directory would itself wake the watcher.
+        let t = write_later(root.join("rollout-1.jsonl.zst"), Duration::from_millis(300));
+        let wake = w.wait(Duration::from_millis(200), Duration::from_secs(15));
+        t.join().unwrap();
+        assert_eq!(wake, Wake::Changed);
+    }
+
+    #[test]
     fn times_out_without_relevant_changes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("projects");
@@ -241,7 +253,7 @@ mod tests {
             Wake::Changed
         );
         // Other files and reads of log files are not new data.
-        let t = write_later(root.join("notes.txt"), Duration::from_millis(100));
+        let t = write_later(root.join("notes.txt.zst"), Duration::from_millis(100));
         let _ = std::fs::read(root.join("old.jsonl")).unwrap();
         let started = Instant::now();
         let wake = w.wait(Duration::from_millis(100), Duration::from_millis(1500));

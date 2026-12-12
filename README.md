@@ -26,6 +26,7 @@ Nothing runs in the background.
 
 ## Features
 
+- Codex history includes both live logs and compressed `.jsonl.zst` rollouts.
 - **Usage by anything**: provider, account, machine, project, session (with
   subagents rolled in), model, git branch or a tag you set at launch.
 - **Plan meters** from the tools' own usage endpoints, with pace forecasts,
