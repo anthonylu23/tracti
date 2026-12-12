@@ -8,6 +8,11 @@ the last reading is more than 5 minutes old (`--no-poll` skips it, see
 [privacy.md](privacy.md)). Every command takes `--json`, which prints the
 API response unchanged (`tracti schema` prints its JSON Schemas).
 
+For Codex, the next scan picks up both plain `.jsonl` and compressed
+`.jsonl.zst` rollouts in `sessions/` and `archived_sessions/`. If Codex
+compresses a session after a scan, its usage still counts once.
+`tracti serve` watches both formats for changes.
+
 ## The commands
 
 ```sh
