@@ -58,7 +58,26 @@ impl Env {
 
     /// Run the hook; (exit code, stdout, stderr).
     fn hook(&self, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> (i32, String, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tracti"));
+        self.hook_under(None, args, stdin, env)
+    }
+
+    /// Run the hook, from a parent that has retitled itself `title` if given.
+    fn hook_under(
+        &self,
+        title: Option<&str>,
+        args: &[&str],
+        stdin: &str,
+        env: &[(&str, &str)],
+    ) -> (i32, String, String) {
+        let tracti = env!("CARGO_BIN_EXE_tracti");
+        let mut cmd = match title {
+            None => Command::new(tracti),
+            Some(t) => {
+                let mut c = Command::new("perl");
+                c.args(["-e", "$0 = shift; exit(system(@ARGV) >> 8)", t, tracti]);
+                c
+            }
+        };
         cmd.args(["hook", "session-start"])
             .args(args)
             .env_clear()
@@ -217,6 +236,23 @@ fn records_the_launch_in_the_spool() {
     assert_eq!(l.len(), 2);
     assert_eq!(l[1].provider, Provider::Codex);
     assert!(l[1].tags.is_empty() && l[1].rex_block.is_none());
+}
+
+/// Some processes retitle themselves: sshd's title holds the user's name and
+/// terminal. Ancestry keeps the program's name.
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn ancestry_names_programs_not_their_titles() {
+    let env = Env::new();
+    let title = Some("sshd-session: someone@ttys009");
+    let (code, _, _) = env.hook_under(title, &[], &stdin_json("S1", "/x"), &[]);
+    assert_eq!(code, 0);
+    let ancestry = &env.launches()[0].ancestry;
+    assert!(ancestry[0].starts_with("perl"), "{ancestry:?}");
+    assert!(
+        ancestry.iter().all(|n| !n.contains("someone")),
+        "{ancestry:?}"
+    );
 }
 
 #[test]
