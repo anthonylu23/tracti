@@ -47,6 +47,16 @@ impl AllocWindow {
             AllocWindow::Month => "month",
         }
     }
+
+    /// Period in a human-readable limit or confirmation.
+    pub fn label(self) -> &'static str {
+        match self {
+            AllocWindow::FiveHour => "5-hour",
+            AllocWindow::Weekly => "weekly",
+            AllocWindow::Day => "daily",
+            AllocWindow::Month => "monthly",
+        }
+    }
 }
 
 impl std::fmt::Display for AllocWindow {
@@ -126,6 +136,7 @@ pub struct AllocationInput {
     pub node: NodeId,
     pub window: AllocWindow,
     pub limit: Limit,
+    /// Omitted or null keeps an existing note. A blank string clears it.
     pub note: Option<String>,
 }
 
@@ -200,6 +211,19 @@ pub enum AllocState {
     Unknown,
 }
 
+impl AllocState {
+    /// A warning takes priority over an unknown result, and an unknown
+    /// result must never be hidden by a pool that's under its limit.
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Unknown => 1,
+            Self::Warn => 2,
+            Self::Over => 3,
+        }
+    }
+}
+
 /// How an allocation's window bounds were found.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -233,6 +257,9 @@ pub enum PercentSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AllocationStatus {
     pub allocation: Allocation,
+    /// Pool evaluated for a split quota. Absent on combined USD checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<crate::QuotaPool>,
     pub window_start: Option<DateTime<Utc>>,
     pub window_end: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -256,6 +283,29 @@ pub struct AllocationStatus {
     pub note: Option<String>,
 }
 
+impl AllocationStatus {
+    /// Identify the quota pool and, for a provider-wide limit, its login.
+    pub fn pool_label(&self) -> Option<String> {
+        let label = self.pool?.label();
+        if matches!(self.allocation.node, NodeId::Provider(_))
+            && let Some(NodeId::Account { account_id, .. }) = &self.account
+        {
+            return Some(format!(
+                "{label} · {}",
+                account_id.chars().take(8).collect::<String>()
+            ));
+        }
+        Some(label.to_owned())
+    }
+
+    pub fn labeled_node(&self, name: String) -> String {
+        match self.pool_label() {
+            Some(pool) => format!("{name} ({pool})"),
+            None => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckResult {
     pub node: NodeId,
@@ -266,6 +316,8 @@ pub struct CheckResult {
     /// The worst state among `statuses` (`ok` when there are none).
     pub state: AllocState,
     /// Allocations on the node and each of its ancestors, nearest first.
+    /// Split quotas have one result per reported or recently used pool,
+    /// worst first.
     pub statuses: Vec<AllocationStatus>,
     /// Human-readable warnings for anything not `ok`.
     pub warnings: Vec<String>,
@@ -281,6 +333,20 @@ pub struct AllocationRecord {
     pub note: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub updated_on: String,
+}
+
+impl AllocationRecord {
+    /// Return the stored allocation, or None for a deletion.
+    pub fn into_live(self) -> Option<Allocation> {
+        Some(Allocation {
+            node: self.node,
+            window: self.window,
+            limit: self.limit?,
+            note: self.note,
+            updated_at: self.updated_at,
+            updated_on: self.updated_on,
+        })
+    }
 }
 
 #[cfg(test)]

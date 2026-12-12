@@ -143,6 +143,257 @@ pub(crate) fn status<'a>(r: &'a CheckResult, node: &NodeId) -> &'a AllocationSta
 }
 
 #[test]
+fn unknown_account_limits_and_drill_down_match_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let mut missing = event("missing", "s", "A", Duration::minutes(5), 4.0);
+    missing.account_id = None;
+    let mut obs = session("s", None, "A");
+    obs.account_id = None;
+    ingest(
+        &mut e,
+        vec![
+            missing,
+            event("known", "k", "A", Duration::minutes(1), 2.0),
+            event("literal", "l", "unknown", Duration::minutes(1), 9.0),
+            event("escaped", "e", "=unknown", Duration::minutes(1), 11.0),
+        ],
+        vec![obs, session("k", None, "A")],
+        vec![],
+    );
+    let unknown = acct("unknown");
+    for (key, expected) in [("=unknown", 9.), ("==unknown", 11.)] {
+        let q = UsageQuery {
+            filter: vec![acct(key)],
+            ..Default::default()
+        };
+        assert_eq!(e.usage(&q).unwrap().total.cost.total(), expected);
+    }
+    let tree = e.tree(&Default::default()).unwrap();
+    let group = tree
+        .children
+        .iter()
+        .find(|n| n.id.as_ref() == Some(&unknown))
+        .unwrap();
+    assert_eq!(group.cost.total(), 4.0);
+    put(&e, unknown.clone(), AllocWindow::FiveHour, Limit::Usd(1.0));
+    let result = check(&e, unknown.clone());
+    assert_eq!(status(&result, &unknown).used_usd, 4.0);
+    assert_eq!(result.state, AllocState::Over);
+    assert_eq!(check(&e, sess("s")).state, AllocState::Over);
+    assert_eq!(check(&e, sess("k")).state, AllocState::Ok);
+    let filtered = e
+        .usage(&UsageQuery {
+            filter: vec![unknown],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.total.cost, group.cost);
+    assert_eq!(filtered.total.requests, group.requests);
+}
+
+#[test]
+fn checks_use_one_instant_for_usage_accounts_and_meter_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let at = Utc.with_ymd_and_hms(2026, 12, 5, 15, 0, 0).unwrap();
+    let req = |key: &str, acct: &str, delta: Duration, amount| {
+        let mut ev = event(key, "s", acct, Duration::zero(), amount);
+        ev.ts = at + delta;
+        ev
+    };
+    let mut current = weekly_reading("A", 30., Duration::days(1));
+    current.observed_at = at;
+    current.resets_at = Some(at + Duration::days(1));
+    current.plan = Some("Plus".into());
+    let mut future = current.clone();
+    future.observed_at = at + Duration::milliseconds(1);
+    future.used_percent = 95.;
+    future.plan = Some("Max".into());
+    ingest(
+        &mut e,
+        vec![
+            req("start", "A", -Duration::hours(5), 1.0),
+            req(
+                "before",
+                "A",
+                -Duration::hours(5) - Duration::milliseconds(1),
+                1.0,
+            ),
+            req("now", "A", Duration::zero(), 3.0),
+            req("after", "B", Duration::milliseconds(1), 10.0),
+            req("skew", "B", Duration::days(2), 10.0),
+        ],
+        vec![session("s", None, "A")],
+        vec![current, future],
+    );
+    let provider = NodeId::Provider(Provider::Claude);
+    put(&e, provider.clone(), AllocWindow::FiveHour, Limit::Usd(6.0));
+    put(&e, acct("A"), AllocWindow::Weekly, Limit::Percent(80.));
+    put(&e, sess("s"), AllocWindow::Day, Limit::Usd(10.));
+    let r = e.check_at(&CheckQuery::new(sess("s")), at).unwrap();
+    let roll = status(&r, &provider);
+    assert_eq!(roll.used_usd, 4.0);
+    assert_eq!(roll.account, Some(acct("A")));
+    assert_eq!(status(&r, &acct("A")).used_percent, Some(30.));
+    assert_eq!(status(&r, &sess("s")).used_usd, 5.0);
+    assert!(!r.chain.contains(&acct("B")));
+    assert_eq!(r.state, AllocState::Ok);
+}
+
+#[test]
+fn editing_amount_preserves_notes_until_cleared_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = hub(dir.path());
+    let key = AllocationKey {
+        node: acct("A"),
+        window: AllocWindow::Weekly,
+    };
+    let edit = |amount, note: Option<&str>| {
+        e.put_allocation(&AllocationInput {
+            node: key.node.clone(),
+            window: key.window,
+            limit: Limit::Usd(amount),
+            note: note.map(str::to_owned),
+        })
+        .unwrap()
+    };
+    edit(20.0, Some("release week"));
+    assert_eq!(edit(25.0, None).note.as_deref(), Some("release week"));
+    assert_eq!(edit(30.0, Some(" ")).note, None);
+    edit(30.0, Some("old note"));
+    e.delete_allocation(&key).unwrap();
+    assert_eq!(edit(35.0, None).note, None);
+}
+
+#[test]
+fn competing_local_edits_are_acknowledged_once_even_behind_a_peer_clock() {
+    use std::{sync::Barrier, thread};
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let other = hub(dir.path());
+    let key = AllocationKey {
+        node: acct("A"),
+        window: AllocWindow::Day,
+    };
+    let future = Utc::now() + Duration::minutes(1);
+    e.ingest(&SyncBatch {
+        protocol: tracti_model::SYNC_PROTOCOL,
+        machine: MachineInfo {
+            name: "laptop".into(),
+            ..Default::default()
+        },
+        allocations: vec![AllocationRecord {
+            node: key.node.clone(),
+            window: key.window,
+            limit: Some(Limit::Usd(1.0)),
+            note: None,
+            updated_at: future,
+            updated_on: "laptop".into(),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let barrier = Barrier::new(2);
+    let write = |engine: Engine, amount| {
+        barrier.wait();
+        let saved = engine
+            .put_allocation(&AllocationInput {
+                node: key.node.clone(),
+                window: key.window,
+                limit: Limit::Usd(amount),
+                note: None,
+            })
+            .unwrap();
+        (engine, saved)
+    };
+    let ((e, a), (other, b)) = thread::scope(|s| {
+        let one = s.spawn(|| write(e, 11.0));
+        let two = write(other, 22.0);
+        (one.join().unwrap(), two)
+    });
+    assert_eq!((a.limit, b.limit), (Limit::Usd(11.0), Limit::Usd(22.0)));
+    let mut times = [
+        a.updated_at.timestamp_millis(),
+        b.updated_at.timestamp_millis(),
+    ];
+    times.sort();
+    assert_eq!(
+        times,
+        [future.timestamp_millis() + 1, future.timestamp_millis() + 2]
+    );
+
+    let remove = |engine: Engine| {
+        barrier.wait();
+        engine.delete_allocation(&key)
+    };
+    let (one, two) = thread::scope(|s| {
+        let first = s.spawn(|| remove(e));
+        let second = remove(other);
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(one.is_ok(), two.is_ok());
+    assert_eq!(one.and(two).unwrap_err().kind, ApiErrorKind::NotFound);
+    let db = hub(dir.path());
+    let tombstone = db
+        .export(&Default::default(), 1)
+        .unwrap()
+        .allocations
+        .pop()
+        .unwrap();
+    assert_eq!(tombstone.limit, None);
+    assert_eq!(tombstone.updated_at.timestamp_millis(), times[1] + 1);
+}
+
+#[test]
+fn racing_a_put_with_a_delete_preserves_both_acknowledged_edits() {
+    use std::{sync::Barrier, thread};
+    let dir = tempfile::tempdir().unwrap();
+    let key = AllocationKey {
+        node: acct("A"),
+        window: AllocWindow::Day,
+    };
+    let a = hub(dir.path());
+    let b = hub(dir.path());
+    put(&a, key.node.clone(), key.window, Limit::Usd(1.));
+    let gate = Barrier::new(2);
+    let (put_at, deleted) = thread::scope(|scope| {
+        let barrier = &gate;
+        let k = &key;
+        let delete = scope.spawn(move || {
+            barrier.wait();
+            b.delete_allocation(k)
+        });
+        gate.wait();
+        let saved = a
+            .put_allocation(&AllocationInput {
+                node: key.node.clone(),
+                window: key.window,
+                limit: Limit::Usd(2.),
+                note: Some("Mine".into()),
+            })
+            .unwrap();
+        assert_eq!(saved.limit, Limit::Usd(2.));
+        assert_eq!(saved.note.as_deref(), Some("Mine"));
+        (saved.updated_at, delete.join().unwrap())
+    });
+    deleted.unwrap();
+    let last = a
+        .export(&Default::default(), 1)
+        .unwrap()
+        .allocations
+        .pop()
+        .unwrap();
+    if last.limit.is_none() {
+        assert!(last.updated_at > put_at);
+        assert!(a.allocations().unwrap().is_empty());
+    } else {
+        assert_eq!(last.updated_at, put_at);
+        assert_eq!(last.limit, Some(Limit::Usd(2.)));
+    }
+}
+
+#[test]
 fn edits_in_quick_succession_all_apply() {
     // Edit times are whole milliseconds: edits within one must not tie.
     let dir = tempfile::tempdir().unwrap();
@@ -444,7 +695,230 @@ fn calendar_periods_in_a_fixed_offset() {
 }
 
 #[test]
-fn percent_limits_need_a_plan_window_and_a_metered_provider() {
+fn agy_quota_pools_have_independent_costs_fits_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let now = Utc::now();
+    let agy = Provider::Antigravity;
+    let add = |e: &mut Engine, scope: &str, model: &str, input: u64, step: f64| {
+        let mut events = Vec::new();
+        let mut meters = Vec::new();
+        for i in 1..=6 {
+            let ts = now - Duration::minutes(200 - 30 * i);
+            let mut ev = event(&format!("{model}-{i}"), "T", "A", Duration::zero(), 0.);
+            ev.key = format!("agy:{model}:{i}");
+            ev.provider = agy;
+            ev.ts = ts;
+            ev.model = model.to_owned();
+            ev.tokens.input = input;
+            events.push(ev);
+            meters.push(MeterReading {
+                provider: agy,
+                account_id: Some("A".into()),
+                window_minutes: 300,
+                scope: scope.into(),
+                used_percent: step * i as f64,
+                resets_at: Some(now + Duration::minutes(100)),
+                observed_at: ts + Duration::seconds(1),
+                plan: None,
+                source: "agy_usage".into(),
+            });
+        }
+        let mut obs = session("T", None, "A");
+        obs.provider = Some(agy);
+        ingest(e, events, vec![obs], meters);
+    };
+    add(&mut e, "", "gemini-4-neon", 100_000, 5.);
+    let q = MiscQuery::default();
+    let before = e.misc_at(&q, now).unwrap();
+    assert_eq!(before.len(), 1);
+    assert!((before[0].local_cost_usd - 1.8).abs() < 1e-8);
+    add(&mut e, "group:3p", "claude-opus-5-5-high", 225_000, 15.);
+    let both = e.misc_at(&q, now).unwrap();
+    assert_eq!(both[0], before[0]);
+    assert_eq!(both.len(), 2);
+    assert!((both[1].local_cost_usd - 5.4).abs() < 1e-8);
+    assert_eq!(both[1].calibration.as_ref().unwrap().scope, "group:3p");
+    assert_eq!(both[1].scope, "group:3p");
+    assert!(both[1].surfaces.is_empty());
+    let tree = e.tree(&Default::default()).unwrap();
+    let account = &tree.children[0];
+    assert_eq!(account.plan, None);
+    let misc: Vec<_> = account
+        .children
+        .iter()
+        .filter_map(|n| n.plan.as_ref())
+        .collect();
+    assert_eq!(misc.len(), 2);
+    for (share, est) in misc.iter().zip(&both) {
+        assert_eq!(share.scope, est.scope);
+        assert_eq!(share.local_cost_usd, Some(est.local_cost_usd));
+        assert_eq!(share.used_percent, Some(est.used_percent));
+        assert_eq!(share.est_cost_usd, Some(0.));
+        assert_eq!(est.misc_percent, Some(0.));
+    }
+    assert!((account.cost.total() - 7.2).abs() < 1e-8);
+    let node = NodeId::Provider(agy);
+    put(&e, node.clone(), AllocWindow::FiveHour, Limit::Percent(80.));
+    let results = e.check_at(&CheckQuery::new(node.clone()), now).unwrap();
+    assert_eq!(results.state, AllocState::Over);
+    assert_eq!(results.statuses[0].used_percent, Some(90.));
+    assert!(results.warnings[0].contains("Claude/GPT"));
+    assert_eq!(results.statuses[1].used_percent, Some(30.));
+    let third = results.statuses[0].clone();
+    let project = NodeId::Project(PROJ.into());
+    put(
+        &e,
+        project.clone(),
+        AllocWindow::FiveHour,
+        Limit::Percent(80.),
+    );
+    let own = |node| CheckQuery {
+        own_only: true,
+        ..CheckQuery::new(node)
+    };
+    let project_result = e.check_at(&own(project.clone()), now).unwrap();
+    assert_eq!(project_result.statuses.len(), 2);
+    for (scope, pct, cost) in [
+        (QuotaPool::Gemini, 30., 1.8),
+        (QuotaPool::ThirdParty, 90., 5.4),
+    ] {
+        let s = project_result
+            .statuses
+            .iter()
+            .find(|s| s.pool == Some(scope))
+            .unwrap();
+        assert!((s.used_percent.unwrap() - pct).abs() < 1e-6);
+        assert!((s.used_usd - cost).abs() < 1e-6);
+        assert_eq!(s.percent_source, Some(PercentSource::Calibration));
+    }
+    let third_node: NodeId = "misc:antigravity:group:3p:A".parse().unwrap();
+    put(
+        &e,
+        third_node.clone(),
+        AllocWindow::FiveHour,
+        Limit::Percent(5.),
+    );
+    let checked = e.check_at(&own(third_node), now).unwrap();
+    assert_eq!(checked.statuses[0].pool, Some(QuotaPool::ThirdParty));
+    assert_eq!(checked.statuses[0].used_percent, both[1].misc_percent);
+
+    // Add Gemini cost without changing the third-party readings.
+    let mut extra = event("new", "T", "A", Duration::zero(), 0.);
+    extra.ts = now - Duration::minutes(26);
+    extra.model = "gemini-4-neon".into();
+    extra.tokens.input = 50_000;
+    extra.provider = agy;
+    ingest(&mut e, vec![extra.clone()], vec![], vec![]);
+    assert_eq!(e.misc_at(&q, now).unwrap()[1], both[1]);
+    assert_eq!(
+        e.check_at(&own(node.clone()), now).unwrap().statuses[0],
+        third
+    );
+
+    // A missing model never counts as Gemini or Claude/GPT. The exact
+    // provider meters remain usable, estimated allocations do not.
+    extra.key = "unidentified".into();
+    extra.model = "antigravity-model-1427".into();
+    ingest(&mut e, vec![extra.clone()], vec![], vec![]);
+    let uncertain = e.misc_at(&q, now).unwrap();
+    assert!(
+        uncertain
+            .iter()
+            .all(|s| s.incomplete && s.misc_percent.is_none())
+    );
+    assert_eq!(
+        e.check_at(&own(project.clone()), now).unwrap().state,
+        AllocState::Unknown
+    );
+    assert_eq!(
+        e.check_at(&own(node.clone()), now).unwrap().state,
+        AllocState::Over
+    );
+    extra.model = "gpt-6.2-sol".into();
+    ingest(&mut e, vec![extra], vec![], vec![]);
+    let identified = e.misc_at(&q, now).unwrap();
+    assert!(identified.iter().all(|s| !s.incomplete));
+    assert!(identified[1].local_cost_usd > both[1].local_cost_usd);
+
+    // A new Gemini reset starts a separate window. Third-party usage
+    // still belongs to its original instance.
+    let reset = MeterReading {
+        provider: agy,
+        account_id: Some("A".into()),
+        window_minutes: 300,
+        scope: String::new(),
+        used_percent: 2.,
+        resets_at: Some(now + Duration::minutes(297)),
+        observed_at: now - Duration::seconds(1),
+        plan: None,
+        source: "agy_usage".into(),
+    };
+    ingest(&mut e, vec![], vec![], vec![reset]);
+    let latest = e.misc_at(&q, now).unwrap();
+    assert_eq!(latest[0].used_percent, 2.);
+    assert_eq!(latest[0].local_cost_usd, 0.);
+    assert_eq!(latest[1], identified[1]);
+    let past = e
+        .misc_at(
+            &MiscQuery {
+                past_windows: 1,
+                ..q
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(past.len(), 3);
+    assert_eq!(past[1].used_percent, 30.);
+    assert_eq!(past[2].scope, "group:3p");
+    put(&e, node.clone(), AllocWindow::FiveHour, Limit::Usd(6.));
+    let dollars = e.check_at(&own(node), now).unwrap();
+    assert_eq!(dollars.statuses.len(), 1);
+    assert_eq!(dollars.statuses[0].basis, WindowBasis::Rolling);
+    assert_eq!(dollars.statuses[0].used_percent, None);
+    assert_eq!(dollars.state, AllocState::Over);
+}
+
+#[test]
+fn a_gemini_meter_cannot_clear_a_limit_for_unmetered_claude_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = hub(dir.path());
+    let now = Utc::now();
+    let provider = Provider::Antigravity;
+    let node = NodeId::Provider(provider);
+    let mut gemini = weekly_reading("A", 12., Duration::days(1));
+    gemini.provider = provider;
+    gemini.source = "agy_usage".into();
+    let mut third = gemini.clone();
+    third.scope = "group:3p".into();
+    third.observed_at = now + Duration::seconds(5);
+    third.used_percent = 89.;
+    let mut event = event("request", "S", "A", Duration::hours(1), 4.);
+    event.provider = provider;
+    let mut obs = session("S", None, "A");
+    obs.provider = Some(provider);
+    ingest(&mut e, vec![event], vec![obs], vec![gemini, third]);
+    for id in [node, "acct:antigravity:A".parse().unwrap()] {
+        put(&e, id.clone(), AllocWindow::Weekly, Limit::Percent(80.));
+        let query = CheckQuery {
+            own_only: true,
+            ..CheckQuery::new(id)
+        };
+        let before = e.check_at(&query, now).unwrap();
+        assert_eq!(before.state, AllocState::Unknown);
+        assert_eq!(before.statuses.len(), 2);
+        assert_eq!(before.statuses[0].pool, Some(QuotaPool::ThirdParty));
+        assert_eq!(before.statuses[0].used_usd, 4.);
+        assert_eq!(before.statuses[0].used_percent, None);
+        assert_eq!(before.statuses[1].used_percent, Some(12.));
+        let after = e.check_at(&query, now + Duration::seconds(6)).unwrap();
+        assert_eq!(after.state, AllocState::Over);
+        assert_eq!(after.statuses[0].used_percent, Some(89.));
+    }
+}
+
+#[test]
+fn percent_limits_need_a_plan_window_and_report_missing_meters() {
     let dir = tempfile::tempdir().unwrap();
     let e = hub(dir.path());
     let try_put = |node: NodeId, window, limit| {
@@ -462,13 +936,11 @@ fn percent_limits_need_a_plan_window_and_a_metered_provider() {
         "{}",
         err.message
     );
-    let err = try_put(
-        NodeId::Provider(Provider::Antigravity),
-        AllocWindow::Weekly,
-        Limit::Percent(10.0),
-    )
-    .unwrap_err();
-    assert_eq!(err.kind, ApiErrorKind::InvalidArgument);
+    let agy = NodeId::Provider(Provider::Antigravity);
+    try_put(agy.clone(), AllocWindow::Weekly, Limit::Percent(10.0)).unwrap();
+    let missing = check(&e, agy);
+    assert_eq!(missing.state, AllocState::Unknown);
+    assert!(missing.warnings[0].contains("reading"));
     try_put(acct("A"), AllocWindow::Weekly, Limit::Percent(10.0)).unwrap();
     try_put(
         NodeId::Project(PROJ.into()),
@@ -549,6 +1021,7 @@ fn misc_nodes_are_checked_against_the_current_windows_misc() {
     let mut e = hub(dir.path());
     misc_fixture(&mut e);
     let misc = |a: &str| NodeId::Misc {
+        scope: String::new(),
         provider: Provider::Claude,
         account_id: a.into(),
     };

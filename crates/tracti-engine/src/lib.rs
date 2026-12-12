@@ -285,10 +285,9 @@ impl Engine {
                 })?;
             }
         }
-        let fp = self.pricing.fingerprint();
+        let fp = self.pricing_fingerprint();
         if self.store.meta_get(PRICING_FP_KEY)?.as_deref() != Some(fp.as_str()) {
             self.reprice()?;
-            self.store.meta_set(PRICING_FP_KEY, &fp)?;
         }
         let rules_fp = format!(
             "v{RESOLVER_VERSION}:{:?}",
@@ -305,25 +304,21 @@ impl Engine {
         Ok(())
     }
 
+    // v2 repairs rows previously priced by taking maxima of fragment costs.
+    fn pricing_fingerprint(&self) -> String {
+        format!("v2:{}", self.pricing.fingerprint())
+    }
+
     /// Recompute every stored event's cost from the current price book.
     pub fn reprice(&mut self) -> Result<usize> {
-        let mut updates = Vec::new();
-        self.store.for_each_event(|key, model, tokens| {
-            let provider = key
-                .split(':')
-                .next()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(tracti_model::Provider::Claude);
-            updates.push((key.to_string(), self.pricing.cost(provider, model, &tokens)));
-        })?;
-        let n = updates.len();
+        let pricing = &self.pricing;
+        let fp = self.pricing_fingerprint();
         self.store.tx(|tx| {
-            for (key, cost) in &updates {
-                tx.set_event_cost(key, *cost)?;
-            }
-            Ok(())
-        })?;
-        Ok(n)
+            let count =
+                tx.reprice(|provider, model, tokens| pricing.cost(provider, model, tokens))?;
+            tx.meta_set(PRICING_FP_KEY, &fp)?;
+            Ok(count)
+        })
     }
 
     /// Re-run project resolution for every known working directory.

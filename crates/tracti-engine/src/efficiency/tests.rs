@@ -337,6 +337,7 @@ fn filters_limit_and_validation() {
     let err = e
         .efficiency(&EfficiencyQuery {
             filter: vec![NodeId::Misc {
+                scope: String::new(),
                 provider: tracti_model::Provider::Claude,
                 account_id: "x".into(),
             }],

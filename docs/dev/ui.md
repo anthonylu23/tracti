@@ -113,9 +113,8 @@ reset early  5h ×2 · weekly ×3
 ```
 
 per window, how many (`×2`, omitted for one); `tracti resets` has the detail.
-An account with usage but no meters
-(Antigravity, which names no account or plan on disk) is a one-line card:
-`antigravity · no plan meters` and its cost, after the metered cards.
+Usage without a matching meter appears after the metered cards on one line
+with its cost, for example `antigravity · no plan meters`.
 Cards fill as many columns as fit a usable meter (three at most), each
 going to the shortest column so a short card never leaves a hole beside a
 tall one. A card is drawn whole or not at all: when the plans do not fit,
@@ -270,6 +269,12 @@ estimate, `≈$6.20`, muted), limit (the worst allocation, only when
 allocations exist). A misc node without an estimate is not listed
 (unless it has an allocation). Below: the selected node's
 allocations as bars, then the edit form or delete prompt.
+
+The desktop keeps the active limit editor or removal confirmation outside
+the scrolling tree. Both clients show the target and a discard action
+when a draft's node disappeared or its original allocation changed. Antigravity
+has separate Gemini and Claude/GPT misc rows. Percentage warnings name
+the affected pool.
 
 *Flat.* Every session in range, latest first, in the order of every
 session list: last, provider (only with several), project, machine (only

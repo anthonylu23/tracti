@@ -15,9 +15,6 @@ use tracti_model::{
 };
 use tracti_store::usage::{SessionTotals, UNASSIGNED};
 
-/// Account id the usage tables use when no account is known.
-const UNKNOWN_ACCOUNT: &str = "unknown";
-
 type Key = (Provider, String);
 
 /// How recently a session must have been active to count as live.
@@ -88,12 +85,20 @@ impl Engine {
             .store
             .session_totals(from, to, filter)
             .map_err(internal)?;
+        Ok((self.index_sessions(totals.keys())?, totals))
+    }
+
+    fn index_sessions<'a>(&self, keys: impl Iterator<Item = &'a Key>) -> ApiResult<SessionSet> {
         let mut by_key: HashMap<Key, Session> = HashMap::new();
-        for s in self.store.all_sessions().map_err(internal)? {
+        for mut s in self.store.all_sessions().map_err(internal)? {
+            // Redact before deriving tree labels as well as list and detail responses.
+            if !self.config.privacy.session_titles {
+                s.title = None;
+            }
             by_key.insert((s.provider, s.session_id.clone()), s);
         }
         // Usage whose session line was never seen still needs a node.
-        for key in totals.keys() {
+        for key in keys {
             by_key.entry(key.clone()).or_insert_with(|| Session {
                 provider: key.0,
                 session_id: key.1.clone(),
@@ -124,7 +129,7 @@ impl Engine {
                 }
             }
         }
-        Ok((SessionSet { by_key, children }, totals))
+        Ok(SessionSet { by_key, children })
     }
 
     fn session_label(s: &Session) -> String {
@@ -230,7 +235,12 @@ impl TractiApi for Engine {
 
     fn tree(&self, q: &TreeQuery) -> ApiResult<TreeNode> {
         let filter: Vec<NodeId> = q.root.iter().cloned().collect();
-        let (set, totals) = self.session_set(q.from, q.to, &filter)?;
+        validate_filter(&filter)?;
+        let by_account = self
+            .store
+            .sessions_by_account(q.from, q.to, &filter)
+            .map_err(internal)?;
+        let set = self.index_sessions(by_account.values().flat_map(|map| map.keys()))?;
         let projects = self.project_names()?;
 
         /// Lineage deeper than this is treated as corrupt (e.g. a parent cycle).
@@ -292,23 +302,23 @@ impl TractiApi for Engine {
         // account → project → top-level sessions
         let mut groups: BTreeMap<(Provider, String), BTreeMap<String, Vec<TreeNode>>> =
             BTreeMap::new();
-        let roots: BTreeSet<Key> = totals.keys().map(|k| set.root_of(k)).collect();
-        for key in &roots {
-            let Some(node) = session_node(key, &set, &totals, 0) else {
-                continue;
-            };
-            let s = &set.by_key[key];
-            let acct = s.account_id.clone().unwrap_or_else(|| "unknown".into());
-            let proj = s
-                .project_id
-                .clone()
-                .unwrap_or_else(|| UNASSIGNED.to_string());
-            groups
-                .entry((s.provider, acct))
-                .or_default()
-                .entry(proj)
-                .or_default()
-                .push(node);
+        for (account, totals) in by_account {
+            let roots: BTreeSet<Key> = totals.keys().map(|k| set.root_of(k)).collect();
+            for key in &roots {
+                let Some(node) = session_node(key, &set, &totals, 0) else {
+                    continue;
+                };
+                let proj = set.by_key[key]
+                    .project_id
+                    .clone()
+                    .unwrap_or_else(|| UNASSIGNED.to_string());
+                groups
+                    .entry(account.clone())
+                    .or_default()
+                    .entry(proj)
+                    .or_default()
+                    .push(node);
+            }
         }
 
         fn sum_into(parent: &mut TreeNode) {
@@ -343,7 +353,12 @@ impl TractiApi for Engine {
         let accounts: HashMap<Key, Account> = self
             .accounts()?
             .into_iter()
-            .map(|a| ((a.provider, a.account_id.clone()), a))
+            .map(|a| {
+                (
+                    (a.provider, tracti_model::ids::account_key(&a.account_id)),
+                    a,
+                )
+            })
             .collect();
         let mut root = blank(None, TreeNodeKind::Root, "all usage".into());
         for ((provider, acct), by_project) in groups {
@@ -386,33 +401,43 @@ impl TractiApi for Engine {
             }
             sum_into(&mut anode);
             // Added after summing: misc is an estimate, never part of totals.
-            let share = if with_misc && acct != UNKNOWN_ACCOUNT {
-                self.plan_share(provider, &acct, q.from, q.to)
-                    .map_err(internal)?
-            } else {
-                None
-            };
-            if let Some(share) = share {
-                anode.plan = Some(PlanShare {
-                    local_cost_usd: None,
-                    percent_per_usd: None,
-                    misc_percent: None,
-                    misc_low: None,
-                    misc_high: None,
-                    est_cost_usd: None,
-                    confidence: None,
-                    ..share.clone()
-                });
-                let mut misc = blank(
-                    Some(NodeId::Misc {
-                        provider,
-                        account_id: acct.clone(),
-                    }),
-                    TreeNodeKind::Misc,
-                    "misc".into(),
-                );
-                misc.plan = Some(share);
-                anode.children.push(misc);
+            if let Some(id) = tracti_model::ids::account_id(&acct).filter(|_| with_misc) {
+                for &pool in tracti_model::QuotaPool::for_provider(provider) {
+                    let Some(share) = self
+                        .plan_share(provider, id, pool, q.from, q.to)
+                        .map_err(internal)?
+                    else {
+                        continue;
+                    };
+                    // An account with two independent pools has no single
+                    // plan percentage. Each misc child carries its own meter.
+                    let label = if pool == tracti_model::QuotaPool::Plan {
+                        anode.plan = Some(PlanShare {
+                            local_cost_usd: None,
+                            percent_per_usd: None,
+                            misc_percent: None,
+                            misc_low: None,
+                            misc_high: None,
+                            est_cost_usd: None,
+                            confidence: None,
+                            ..share.clone()
+                        });
+                        "misc".into()
+                    } else {
+                        format!("{} misc", pool.label())
+                    };
+                    let mut misc = blank(
+                        Some(NodeId::Misc {
+                            provider,
+                            account_id: id.to_owned(),
+                            scope: pool.scope().to_owned(),
+                        }),
+                        TreeNodeKind::Misc,
+                        label,
+                    );
+                    misc.plan = Some(share);
+                    anode.children.push(misc);
+                }
             }
             root.children.push(anode);
         }

@@ -78,9 +78,14 @@ allocations (window, limit, used, state) show below the tree.
 - `a` opens a form on the node: `Tab` or `←`/`→` picks the window (an
   existing allocation's, else weekly), and the limit is typed as `$50`,
   `50` (USD) or `20%` (plan percent, `five_hour` and `weekly` only).
-  `Enter` saves and `Esc` cancels.
+  `Enter` saves and `Esc` cancels. Changing the amount preserves any note.
+  For Antigravity, the compact limit display names the most urgent quota
+  pool. `tracti check <node>` lists the results for each pool.
 - `x` deletes one of the node's allocations after a `y`/`n` prompt (with
   several, pick the window first).
+- If a refresh changes the saved limit or hides the selected target,
+  `Esc` discards the stale draft or confirmation. Reopen it on the
+  intended node to edit the current value.
 
 Edits go through the API, so they work with `tracti --remote URL tui` too.
 See [usage.md](usage.md#plans-forecasts-misc-and-allocations) for what

@@ -514,12 +514,12 @@ fn alert_line(app: &App, s: &AllocationStatus, width: u16) -> Line<'static> {
         Limit::Usd(_) => fmt::usd(s.used_usd),
         Limit::Percent(_) => s.used_percent.map_or_else(|| "?".into(), pts),
     };
-    let name = app.filter_label(&s.allocation.node);
+    let name = s.labeled_node(app.filter_label(&s.allocation.node));
     let text = format!(
         "{} of {} {} allocation{}",
         used,
         limit_text(&s.allocation.limit),
-        s.allocation.window,
+        s.allocation.window.label(),
         s.fraction
             .map(|f| format!(" ({:.0}%)", f * 100.0))
             .unwrap_or_default(),

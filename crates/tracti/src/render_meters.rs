@@ -11,12 +11,22 @@ const MAX_PERIODS: usize = 20;
 /// Width of a period's sparkline.
 const TREND_WIDTH: usize = 24;
 
-pub(crate) fn window_label(kind: WindowKind, minutes: u64, scope: &str) -> String {
+pub(crate) fn window_label(
+    provider: tracti_model::Provider,
+    kind: WindowKind,
+    minutes: u64,
+    scope: &str,
+) -> String {
     let base = match kind {
         WindowKind::FiveHour => "5 hours".to_string(),
         WindowKind::Weekly => "weekly".to_string(),
         WindowKind::Other => format!("{minutes} min"),
     };
+    if let Some(pool) = tracti_model::QuotaPool::for_meter(provider, scope)
+        && pool != tracti_model::QuotaPool::Plan
+    {
+        return format!("{} {base}", pool.label());
+    }
     match scope.split_once(':') {
         // A limit of its own: a model's (`weekly Fable`) or a group of
         // models' (Antigravity's Claude and GPT models: `weekly 3p`).
@@ -85,7 +95,7 @@ pub fn history(series: &[MeterSeries]) {
                 .as_deref()
                 .map(|p| format!(" {p}"))
                 .unwrap_or_default(),
-            window_label(s.window, s.window_minutes, &s.scope),
+            window_label(s.provider, s.window, s.window_minutes, &s.scope),
             s.points.len(),
             fmt::local(first.observed_at, true),
             fmt::local(last.observed_at, true),
@@ -211,7 +221,7 @@ pub fn forecast(fs: &[WindowForecast]) {
         tab.add_row(vec![
             f.provider.to_string(),
             account(f.account_id.as_deref()),
-            window_label(f.window, f.window_minutes, &f.scope),
+            window_label(f.provider, f.window, f.window_minutes, &f.scope),
             if f.stale {
                 format!("({})", pct(f.used_percent))
             } else {
@@ -299,7 +309,7 @@ pub fn resets(
             u.provider.to_string(),
             account(u.account_id.as_deref()),
             u.plan.clone().unwrap_or_default(),
-            window_label(u.window, u.window_minutes, &u.scope),
+            window_label(u.provider, u.window, u.window_minutes, &u.scope),
             pct(u.used_percent),
             at,
             until,
@@ -340,7 +350,7 @@ pub fn resets(
             date(u.reset_by),
             u.provider.to_string(),
             account(u.account_id.as_deref()),
-            window_label(u.window, u.window_minutes, &u.scope),
+            window_label(u.provider, u.window, u.window_minutes, &u.scope),
             pct(u.before_percent),
             pct(u.after_percent),
             date(u.scheduled_at),
@@ -362,12 +372,48 @@ mod tests {
         assert_eq!(sparkline(&[0.0, 100.0, 0.0, 0.0], 2), "█▁");
         assert_eq!(sparkline(&[], 5), "");
         assert_eq!(
-            window_label(WindowKind::Weekly, 10080, "model:opus"),
+            window_label(
+                tracti_model::Provider::Claude,
+                WindowKind::Weekly,
+                10080,
+                "model:opus"
+            ),
             "weekly opus"
         );
-        assert_eq!(window_label(WindowKind::FiveHour, 300, ""), "5 hours");
         assert_eq!(
-            window_label(WindowKind::Weekly, 10080, "surface:chat"),
+            window_label(
+                tracti_model::Provider::Claude,
+                WindowKind::FiveHour,
+                300,
+                ""
+            ),
+            "5 hours"
+        );
+        assert_eq!(
+            window_label(
+                tracti_model::Provider::Antigravity,
+                WindowKind::FiveHour,
+                300,
+                ""
+            ),
+            "Gemini 5 hours"
+        );
+        assert_eq!(
+            window_label(
+                tracti_model::Provider::Antigravity,
+                WindowKind::Weekly,
+                10080,
+                "group:3p"
+            ),
+            "Claude/GPT weekly"
+        );
+        assert_eq!(
+            window_label(
+                tracti_model::Provider::Claude,
+                WindowKind::Weekly,
+                10080,
+                "surface:chat"
+            ),
             "weekly (chat)"
         );
     }

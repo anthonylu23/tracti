@@ -121,11 +121,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &mut App) {
             };
             let indent = "  ".repeat(r.depth);
             let misc = n.kind == TreeNodeKind::Misc;
-            let label = if misc {
-                "misc".to_string()
-            } else {
-                fmt::one_line(&n.label)
-            };
+            let label = fmt::one_line(&n.label);
             let style = match n.kind {
                 TreeNodeKind::Account => theme::strong(),
                 TreeNodeKind::Misc => theme::muted(),
@@ -203,15 +199,6 @@ fn window_abbrev(w: AllocWindow) -> &'static str {
     }
 }
 
-fn state_rank(s: AllocState) -> u8 {
-    match s {
-        AllocState::Ok => 0,
-        AllocState::Unknown => 1,
-        AllocState::Warn => 2,
-        AllocState::Over => 3,
-    }
-}
-
 fn state_style(s: AllocState) -> Style {
     match s {
         AllocState::Over => theme::danger(),
@@ -226,26 +213,17 @@ fn alloc_cell(a: &AlertsData, id: Option<&NodeId>) -> Cell<'static> {
     let Some(id) = id else {
         return Cell::from("");
     };
-    let mut st: Vec<&AllocationStatus> = a.for_node(id).collect();
-    if st.is_empty() {
+    let Some((s, others)) = a.limit_summary(id) else {
         return Cell::from("");
-    }
-    st.sort_by(|x, y| {
-        state_rank(y.state).cmp(&state_rank(x.state)).then(
-            y.fraction
-                .unwrap_or(0.0)
-                .total_cmp(&x.fraction.unwrap_or(0.0)),
-        )
-    });
-    let s = st[0];
+    };
     let mut text = format!(
         "{} {}",
         window_abbrev(s.allocation.window),
         s.fraction
             .map_or_else(|| "?".into(), |f| format!("{:.0}%", f * 100.0))
     );
-    if st.len() > 1 {
-        text.push_str(&format!(" +{}", st.len() - 1));
+    if others > 0 {
+        text.push_str(&format!(" +{others}"));
     }
     right_styled(text, state_style(s.state))
 }
@@ -302,6 +280,18 @@ fn draw_alloc_panel(f: &mut Frame, area: Rect, app: &App, id: &NodeId) {
                 Some(AllocState::Warn) => "near".to_string(),
                 _ => String::new(),
             };
+            if let Some(label) = st.and_then(|s| s.pool_label()) {
+                note = format!("{label} {note}").trim_end().to_owned();
+                for other in statuses
+                    .iter()
+                    .filter(|s| s.allocation.window == a.window)
+                    .skip(1)
+                {
+                    if let Some(pool) = other.pool_label() {
+                        note.push_str(&format!(" {} {pool} {}", glyph::SEP, alloc_used(other)));
+                    }
+                }
+            }
             if let Some(n) = st.and_then(|s| s.note.as_deref()) {
                 if !note.is_empty() {
                     note.push_str(&format!(" {} ", glyph::SEP));
@@ -354,6 +344,20 @@ fn draw_alloc_edit(f: &mut Frame, area: Rect, app: &App) {
         ..area
     };
     const KEY_W: usize = 8;
+    if let Some(problem) = app.alloc_problem() {
+        let (node, window, _) = edit.target();
+        if area.height >= 3 {
+            f.render_widget(
+                Paragraph::new(section(
+                    "limit draft",
+                    Some(format!("{} {window}", app.filter_label(node))),
+                )),
+                line(1),
+            );
+            f.render_widget(Paragraph::new(problem).style(theme::warn()), line(2));
+        }
+        return;
+    }
     match edit {
         TreeEdit::Form(form) => {
             let label = app.filter_label(&form.node);
@@ -407,9 +411,12 @@ fn draw_alloc_edit(f: &mut Frame, area: Rect, app: &App) {
             if area.height < 3 {
                 return;
             }
-            let spans = if let [(w, l)] = d.choices.as_slice() {
+            let spans = if let [a] = d.choices.as_slice() {
                 vec![
-                    Span::styled(format!("delete the {w} limit {l}? "), theme::danger()),
+                    Span::styled(
+                        format!("delete the {} limit {}? ", a.window, a.limit),
+                        theme::danger(),
+                    ),
                     Span::styled("y/n", theme::strong()),
                 ]
             } else {
@@ -417,8 +424,8 @@ fn draw_alloc_edit(f: &mut Frame, area: Rect, app: &App) {
                     format!("{:<KEY_W$}", "window"),
                     theme::muted(),
                 )];
-                for (i, (w, l)) in d.choices.iter().enumerate() {
-                    spans.push(chip(&format!("{w} {l}"), i == d.index));
+                for (i, a) in d.choices.iter().enumerate() {
+                    spans.push(chip(&format!("{} {}", a.window, a.limit), i == d.index));
                 }
                 spans.push(Span::styled(
                     format!("  {} delete? ", glyph::SEP),

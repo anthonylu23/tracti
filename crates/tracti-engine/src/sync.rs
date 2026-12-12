@@ -6,7 +6,6 @@ use crate::Engine;
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use tracti_model::{DetectedAccount, Provider, SYNC_PROTOCOL, SyncAccount, SyncBatch, SyncCursor};
-use tracti_store::PricedEvent;
 
 /// `tracti` version, reported to peers and by `status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,7 +41,13 @@ impl Engine {
         let store = &self.store;
         let me = self.machine.as_str();
         let events = store.export_events(me, cursor.events, limit)?;
-        let sessions = store.export_sessions(me, cursor.sessions, limit)?;
+        let mut sessions = store.export_sessions(me, cursor.sessions, limit)?;
+        // Older rows can predate opt-out. Preserve their cursor positions.
+        if !self.config.privacy.session_titles {
+            for (_, (session, _)) in &mut sessions {
+                session.title = None;
+            }
+        }
         let meters = store.export_meters(me, cursor.meters, limit)?;
         let mappings = store.export_mappings(me, cursor.mappings, limit)?;
         let allocations = store.export_allocations(cursor.allocations, limit)?;
@@ -68,6 +73,8 @@ impl Engine {
             plans: plans.last().map_or(cursor.plans, |r| r.0),
             launches: launches.last().map_or(cursor.launches, |r| r.0),
         };
+        let (events, event_sources) = events.into_iter().map(|r| r.1).unzip();
+        let (sessions, session_sources) = sessions.into_iter().map(|r| r.1).unzip();
         Ok(SyncBatch {
             protocol: SYNC_PROTOCOL,
             machine: self.machine_info(),
@@ -75,8 +82,10 @@ impl Engine {
             reset: false,
             accounts: store.export_accounts(me)?,
             mappings: mappings.into_iter().map(|r| r.1).collect(),
-            events: events.into_iter().map(|r| r.1).collect(),
-            sessions: sessions.into_iter().map(|r| r.1).collect(),
+            events,
+            event_sources,
+            sessions,
+            session_sources,
             meters: meters.into_iter().map(|r| r.1).collect(),
             allocations: allocations.into_iter().map(|r| r.1).collect(),
             plans: plans.into_iter().map(|r| r.1).collect(),
@@ -113,15 +122,16 @@ impl Engine {
             machine != self.machine,
             "the peer calls itself `{machine}`, which is this machine's name: give one of them another [machine] name"
         );
+        ensure!(
+            batch.event_sources.is_empty() || batch.event_sources.len() == batch.events.len(),
+            "event account sources do not match the events in this batch"
+        );
+        ensure!(
+            batch.session_sources.is_empty() || batch.session_sources.len() == batch.sessions.len(),
+            "session account sources do not match the sessions in this batch"
+        );
         let now = Utc::now();
-        let priced: Vec<PricedEvent> = batch
-            .events
-            .iter()
-            .map(|e| PricedEvent {
-                cost: self.pricing.cost(e.provider, &e.model, &e.tokens),
-                event: e.clone(),
-            })
-            .collect();
+        let pricing = &self.pricing;
         let labels: Vec<Option<String>> = batch
             .accounts
             .iter()
@@ -144,14 +154,20 @@ impl Engine {
             for p in &batch.plans {
                 tx.insert_plan(&p.account, machine, p.observed_at)?;
             }
-            tx.upsert_events(&priced, machine)?;
-            for s in &batch.sessions {
+            tx.merge_events(
+                &batch.events,
+                machine,
+                Some(&batch.event_sources),
+                |p, model, t| pricing.cost(p, model, t),
+            )?;
+            for (i, s) in batch.sessions.iter().enumerate() {
+                let source = batch.session_sources.get(i).copied().unwrap_or_default();
                 if strip_titles && s.title.is_some() {
                     let mut s = s.clone();
                     s.title = None;
-                    tx.upsert_session(&s, machine)?;
+                    tx.merge_session(&s, machine, source)?;
                 } else {
-                    tx.upsert_session(s, machine)?;
+                    tx.merge_session(s, machine, source)?;
                 }
             }
             for m in &batch.meters {

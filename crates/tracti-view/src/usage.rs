@@ -72,6 +72,21 @@ pub fn row_provider(r: &UsageRow) -> Option<Provider> {
     r.key.get(&Dim::Provider)?.parse().ok()
 }
 
+/// Match a raw account ID to the escaped grouping key returned by usage.
+/// Pass `None` for requests that have no owner.
+pub fn account_row<'a>(
+    rows: &'a [UsageRow],
+    provider: Provider,
+    id: Option<&str>,
+) -> Option<&'a UsageRow> {
+    rows.iter().find(|r| {
+        r.key.get(&Dim::Provider).map(String::as_str) == Some(provider.as_str())
+            && r.key
+                .get(&Dim::Account)
+                .is_some_and(|key| tracti_model::ids::account_id(key) == id)
+    })
+}
+
 /// A share as text: `41%`, `1.4%`, `<0.1%`.
 pub fn share_pct(frac: f64) -> String {
     let p = frac * 100.0;
@@ -163,4 +178,31 @@ pub fn legend(by_provider: &UsageTable) -> Vec<LegendRow<'_>> {
         })
         .filter(|l| l.row.requests > 0)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machines_and_cards_distinguish_missing_and_literal_unknown_accounts() {
+        let rows = ["unknown", "=unknown", "==unknown"].map(|key| UsageRow {
+            key: [(Dim::Provider, "claude".into()), (Dim::Account, key.into())].into(),
+            bucket_start: None,
+            tokens: Default::default(),
+            cost: Default::default(),
+            requests: 1,
+            unpriced_requests: 0,
+            estimated_requests: 0,
+            last_at: None,
+            sessions: 1,
+        });
+        for (id, expected) in [None, Some("unknown"), Some("=unknown")]
+            .into_iter()
+            .zip(&rows)
+        {
+            assert_eq!(account_row(&rows, Provider::Claude, id), Some(expected));
+            assert_eq!(account_row(&rows, Provider::Codex, id), None);
+        }
+    }
 }

@@ -7,7 +7,7 @@ resolver = "3"
 members = ["tracti-desktop"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 authors = ["Anthony Lu"]

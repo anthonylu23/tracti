@@ -297,6 +297,7 @@ pub enum AllocAction {
         /// Limit in percent of the account's plan window.
         #[arg(long)]
         percent: Option<f64>,
+        /// Set the note, or pass an empty string to clear it. Omit to keep it.
         #[arg(long)]
         note: Option<String>,
     },

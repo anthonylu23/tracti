@@ -8,6 +8,7 @@
 //! | Scope              | Meaning                                                    |
 //! |--------------------|------------------------------------------------------------|
 //! | `""`               | The plan-wide window (Claude `seven_day`, Codex primary).  |
+//! | `group:3p`        | Antigravity's Claude/GPT pool. Gemini has scope `""`. |
 //! | `model:<name>`     | A model-scoped limit (Claude `limits[]` `weekly_scoped`).  |
 //! | `surface:<key>`    | A surface's share of the window, in % of the limit (Claude `seven_day_breakdown`: `claude_code`, `chat`, `cowork`, `other`). |
 
@@ -16,6 +17,65 @@ use crate::ids::Provider;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Meters whose movements can be paired with local request costs. A
+/// surface breakdown belongs to its parent pool and is never a second limit.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPool {
+    Plan,
+    Gemini,
+    ThirdParty,
+}
+
+impl QuotaPool {
+    pub fn for_provider(provider: Provider) -> &'static [Self] {
+        match provider {
+            Provider::Antigravity => &[Self::Gemini, Self::ThirdParty],
+            _ => &[Self::Plan],
+        }
+    }
+
+    pub fn for_meter(provider: Provider, scope: &str) -> Option<Self> {
+        Self::for_provider(provider)
+            .iter()
+            .copied()
+            .find(|p| p.scope() == scope)
+    }
+
+    pub fn for_model(provider: Provider, model: &str) -> Option<Self> {
+        if provider != Provider::Antigravity {
+            return Some(Self::Plan);
+        }
+        // Model IDs may end in an effort level. Unknown enums and new
+        // families must not silently become Gemini usage.
+        let (family, _) = model.split_once('-')?;
+        if family.eq_ignore_ascii_case("gemini") {
+            Some(Self::Gemini)
+        } else if family.eq_ignore_ascii_case("claude") || family.eq_ignore_ascii_case("gpt") {
+            Some(Self::ThirdParty)
+        } else {
+            None
+        }
+    }
+
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::Plan | Self::Gemini => "",
+            Self::ThirdParty => "group:3p",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Gemini => "Gemini",
+            Self::ThirdParty => "Claude/GPT",
+        }
+    }
+}
 
 /// `GET /v1/meters/history`: readings of the matching meters.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -39,7 +39,7 @@ fn ev(
 fn seeded() -> Store {
     let mut s = Store::open_in_memory().unwrap();
     s.tx(|tx| {
-        tx.upsert_events(
+        tx.seed_events(
             &[
                 ev(
                     "k1",
@@ -102,11 +102,11 @@ fn seeded() -> Store {
 fn duplicate_events_merge_by_max() {
     let mut s = Store::open_in_memory().unwrap();
     s.tx(|tx| {
-        tx.upsert_events(
+        tx.seed_events(
             &[ev("k", Provider::Claude, "S", 1, "m", 0, Some(0.0))],
             "m1",
         )?;
-        tx.upsert_events(
+        tx.seed_events(
             &[ev("k", Provider::Claude, "S", 2, "m", 7, Some(2.0))],
             "m1",
         )?;
@@ -168,7 +168,7 @@ fn counts_distinct_top_level_sessions() {
     assert_eq!(t.total.sessions, 2);
     // Re-ingesting the same events changes nothing.
     s.tx(|tx| {
-        tx.upsert_events(
+        tx.seed_events(
             &[ev(
                 "k2",
                 Provider::Claude,

@@ -113,7 +113,7 @@ pub fn check(r: &CheckResult) {
             (None, _) => "–".into(),
         };
         t.add_row(vec![
-            Cell::new(short_node(&s.allocation.node)),
+            Cell::new(s.labeled_node(short_node(&s.allocation.node))),
             Cell::new(s.allocation.window.to_string()),
             Cell::new(limit(&s.allocation.limit)),
             Cell::new(used(s)),
@@ -139,7 +139,7 @@ pub fn check(r: &CheckResult) {
         if let Some(n) = &s.note {
             println!(
                 "note: {} {}: {n}",
-                short_node(&s.allocation.node),
+                s.labeled_node(short_node(&s.allocation.node)),
                 s.allocation.window
             );
         }
@@ -169,7 +169,7 @@ pub fn warn_stderr(api: &dyn TractiApi, tz_offset_secs: i32) {
             };
             eprintln!(
                 "tracti: {} {what} its {} allocation: {} of {}{}",
-                s.allocation.node,
+                s.labeled_node(s.allocation.node.to_string()),
                 s.allocation.window,
                 used(s),
                 limit(&s.allocation.limit),

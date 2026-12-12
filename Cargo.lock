@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "tracti"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-client"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_html_form",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-collect"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-model"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "schemars",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-release"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-sync"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-tui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-view"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",

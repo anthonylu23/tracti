@@ -44,6 +44,7 @@ Filters, `check` and allocations name nodes by typed id:
 | model | `model:<id>` |
 | tag | `tag:<t>` (also matches tags below it: `tag:team` ⊇ `team/lane-3`) |
 | misc estimate | `misc:<provider>:<account>` (tree, check and allocations only) |
+| Antigravity Claude/GPT misc | `misc:antigravity:group:3p:<account>` |
 
 Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json`, …).
 
@@ -85,7 +86,10 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 
 - Grouping by tag counts a request under each of its tags, so tag rows can
   add up to more than the total; the total row is correct.
-- Antigravity's account is a hash of its Google login (`g-…`). Its plan
-  meters are the Gemini models' windows (`5 hours`, `weekly`) and the
-  Claude and GPT models' (`5 hours 3p`, `weekly 3p`).
+- Antigravity's account is a hash of its Google login (`g-…`). Compare
+  Gemini (`scope: ""`) and Claude/GPT (`scope: "group:3p"`) independently.
+  A percentage limit checks each pool. Read all `statuses` from `check`.
+  Combined five-hour and weekly dollar limits use rolling windows.
+- `acct:<provider>:unknown` selects requests with no known owner. An amount
+  edit preserves the allocation note. Pass `--note ""` only to clear it.
 - A misc node is an estimate beside measured usage, never part of totals.

@@ -75,15 +75,6 @@ fn window_abbrev(w: AllocWindow) -> &'static str {
     }
 }
 
-fn state_rank(s: AllocState) -> u8 {
-    match s {
-        AllocState::Ok => 0,
-        AllocState::Unknown => 1,
-        AllocState::Warn => 2,
-        AllocState::Over => 3,
-    }
-}
-
 fn state_color(p: Paint, s: AllocState) -> Color {
     match s {
         AllocState::Over => p.danger,
@@ -97,26 +88,17 @@ fn alloc_text(p: Paint, a: &AlertsData, id: Option<&NodeId>) -> (String, Color) 
     let Some(id) = id else {
         return (String::new(), p.muted);
     };
-    let mut st: Vec<&AllocationStatus> = a.for_node(id).collect();
-    if st.is_empty() {
+    let Some((s, others)) = a.limit_summary(id) else {
         return (String::new(), p.muted);
-    }
-    st.sort_by(|x, y| {
-        state_rank(y.state).cmp(&state_rank(x.state)).then(
-            y.fraction
-                .unwrap_or(0.0)
-                .total_cmp(&x.fraction.unwrap_or(0.0)),
-        )
-    });
-    let s = st[0];
+    };
     let mut t = format!(
         "{} {}",
         window_abbrev(s.allocation.window),
         s.fraction
             .map_or_else(|| "?".into(), |f| format!("{:.0}%", f * 100.0))
     );
-    if st.len() > 1 {
-        t.push_str(&format!(" +{}", st.len() - 1));
+    if others > 0 {
+        t.push_str(&format!(" +{others}"));
     }
     (t, state_color(p, s.state))
 }
@@ -154,6 +136,10 @@ fn tree(s: &State, c: Ctx) -> El {
         let misc = n.kind == TreeNodeKind::Misc;
         // A misc node with nothing to estimate says nothing.
         if misc
+            && !selected
+            && n.id
+                .as_ref()
+                .is_none_or(|id| s.allocations_of(id).is_empty())
             && plan_text(n.kind, n.plan.as_ref()).0.is_empty()
             && n.plan.as_ref().and_then(|x| x.est_cost_usd).is_none()
         {
@@ -241,13 +227,15 @@ fn tree(s: &State, c: Ctx) -> El {
         );
     }
     let mut out = col().gap(26.0).child(table);
-    if let Some(panel) = alloc_panel(s, c) {
+    if s.alloc.is_none()
+        && let Some(panel) = alloc_panel(s, c)
+    {
         out = out.child(panel);
     }
     out
 }
 
-/// The selected node's allocations as bars, and the editor.
+/// The selected node's limits while the editor is closed.
 fn alloc_panel(s: &State, c: Ctx) -> Option<El> {
     let p = c.p;
     let node = s.tree.selected_node()?;
@@ -298,7 +286,13 @@ fn alloc_panel(s: &State, c: Ctx) -> Option<El> {
                         .color(p.muted)
                         .w(60.0),
                 )
-                .child(share_bar(p, frac.unwrap_or(0.0), 160.0, color, false))
+                .child(share_bar(
+                    p,
+                    frac.unwrap_or(0.0),
+                    (c.width - 440.0).clamp(28.0, 160.0),
+                    color,
+                    false,
+                ))
                 .child(num_strong(
                     frac.map_or_else(|| "?".into(), |x| format!("{:.0}%", x * 100.0)),
                     44.0,
@@ -318,24 +312,88 @@ fn alloc_panel(s: &State, c: Ctx) -> Option<El> {
                         .role("button")
                         .font(theme::SMALL)
                         .color(p.accent)
-                        .on_press(move |s: &mut State| s.delete_alloc(nid.clone(), w)),
+                        .on_press(move |s: &mut State| s.begin_alloc(nid.clone(), w, true)),
+                ),
+        );
+        let pools: Vec<_> = statuses
+            .iter()
+            .filter(|st| st.allocation.window == a.window)
+            .filter_map(|st| {
+                Some(format!(
+                    "{} {}",
+                    st.pool_label()?,
+                    st.used_percent
+                        .map_or_else(|| "unknown".to_owned(), |pct| format!("{pct:.1}%"))
+                ))
+            })
+            .collect();
+        if !pools.is_empty() {
+            out = out.child(note(p, pools.join("  ·  ")));
+        }
+    }
+    Some(
+        out.child(
+            row()
+                .pt(4.0)
+                .child(button(p, "alloc-open", "Set limit", |s| s.open_alloc())),
+        ),
+    )
+}
+
+/// This panel lives outside the tree's scroll area. It must still render
+/// when a refresh removes the last row or selects a different project.
+pub(super) fn alloc_editor(s: &State, c: Ctx) -> Option<El> {
+    let f = s.alloc.as_ref()?;
+    let p = c.p;
+    if let Some(reason) = s.alloc_problem(f) {
+        return Some(
+            col()
+                .key("alloc-stale")
+                .gap(8.0)
+                .child(section(
+                    p,
+                    "Limit draft",
+                    Some(format!("{} · {}", f.node, window_abbrev(f.window))),
+                ))
+                .child(note(p, reason))
+                .child(
+                    row().child(button(p, "alloc-discard", "Discard draft", |s| {
+                        s.alloc = None
+                    })),
                 ),
         );
     }
-    match &s.alloc {
-        Some(f) => out = out.child(alloc_form(s, p, f)),
-        None => {
-            out = out.child(
+    let target = s.tree.selected_node()?.label.clone();
+    let mut editor = col().key("alloc-panel").gap(8.0);
+    if f.removing {
+        editor = editor
+            .child(section(p, "Remove limit", Some(target)))
+            .child(note(
+                p,
+                format!(
+                    "Remove the {} limit of {} from {}?",
+                    f.window.label(),
+                    f.limit.text,
+                    f.node
+                ),
+            ))
+            .child(
                 row()
-                    .pt(4.0)
-                    .child(button(p, "alloc-open", "Set limit", |s| s.open_alloc())),
+                    .gap(8.0)
+                    .child(button(p, "alloc-cancel", "Cancel", |s| s.alloc = None))
+                    .child(button(p, "alloc-confirm-remove", "Remove limit", |s| {
+                        s.confirm_remove_alloc()
+                    })),
             );
-        }
+    } else {
+        editor = editor
+            .child(section(p, "Set limit", Some(target)))
+            .child(alloc_form(p, f, c.width));
     }
-    Some(out)
+    Some(editor)
 }
 
-fn alloc_form(_s: &State, p: Paint, f: &crate::state::AllocForm) -> El {
+fn alloc_form(p: Paint, f: &crate::state::AllocForm, width: f32) -> El {
     let mut windows = row()
         .gap(2.0)
         .items_center()
@@ -368,39 +426,35 @@ fn alloc_form(_s: &State, p: Paint, f: &crate::state::AllocForm) -> El {
                 .on_edit(|s: &mut State| &mut s.alloc.as_mut().expect("form open").limit)
                 .on_submit(|s: &mut State, _| s.save_alloc()),
         );
-    let mut c = col()
-        .key("alloc-form")
-        .gap(10.0)
-        .pt(6.0)
-        .child(windows)
-        .child(
-            row()
-                .gap(12.0)
-                .items_center()
-                .child(text("Limit").font(theme::BODY).color(p.muted).w(60.0))
-                .child(input)
-                .child(
-                    text("$50, or 20% of a 5h or weekly window")
-                        .font(theme::SMALL)
-                        .color(p.faint),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .pl(72.0)
-                .child(button(
-                    p,
-                    "alloc-save",
-                    if f.saving.is_some() {
-                        "Saving…"
-                    } else {
-                        "Save"
-                    },
-                    |s| s.save_alloc(),
-                ))
-                .child(button(p, "alloc-cancel", "Cancel", |s| s.alloc = None)),
-        );
+    let amount = row()
+        .gap(12.0)
+        .items_center()
+        .child(text("Limit").font(theme::BODY).color(p.muted).w(60.0))
+        .child(input);
+    let hint = match f.window {
+        AllocWindow::Day | AllocWindow::Month => "Amount in USD, e.g. $50",
+        _ => "USD or plan share, e.g. $50 or 20%",
+    };
+    let actions = row()
+        .gap(8.0)
+        .child(button(
+            p,
+            "alloc-save",
+            if f.saving.is_some() {
+                "Saving…"
+            } else {
+                "Save"
+            },
+            |s| s.save_alloc(),
+        ))
+        .child(button(p, "alloc-cancel", "Cancel", |s| s.alloc = None));
+    let hint = text(hint).font(theme::SMALL).color(p.muted);
+    let mut c = col().key("alloc-form").gap(8.0).child(windows);
+    c = if width >= 640.0 {
+        c.child(amount.child(actions).child(hint))
+    } else {
+        c.child(amount.child(actions)).child(hint.pl(72.0))
+    };
     if let Some(e) = &f.error {
         c = c.child(text(e.clone()).font(theme::SMALL).color(p.danger).pl(72.0));
     }
@@ -578,7 +632,10 @@ fn detail(s: &State, p: Paint, now: DateTime<Utc>) -> El {
         format!("{} · {}", sess.provider, fmt::short_id(&sess.session_id)),
     ));
     if let Some(a) = &sess.account_id {
-        c = c.child(kv("Account", s.account_name(a)));
+        c = c.child(kv(
+            "Account",
+            s.account_name(&tracti_model::ids::account_key(a)),
+        ));
     }
     if !sess.models.is_empty() {
         c = c.child(kv("Models", sess.models.join(", ")));
