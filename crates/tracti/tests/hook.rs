@@ -51,9 +51,17 @@ impl Env {
     /// A fake `rex` on PATH running `body`.
     fn rex(&self, body: &str) {
         let path = self.p("bin/rex");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = warm-up ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS checks a new executable on its first run, which can take
+        // longer than the hook waits for rex: run it once first.
+        let warm = Command::new(&path).arg("warm-up").status().unwrap();
+        assert!(warm.success());
     }
 
     /// Run the hook; (exit code, stdout, stderr).
