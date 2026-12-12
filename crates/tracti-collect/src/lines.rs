@@ -1,4 +1,5 @@
-//! Incremental reading of append-only JSONL files.
+//! Incremental reading of append-only JSONL files, and whole reads of
+//! zstd-compressed ones.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -33,6 +34,33 @@ pub fn for_each_line(path: &Path, offset: u64, mut f: impl FnMut(&[u8])) -> std:
     Ok(pos)
 }
 
+/// Call `f` with every line of a zstd-compressed JSONL file (without the
+/// trailing newline) and return the file's compressed size.
+///
+/// A compressed file is finished (Codex compresses rollouts once they are
+/// done), so it is read whole, including a last line without a newline. The
+/// returned size becomes the scan cursor: the engine compares it with the
+/// file's size, so an unchanged file is skipped on later passes and a
+/// rewritten one is read again from the start.
+pub fn for_each_line_zst(path: &Path, mut f: impl FnMut(&[u8])) -> std::io::Result<u64> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(file)?);
+    let mut buf = Vec::with_capacity(64 * 1024);
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.is_empty() {
+            f(line);
+        }
+    }
+    Ok(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,5 +89,36 @@ mod tests {
         .unwrap();
         assert_eq!(seen, ["three", "four"]);
         assert_eq!(end2, std::fs::metadata(&p).unwrap().len());
+    }
+
+    #[test]
+    fn compressed_files_are_read_whole_including_an_unterminated_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.jsonl.zst");
+        std::fs::write(
+            &p,
+            zstd::stream::encode_all(&b"one\r\n\ntwo\nthree"[..], 0).unwrap(),
+        )
+        .unwrap();
+
+        let mut seen = Vec::new();
+        let end =
+            for_each_line_zst(&p, |l| seen.push(String::from_utf8_lossy(l).to_string())).unwrap();
+        assert_eq!(seen, ["one", "two", "three"]);
+        assert_eq!(
+            end,
+            std::fs::metadata(&p).unwrap().len(),
+            "the compressed size"
+        );
+    }
+
+    #[test]
+    fn a_damaged_compressed_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.jsonl.zst");
+        let mut z = zstd::stream::encode_all(&b"one\ntwo\n"[..], 0).unwrap();
+        z.truncate(z.len() - 3);
+        std::fs::write(&p, z).unwrap();
+        assert!(for_each_line_zst(&p, |_| {}).is_err());
     }
 }

@@ -61,6 +61,17 @@ a display name, the derived name includes the multiplier.
 Location: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` and
 `~/.codex/archived_sessions/`. `$CODEX_HOME` overrides `~/.codex`.
 
+**Finished rollouts are compressed** to `rollout-<ts>-<id>.jsonl.zst` (a
+zstd frame, magic `28 b5 2f fd`) in the same directories, and the plain
+file goes. Seen with Codex 0.177 on two Macs: 328 compressed and 1 live
+plain rollout on one, 3,110 and 193 on the other, dated back to 2025, so
+most history is compressed. The decompressed text is the same JSONL, with
+an `ordinal` on every line, but without a final newline. A compressed file
+is read whole each time it changes, from a fresh context, and its cursor is
+its compressed size; keys (`response_id`, or the thread and `ordinal` for
+fallback deltas) are the same as the plain file's, so a rollout read before
+and after compression counts once.
+
 Each line is `{timestamp, ordinal, type, payload}`.
 
 - The **first** `session_meta` describes the file's own thread: `id`,

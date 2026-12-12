@@ -126,7 +126,10 @@ pub(crate) fn scan(
     offset: u64,
     ctx: serde_json::Value,
 ) -> anyhow::Result<crate::ScanOutput> {
-    let mut ctx: Ctx = if ctx.is_null() {
+    // A compressed rollout is read whole every time, so it starts from a
+    // fresh context; its stable keys keep a re-read from double counting.
+    let compressed = crate::is_compressed_jsonl(path);
+    let mut ctx: Ctx = if ctx.is_null() || compressed {
         Ctx::default()
     } else {
         serde_json::from_value(ctx).unwrap_or_default()
@@ -138,7 +141,7 @@ pub(crate) fn scan(
     };
     let mut bad_lines = 0usize;
 
-    let end = crate::lines::for_each_line(path, offset, |raw| {
+    let mut on_line = |raw: &[u8]| {
         let line: Line = match serde_json::from_slice(raw) {
             Ok(l) => l,
             Err(_) => {
@@ -286,7 +289,12 @@ pub(crate) fn scan(
             }
             _ => {}
         }
-    })?;
+    };
+    let end = if compressed {
+        crate::lines::for_each_line_zst(path, &mut on_line)?
+    } else {
+        crate::lines::for_each_line(path, offset, &mut on_line)?
+    };
 
     if bad_lines > 0 {
         tracing::debug!(path = %path.display(), bad_lines, "skipped unparseable lines");
@@ -478,6 +486,42 @@ mod tests {
             Some("https://github.com/me/repo.git")
         );
         assert_eq!(s.kind, Some(SessionKind::Main));
+    }
+
+    #[test]
+    fn a_compressed_rollout_gives_the_same_records_as_the_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fallback deltas (no records), as in older rollouts; Codex writes the
+        // compressed file without a final newline.
+        let lines = [
+            META,
+            TURN,
+            r#"{"timestamp":"2026-12-01T10:00:02Z","ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10}}}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:03Z","ordinal":3,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250,"cached_input_tokens":90,"output_tokens":30}}}}"#,
+        ];
+        let plain = write(dir.path(), &lines);
+        let zst = dir.path().join("rollout.jsonl.zst");
+        std::fs::write(
+            &zst,
+            zstd::stream::encode_all(lines.join("\n").as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+
+        let a = scan(&plain, 0, serde_json::Value::Null).unwrap();
+        // A cursor and context left by an earlier pass are ignored: the file
+        // is read whole from a fresh context.
+        let b = scan(&zst, 7, a.ctx.clone()).unwrap();
+        let summary = |o: &crate::ScanOutput| {
+            o.batch
+                .events
+                .iter()
+                .map(|e| (e.key.clone(), e.tokens))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&a).len(), 2);
+        assert_eq!(summary(&a), summary(&b), "same keys, same tokens");
+        assert_eq!(b.batch.sessions[0].session_id, "T1");
+        assert_eq!(b.end_offset, std::fs::metadata(&zst).unwrap().len());
     }
 
     #[test]
