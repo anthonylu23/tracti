@@ -1,5 +1,8 @@
 //! The public release feed used by both local and remote clients.
 
+#[cfg(unix)]
+pub mod install;
+
 use semver::Version;
 use serde::Deserialize;
 use std::time::Duration;
@@ -20,15 +23,19 @@ impl Entry {
             return None;
         }
         let tag = self.tag_name;
-        let version = Version::parse(tag.strip_prefix('v').unwrap_or(&tag)).ok()?;
-        let installed = Version::parse(current).ok()?;
-        // A tag is also shown in a shell command. Accept only stable
-        // major.minor.patch releases, as produced by the release workflow.
-        (version.pre.is_empty()
-            && version.build.is_empty()
-            && version.cmp_precedence(&installed).is_gt())
-        .then_some(Release { tag })
+        is_newer(&tag, current).then_some(Release { tag })
     }
+}
+
+/// Both the update notice and local installation require a stable release.
+pub fn is_newer(tag: &str, current: &str) -> bool {
+    let Ok(version) = Version::parse(tag.strip_prefix('v').unwrap_or(tag)) else {
+        return false;
+    };
+    let Ok(installed) = Version::parse(current) else {
+        return false;
+    };
+    version.pre.is_empty() && version.build.is_empty() && version.cmp_precedence(&installed).is_gt()
 }
 
 pub fn available_update(current: &str) -> ApiResult<Option<Release>> {

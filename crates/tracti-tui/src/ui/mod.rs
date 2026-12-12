@@ -86,12 +86,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if app.show_update
         && let Some(release) = &app.update
     {
-        draw_update(f, release);
+        draw_update(f, release, app.can_install);
     }
 }
 
-fn draw_update(f: &mut Frame, release: &tracti_model::Release) {
-    let height = if f.area().width < 64 { 17 } else { 13 };
+fn draw_update(f: &mut Frame, release: &tracti_model::Release, can_install: bool) {
+    let height = if f.area().width < 64 { 18 } else { 14 };
     let area = f
         .area()
         .centered(Constraint::Length(94), Constraint::Length(height));
@@ -114,6 +114,11 @@ fn draw_update(f: &mut Frame, release: &tracti_model::Release) {
         Line::raw("To install from source, run"),
         Line::styled(crate::app::install_command(release), theme::accent()),
         Line::raw(""),
+        if can_install {
+            Line::styled("enter  update and restart", theme::strong())
+        } else {
+            Line::raw("")
+        },
         Line::raw("q  quit and print instructions"),
         Line::raw("esc  back    d  dismiss"),
     ];

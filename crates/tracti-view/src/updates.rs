@@ -11,14 +11,18 @@ const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 // Both interactive loops tick at least every two seconds. A long wall-clock
 // gap also detects suspend on platforms whose monotonic clock stops in sleep.
 const WAKE_GAP: Duration = Duration::from_secs(30);
-type Answer = ApiResult<Option<Release>>;
+type Answer<T> = ApiResult<T>;
 
-pub struct Checks {
-    lookup: Arc<dyn Fn() -> Answer + Send + Sync>,
-    pending: Option<Receiver<Answer>>,
+pub struct Checks<T = Option<Release>> {
+    lookup: Arc<dyn Fn() -> Answer<T> + Send + Sync>,
+    pending: Option<Receiver<Answer<T>>>,
     last_start: Instant,
     last_tick: SystemTime,
     recheck: bool,
+}
+
+pub fn enabled(no_poll: bool) -> bool {
+    !no_poll && std::env::var_os("TRACTI_NO_UPDATE_CHECK").is_none()
 }
 
 pub fn check(
@@ -26,14 +30,14 @@ pub fn check(
     current: &'static str,
     no_poll: bool,
 ) -> Option<Checks> {
-    if no_poll || std::env::var_os("TRACTI_NO_UPDATE_CHECK").is_some() {
+    if !enabled(no_poll) {
         return None;
     }
     Some(Checks::start(move || api.available_update(current)))
 }
 
-impl Checks {
-    pub fn start(lookup: impl Fn() -> Answer + Send + Sync + 'static) -> Self {
+impl<T: Send + 'static> Checks<T> {
+    pub fn start(lookup: impl Fn() -> Answer<T> + Send + Sync + 'static) -> Self {
         let mut checks = Self {
             lookup: Arc::new(lookup),
             pending: None,
@@ -67,13 +71,22 @@ impl Checks {
         self.pending = Some(rx);
     }
 
+    /// Discard a pending reply when the selected components changed.
+    pub fn invalidate(&mut self) {
+        if self.running() {
+            self.recheck = true;
+        } else {
+            self.request();
+        }
+    }
+
     /// An active download suspends checks. Keep its duration from being
     /// mistaken for sleep and immediately retrying a slow failed download.
     pub fn pause(&mut self) {
         self.last_tick = SystemTime::now();
     }
 
-    pub fn poll(&mut self) -> Option<Answer> {
+    pub fn poll(&mut self) -> Option<Answer<T>> {
         let now = SystemTime::now();
         let gap = now.duration_since(self.last_tick).unwrap_or_default();
         self.last_tick = now;
@@ -104,7 +117,7 @@ impl Checks {
 mod tests {
     use super::*;
 
-    fn answer(checks: &mut Checks) -> Answer {
+    fn answer(checks: &mut Checks) -> Answer<Option<Release>> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(answer) = checks.poll() {

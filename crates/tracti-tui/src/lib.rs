@@ -103,11 +103,20 @@ pub fn run(
         restore_terminal();
         return Err(e.into());
     }
+    #[cfg(unix)]
+    let installation = opts
+        .update_check
+        .as_ref()
+        .and_then(|_| tracti_release::install::Installation::current_cli().ok());
     let result = Terminal::new(CrosstermBackend::new(stdout()))
         .map_err(anyhow::Error::from)
         .and_then(|mut terminal| {
             let mut app = app::App::new(events.is_some());
             app.can_rescan = can_rescan;
+            #[cfg(unix)]
+            {
+                app.can_install = installation.is_some();
+            }
             app.sync_now = opts.sync_now;
             let result = event_loop(
                 &mut terminal,
@@ -118,10 +127,24 @@ pub fn run(
                 opts.refresh,
                 opts.update_check,
             );
-            result.map(|()| app.update.filter(|_| app.show_update))
+            result.map(|()| {
+                app.update
+                    .filter(|_| app.show_update)
+                    .map(|r| (r, app.install_update))
+            })
         });
     restore_terminal();
-    if let Some(release) = result? {
+    if let Some((release, install)) = result? {
+        #[cfg(unix)]
+        if install && let Some(target) = installation {
+            use std::os::unix::process::CommandExt;
+            eprintln!("Installing {}…", release.tag);
+            target.prepare(&release)?.install()?;
+            return Err(std::process::Command::new(target.path())
+                .args(std::env::args_os().skip(1))
+                .exec()
+                .into());
+        }
         // Leave a selectable URL and command in the normal shell buffer.
         println!("{}\n{}", release.url(), app::install_command(&release));
     }

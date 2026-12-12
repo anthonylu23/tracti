@@ -652,6 +652,8 @@ pub struct App {
     pub show_help: bool,
     pub update: Option<tracti_model::Release>,
     pub show_update: bool,
+    pub(crate) can_install: bool,
+    pub(crate) install_update: bool,
     dismissed_update: Option<tracti_model::Release>,
     pub quit: bool,
     /// A live update stream was attached (peer pulls, or `tracti serve` events).
@@ -713,6 +715,8 @@ impl App {
             show_help: false,
             update: None,
             show_update: false,
+            can_install: false,
+            install_update: false,
             dismissed_update: None,
             quit: false,
             has_events,
@@ -1343,6 +1347,11 @@ impl App {
         if self.show_update {
             match key.code {
                 KeyCode::Char('q') => self.quit = true,
+                #[cfg(unix)]
+                KeyCode::Enter if self.can_install => {
+                    self.install_update = true;
+                    self.quit = true;
+                }
                 KeyCode::Char('d') => {
                     self.dismissed_update = self.update.take();
                     self.show_update = false;

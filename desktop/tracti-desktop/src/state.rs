@@ -1368,6 +1368,7 @@ impl State {
         if on && !self.updates.supported() {
             return;
         }
+        self.settings.include_cli = Some(self.settings.include_cli());
         self.settings.auto_update = on;
         if let Some(path) = &self.settings_path
             && let Err(e) = self.settings.save(path)
@@ -1379,6 +1380,21 @@ impl State {
             }
         }
         self.updates.set_auto(on);
+    }
+
+    pub fn toggle_include_cli(&mut self) {
+        let on = !self.settings.include_cli();
+        self.settings.include_cli = Some(on);
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.settings.save(path)
+        {
+            self.error(format!("can't save settings: {e:#}"));
+            if on {
+                self.settings.include_cli = Some(false);
+                return;
+            }
+        }
+        self.updates.selection_changed(on);
     }
 
     pub fn set_refresh_secs(&mut self, secs: u64) {
@@ -1484,7 +1500,9 @@ impl State {
     /// Drain replies and events, and refresh on a timer. Called at the
     /// start of every frame; true when anything changed.
     pub fn poll(&mut self, t: f64) -> bool {
-        let mut changed = self.updates.poll(self.settings.auto_update);
+        let mut changed = self
+            .updates
+            .poll(self.settings.auto_update, self.settings.include_cli());
         let replies: Vec<Reply> = self
             .replies
             .as_ref()

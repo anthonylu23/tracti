@@ -70,6 +70,8 @@ pub struct Settings {
     /// Rescan and reload this often, in seconds; 0 turns the timer off.
     pub refresh_secs: u64,
     pub auto_update: bool,
+    // An existing desktop-only opt-in must not silently gain CLI writes.
+    pub include_cli: Option<bool>,
 }
 
 impl Default for Settings {
@@ -79,11 +81,16 @@ impl Default for Settings {
             range: Range::Week.label().into(),
             refresh_secs: 60,
             auto_update: false,
+            include_cli: None,
         }
     }
 }
 
 impl Settings {
+    pub fn include_cli(&self) -> bool {
+        self.include_cli.unwrap_or(!self.auto_update)
+    }
+
     pub fn range(&self) -> Range {
         RANGES
             .into_iter()
@@ -131,6 +138,7 @@ mod tests {
             range: "30d".into(),
             refresh_secs: 300,
             auto_update: true,
+            include_cli: Some(true),
         };
         s.save(&path).expect("save");
         assert_eq!(Settings::load(&path), s);
@@ -140,5 +148,8 @@ mod tests {
         assert_eq!(partial.appearance, Appearance::Light);
         assert_eq!(partial.refresh_secs, 60);
         assert!(!partial.auto_update);
+        assert!(partial.include_cli());
+        std::fs::write(&path, "auto_update = true\n").unwrap();
+        assert!(!Settings::load(&path).include_cli());
     }
 }

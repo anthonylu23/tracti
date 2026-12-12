@@ -14,9 +14,11 @@ every key and `q` quits.
 
 The TUI checks GitHub for a newer stable release at launch, every six
 hours and after sleep. If the header
-shows `U update`, press `U` for the download link and a Cargo install
-command. Press `q` in that panel to quit and print both in your terminal,
-`Esc` to return or `d` to hide that version until next launch.
+shows `U update`, press `U` to see details. On a [supported CLI
+installation](install.md#upgrade), `Enter` downloads and verifies the CLI,
+then restarts the TUI with the same arguments. This updates only the CLI.
+Press `q` in the panel to quit and print the download link and Cargo
+command, `Esc` to return or `d` to hide that version until next launch.
 [Update checks](privacy.md#update-checks) work the same with `--remote`.
 
 Data syncs on a timer (every 30 seconds), on `R` and when a peer brings

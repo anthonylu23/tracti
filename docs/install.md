@@ -90,21 +90,30 @@ See [desktop.md](desktop.md) for using it.
 ## Upgrade
 
 The TUI and desktop app check GitHub on launch, every six hours and after
-sleep. Press `U` in the TUI or select **Update available** in the desktop
-sidebar for the release link. You can also check now in desktop Settings.
+sleep. From desktop **Settings → Updates**, choose **Update and Restart**
+or enable **Auto-update** and restart when ready. Leave **Include CLI
+and TUI** on to keep the local CLI at the same release. If the desktop
+is current, **Update CLI and TUI** updates only the older CLI. You can
+also press `U`, then `Enter` in the TUI to update and restart it directly.
 
-**Settings → Updates → Auto-update** is optional. It replaces the local
-desktop app when a newer stable release is available. Use the standard
-`tracti-desktop` executable on Linux x86-64 (glibc) or `tracti.app` on
-Apple silicon. Install it outside the Cargo build tree in a directory
-you can write to, such as `~/.local/bin` or `~/Applications`. The updater
-verifies the package against the release's `SHA256SUMS` before replacing
-the app. Relaunch when ready. If an update fails, Settings shows the
-error and you can retry with **Check for Updates**.
+In-app updates use the published Linux x86-64 (glibc) and Apple silicon
+packages. Each selected archive is verified against `SHA256SUMS` before
+installation. No source checkout or Rust toolchain is needed.
 
-For manual upgrades, quit the app, verify the new archive and replace
-the old binary or bundle at the same path. Restart to use the new version.
-The CLI (including the TUI) always uses manual upgrades.
+- **Desktop** requires a release build of `tracti-desktop` or `tracti.app`
+  outside the Cargo build tree in a directory you can write to, such as
+  `~/.local/bin` or `~/Applications`.
+- **CLI** supports an existing user-owned executable at `~/.cargo/bin/tracti`
+  or `~/.local/bin/tracti`. A configured `CARGO_INSTALL_ROOT` or `CARGO_HOME`
+  sets the Cargo location. The desktop follows the first `tracti` on
+  `PATH` if supported, or looks for a single supported copy when the app
+  has no CLI on its path. It skips links, wrappers and system installs.
+  The updater replaces the binary in place. Cargo's installation records
+  still reflect the last `cargo install`.
+
+Use your package manager for managed installations. For manual upgrades,
+quit the app, verify the archive and replace the binary or bundle at its
+existing path. Release notes and downloads remain available in Settings.
 
 For a source checkout, update your branch and reinstall the CLI.
 The TUI also shows a Cargo command for the specific release tag.

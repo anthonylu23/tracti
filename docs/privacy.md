@@ -44,10 +44,12 @@ a `tracti` user agent. The request includes no credentials, installed
 version, machine name or usage data. Version comparison happens locally.
 Other commands and headless desktop runs skip checks.
 
-With desktop auto-update enabled, Tracti also requests the selected
-release's checksum file and desktop archive from GitHub and its download
-service. The archive name identifies the release, OS and CPU architecture.
-This preference defaults to off and is stored locally in `desktop.toml`.
+For a manual or automatic in-app install, Tracti requests the selected
+release's checksum file and the relevant desktop or CLI archives from
+GitHub and its download service. With CLI updates selected, the desktop runs
+the supported local CLI with `--version`. The CLI path and version stay
+on the machine. The archive name identifies the release, OS and CPU architecture.
+Auto-update defaults to off and is stored locally in `desktop.toml`.
 
 Set `TRACTI_NO_UPDATE_CHECK=1` to disable release checks and downloads,
 including manual checks. Passing `--no-poll` also disables automatic

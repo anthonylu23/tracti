@@ -82,7 +82,7 @@ desktop app, agents through the CLI).
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
-| `tracti-release` | GitHub release lookup and version comparison for both API implementations. |
+| `tracti-release` | GitHub release lookup, version comparison and local package installation. |
 | `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
 | `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
@@ -172,16 +172,26 @@ a suspended process). A desktop manual check shares an in-flight request.
 Usage refreshes never trigger a check. Failures leave existing notices
 intact. The TUI remembers which tag was dismissed for the session.
 
-Desktop installation is a local preference and filesystem operation.
-Only the app that opted in can replace itself. The download worker uses
-the compiled repository URL, a stable version and a fixed platform name.
-It verifies SHA-256 against the published manifest, stages only expected
-files under a temporary sibling directory and checks the macOS signature.
-The UI rechecks consent before exchanging the staged package and original
-atomically. If the original executable has changed, installation stops.
-The running process keeps its existing code until the user relaunches.
-The manifest and packages come from the same release, so verification
-relies on GitHub and the release publisher.
+The desktop check worker compares the older of the app and supported local
+CLI versions with the feed, then filters each package separately. This
+allows CLI catch-up and avoids downgrades. The UI stores the CLI selection
+in `desktop.toml`. A missing selection preserves a previous desktop-only
+auto-update opt-in.
+
+`tracti-release::install` uses the compiled repository URL, a stable tag
+and fixed platform names. It verifies the release SHA-256 manifest entries,
+stages only expected files beside each destination and checks the macOS
+bundle signature. The manifest and packages come from the same release,
+so verification relies on GitHub and the release publisher.
+
+Both files must finish staging before a paired commit. The updater checks
+file identities and uses atomic exchanges, CLI first. It exchanges the CLI
+back on desktop failure. This is not a single filesystem transaction across
+both paths. The TUI can replace its own binary after restoring the terminal.
+Only a manual desktop install requests an immediate restart. A background
+install waits for the user. Restart uses the saved installation path because
+Linux can report a deleted executable after exchange. The new process waits
+for the previous one using Rune's single-instance handoff.
 
 To cut a stable release, set the workspace versions in `Cargo.toml` and
 `desktop/Cargo.toml` together, adjust incompatible path dependency versions,

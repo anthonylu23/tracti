@@ -20,3 +20,4 @@ chrono = "0.4.45"
 ratatui = "0.30.2"
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
 tracti-view = { version = "0.1.0", path = "../tracti-view" }
+tracti-release = { version = "0.1.0", path = "../tracti-release" }

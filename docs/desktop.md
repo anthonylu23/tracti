@@ -14,18 +14,24 @@ applies to usage reports and is hidden on Compute Usage.
 
 The app [checks GitHub](privacy.md#update-checks) on launch, every six
 hours and after waking. **Settings → Updates → Check for Updates** runs
-the same check on demand. **Refresh** still syncs usage only. When a newer
-stable version is available, click **Update available** in the sidebar to
-open the release notes and downloads.
+the same check on demand. **Refresh** still syncs usage only.
 
-**Auto-update** is off by default. Turn it on in **Settings → Updates**
-to check immediately and install new desktop releases in the background.
-When the sidebar says the update is installed, quit and reopen Tracti
-whenever convenient. Turning the switch off before installation cancels
-the pending replacement. After installation it affects future updates.
+- Choose **Update and Restart** in the sidebar or Settings to download,
+  verify and install the update, then reopen the app with the same arguments.
+  Release notes are available separately in Settings.
+- **Include CLI and TUI** pairs the app with the local `tracti` binary shown
+  in Settings. If only that binary is behind, **Update CLI and TUI** brings
+  it up to date without restarting the desktop. Running terminal sessions
+  pick up the change the next time they start.
+- **Auto-update** is off by default. When enabled, it installs updates in
+  the background. Choose **Restart Now** when convenient. Turning it off
+  cancels a pending automatic install. Changing the CLI selection cancels
+  the current download and checks again.
 
-Only this desktop copy changes. The CLI, TUI and other machines are
-upgraded separately. See [upgrade requirements](install.md#upgrade).
+New setups include a detected CLI by default. If you had already enabled
+desktop auto-update in 0.1.3, turn on **Include CLI and TUI** to extend
+that permission. Other machines are always updated separately.
+See [supported installations](install.md#upgrade).
 
 ## Running it
 

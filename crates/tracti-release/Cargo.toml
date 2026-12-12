@@ -14,8 +14,19 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
+anyhow = "1.0.105"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 ureq = { version = "3.6.0", features = ["json"] }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
+
+[target.'cfg(unix)'.dependencies]
+flate2 = "1.1.11"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"

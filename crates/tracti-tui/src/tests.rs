@@ -3421,3 +3421,17 @@ fn update_can_be_skipped_or_quit_with_a_tagged_install_command() {
         crate::app::install_command(app.update.as_ref().unwrap()).ends_with("--tag v2.0.0 tracti")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn enter_in_update_panel_requests_install_instead_of_printing_instructions() {
+    let (mut app, fake) = loaded();
+    app.update = fake.available_update("0.1.0").unwrap();
+    ch(&mut app, &fake, 'U');
+    key(&mut app, &fake, KeyCode::Enter);
+    assert!(!app.quit, "unsupported installs keep the panel open");
+    app.can_install = true;
+    assert_has(&render(&mut app, 80, 24), "enter  update and restart");
+    key(&mut app, &fake, KeyCode::Enter);
+    assert!(app.quit && app.install_update);
+}

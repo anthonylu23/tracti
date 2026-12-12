@@ -154,22 +154,45 @@ fn sidebar(s: &State, c: Ctx, height: f32) -> El {
         nav = nav.child(nav_row(s, p, v, tab_height));
     }
     let mut bottom = col().gap(8.0);
-    if let Some(release) = &s.updates.installed {
+    if let Some(action) = s.updates.action() {
+        let detail = if let Some(release) = &s.updates.installed {
+            format!("{} installed", release.tag)
+        } else if s.updates.failure.is_some() {
+            "Update failed · Retry".into()
+        } else if s.updates.desktop_needed()
+            && s.settings.include_cli()
+            && s.updates
+                .cli
+                .as_ref()
+                .is_some_and(|cli| s.updates.available.as_ref().is_some_and(|r| cli.needs(r)))
+        {
+            "Desktop + CLI".into()
+        } else {
+            s.updates.status()
+        };
+        bottom = bottom.child(
+            col().key("update").px(10.0).child(
+                col()
+                    .key("update-available")
+                    .role("button")
+                    .label(action)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(3.0)
+                    .radius(7.0)
+                    .fill(p.accent.alpha(0.10))
+                    .hover_fill(p.selected)
+                    .on_press(|s: &mut State| s.updates.manual(s.settings.include_cli()))
+                    .child(text(action).font(theme::STRONG).color(p.text).nowrap())
+                    .child(text(detail).font(theme::LABEL).color(p.accent).truncate()),
+            ),
+        );
+    } else if s.updates.busy() && s.updates.available.is_some() {
         bottom = bottom.child(
             col()
-                .key("update-ready")
+                .key("update")
                 .px(20.0)
-                .gap(3.0)
-                .child(
-                    text(format!("{} installed", release.tag))
-                        .font(theme::STRONG)
-                        .color(p.text),
-                )
-                .child(
-                    text("Relaunch to finish")
-                        .font(theme::LABEL)
-                        .color(p.accent),
-                ),
+                .child(text("Updating…").font(theme::STRONG).color(p.accent)),
         );
     } else if let Some(release) = &s.updates.available {
         bottom = bottom.child(update_button(release, p).key("update"));

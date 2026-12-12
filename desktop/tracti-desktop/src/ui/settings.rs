@@ -89,7 +89,11 @@ pub fn view(s: &State, c: Ctx) -> El {
 
 fn update_rows(s: &State, p: Paint) -> Vec<El> {
     let updates = &s.updates;
-    let check = if updates.checks.is_some() && !updates.busy() {
+    let check = if let Some(label) = updates.action() {
+        button(p, "install-update", label, |s| {
+            s.updates.manual(s.settings.include_cli())
+        })
+    } else if updates.checks.is_some() && !updates.busy() {
         button(p, "check-updates", "Check for Updates", |s| {
             s.updates.request()
         })
@@ -107,7 +111,7 @@ fn update_rows(s: &State, p: Paint) -> Vec<El> {
     } else {
         value(p, "Off")
     };
-    vec![
+    let mut rows = vec![
         two_line(
             p,
             concat!("Tracti ", env!("CARGO_PKG_VERSION")),
@@ -120,7 +124,45 @@ fn update_rows(s: &State, p: Paint) -> Vec<El> {
             check,
         ),
         two_line(p, "Auto-update", updates.auto_detail(), p.muted, auto),
-    ]
+    ];
+    if updates.supported() {
+        let detail = match &updates.cli {
+            Some(cli) => format!("v{} · {}", cli.version(), cli.path().display()),
+            None if !s.settings.include_cli() => {
+                "Check and update a supported local CLI alongside the app.".to_string()
+            }
+            None if updates.busy() => "Looking for a local CLI…".to_string(),
+            None => "No supported CLI found in Cargo bin or ~/.local/bin.".to_string(),
+        };
+        rows.push(two_line(
+            p,
+            "Include CLI and TUI",
+            &detail,
+            p.muted,
+            switch(
+                p,
+                "set-include-cli",
+                "Include CLI and TUI",
+                s.settings.include_cli(),
+                State::toggle_include_cli,
+            ),
+        ));
+    }
+    if let Some(release) = &updates.available {
+        let url = release.url();
+        rows.push(setting(
+            p,
+            "Release notes",
+            button(p, "release-notes", "View on GitHub ↗", |_| {}).on_press_tx(
+                move |s: &mut State, tx| {
+                    if tx.open_url(&url).is_err() {
+                        s.error(format!("Open {url} in a browser"));
+                    }
+                },
+            ),
+        ));
+    }
+    rows
 }
 
 /// The machines this one pulls from, and finding more: on the tailnet, in

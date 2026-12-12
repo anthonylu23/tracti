@@ -725,6 +725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2519,6 +2529,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2893,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "tracti"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2918,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-client"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_html_form",
@@ -2931,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-collect"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2953,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2974,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-model"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "schemars",
@@ -2985,17 +3005,23 @@ dependencies = [
 
 [[package]]
 name = "tracti-release"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
+ "anyhow",
+ "flate2",
+ "rustix",
  "semver",
  "serde",
+ "sha2",
+ "tar",
+ "tempfile",
  "tracti-model",
  "ureq",
 ]
 
 [[package]]
 name = "tracti-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3017,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-store"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3029,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "tracti-sync"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3045,18 +3071,19 @@ dependencies = [
 
 [[package]]
 name = "tracti-tui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
  "ratatui",
  "tracti-model",
+ "tracti-release",
  "tracti-view",
 ]
 
 [[package]]
 name = "tracti-view"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",

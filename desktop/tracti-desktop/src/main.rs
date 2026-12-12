@@ -11,7 +11,6 @@
 #![forbid(unsafe_code)]
 
 mod backend;
-mod install;
 mod settings;
 mod state;
 mod theme;
@@ -64,9 +63,11 @@ fn init() -> State {
         // Scenes load what they show, synchronously.
         s.headless = true;
         s.can_rescan = false;
-    } else if let Some(api) = s.api.clone() {
-        let checks = tracti_view::updates::check(api, env!("CARGO_PKG_VERSION"), boot.no_poll);
-        s.updates.init(checks, s.settings_path.is_some());
+    } else if let Some(api) = s.api.clone()
+        && tracti_view::updates::enabled(boot.no_poll)
+    {
+        s.updates
+            .init(api, s.settings_path.is_some(), s.settings.include_cli());
     }
     s
 }
@@ -133,8 +134,16 @@ fn setup(s: &mut State, waker: Waker) {
     s.load();
 }
 
-fn poll(s: &mut State, t: f64, _tx: &mut Tx) -> bool {
-    s.poll(t)
+fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let changed = s.poll(t);
+    if !s.headless && s.updates.take_restart() {
+        match s.updates.relaunch() {
+            Ok(()) => tx.quit(),
+            Err(e) => s.error(format!("Couldn’t restart Tracti. {e}")),
+        }
+        return true;
+    }
+    changed
 }
 
 /// Keys the focused control left alone (a text field keeps its own).

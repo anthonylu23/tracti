@@ -471,11 +471,14 @@ fn update_appears_after_manual_check_and_stays_visible_across_views() {
     let first = std::sync::atomic::AtomicBool::new(true);
     rt.state.updates.checks = Some(tracti_view::updates::Checks::start(move || {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            Ok(None)
+            Ok((None, None))
         } else {
-            Ok(Some(tracti_model::Release {
-                tag: "v0.2.0".into(),
-            }))
+            Ok((
+                Some(tracti_model::Release {
+                    tag: "v0.2.0".into(),
+                }),
+                None,
+            ))
         }
     }));
     finish_check(&mut rt);
@@ -527,9 +530,43 @@ fn automatic_updates_require_consent_and_can_be_turned_off() {
     let mut rt = runtime(s);
     finish_check(&mut rt);
     assert!(!rt.state.settings.auto_update);
+    click(&mut rt, "set-include-cli");
+    finish_check(&mut rt);
+    assert!(!crate::settings::Settings::load(&path).include_cli());
     click(&mut rt, "set-auto-update");
     finish_check(&mut rt);
     assert!(crate::settings::Settings::load(&path).auto_update);
+    assert!(!crate::settings::Settings::load(&path).include_cli());
     click(&mut rt, "set-auto-update");
     assert!(!crate::settings::Settings::load(&path).auto_update);
+}
+
+#[test]
+fn manual_update_from_settings_or_sidebar_installs_then_requests_one_restart() {
+    for key in ["install-update", "update-available"] {
+        let (dir, mut s) = state();
+        s.view = View::Settings;
+        s.updates = crate::updates::Updates::fixture(dir.path());
+        let mut rt = runtime(s);
+        finish_check(&mut rt);
+        rt.update(|s, _| {
+            s.updates.available = Some(tracti_model::Release {
+                tag: "v2.0.0".into(),
+            })
+        });
+        rt.frame(0.1);
+        click(&mut rt, "release-notes");
+        assert_eq!(
+            rt.take_url_requests(),
+            ["https://github.com/anthonylu23/tracti/releases/tag/v2.0.0"]
+        );
+        click(&mut rt, key);
+        finish_check(&mut rt);
+        assert!(rt.take_url_requests().is_empty());
+        assert!(rt.state.updates.take_restart());
+        assert!(!rt.state.updates.take_restart());
+        for file in ["tracti", "tracti-desktop"] {
+            assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"new");
+        }
+    }
 }
