@@ -7,11 +7,11 @@ use crate::worker::PlanData;
 use chrono::{DateTime, Local, Utc};
 use std::collections::BTreeMap;
 use tracti_model::{
-    Account, Dim, ForecastBasis, Limit, Provider, ResetState, Resets, UsageRow, WindowForecast,
-    WindowKind,
+    Account, Dim, ForecastBasis, Limit, Provider, QuotaPool, ResetState, Resets, UsageRow,
+    WindowForecast, WindowKind,
 };
 
-/// The account key of usage no account is known for (Antigravity).
+/// Grouping key for usage with no identified account.
 pub const UNKNOWN_ACCOUNT: &str = "unknown";
 
 /// Tone of a mark: the accent, or a warning/danger color.
@@ -77,8 +77,8 @@ pub struct EarlyReset {
 }
 
 /// Forecasts grouped by account, in API order, then the accounts with
-/// usage in range but no meters (Antigravity: nothing local names its
-/// account or plan). `by_account` is usage keyed by provider and account.
+/// usage in range but no meters. `by_account` is usage keyed by provider
+/// and account.
 pub fn cards(
     p: &PlanData,
     by_account: &[UsageRow],
@@ -101,8 +101,9 @@ pub fn cards(
         let account = r
             .key
             .get(&Dim::Account)
-            .filter(|a| !a.is_empty() && *a != UNKNOWN_ACCOUNT)
-            .cloned();
+            .filter(|a| !a.is_empty())
+            .and_then(|a| tracti_model::ids::account_id(a))
+            .map(str::to_owned);
         let k = (provider, account);
         if r.cost.total() > 0.0 && !keys.contains(&k) {
             keys.push(k);
@@ -133,13 +134,7 @@ pub fn cards(
             let short_id = (siblings > 1 && account.is_none_or(|a| a.label.is_none()))
                 .then(|| account_id.as_ref().map(|id| id.chars().take(6).collect()))
                 .flatten();
-            let cost = by_account
-                .iter()
-                .find(|r| {
-                    r.key.get(&Dim::Provider).map(String::as_str) == Some(provider.as_str())
-                        && r.key.get(&Dim::Account).map(String::as_str)
-                            == Some(account_id.as_deref().unwrap_or(UNKNOWN_ACCOUNT))
-                })
+            let cost = crate::usage::account_row(by_account, *provider, account_id.as_deref())
                 .map(|r| fmt::cost(&r.cost));
             Card {
                 provider: *provider,
@@ -229,9 +224,8 @@ pub fn row_label(f: &WindowForecast) -> String {
 /// their models (`Gemini 5h`, `Claude/GPT weekly`).
 fn card_label(provider: Provider, window: WindowKind, minutes: u64, scope: &str) -> String {
     let w = window_name(window, minutes);
-    match (provider, scope) {
-        (Provider::Antigravity, "") => format!("Gemini {w}"),
-        (Provider::Antigravity, "group:3p") => format!("Claude/GPT {w}"),
+    match QuotaPool::for_meter(provider, scope) {
+        Some(pool) if pool != QuotaPool::Plan => format!("{} {w}", pool.label()),
         _ => scoped_label(window, minutes, scope),
     }
 }
@@ -249,13 +243,21 @@ pub fn scoped_label(window: WindowKind, minutes: u64, scope: &str) -> String {
 /// `claude weekly`, `claude weekly Fable` (a model-scoped limit), with a
 /// short account id when a provider has several accounts.
 pub fn forecast_label(f: &WindowForecast, all: &[WindowForecast]) -> String {
-    let mut s = format!("{} {}", f.provider, window_name(f.window, f.window_minutes));
-    match f.scope.split_once(':') {
-        Some(("model", m)) => s.push_str(&format!(" {m}")),
-        Some((_, x)) => s.push_str(&format!(" ({x})")),
-        None if f.scope.is_empty() => {}
-        None => s.push_str(&format!(" {}", f.scope)),
-    }
+    let w = window_name(f.window, f.window_minutes);
+    let mut s = if let Some(pool) = QuotaPool::for_meter(f.provider, &f.scope)
+        && pool != QuotaPool::Plan
+    {
+        format!("{} {} {w}", f.provider, pool.label())
+    } else {
+        let mut name = format!("{} {w}", f.provider);
+        match f.scope.split_once(':') {
+            Some(("model", m)) => name.push_str(&format!(" {m}")),
+            Some((_, x)) => name.push_str(&format!(" ({x})")),
+            None if f.scope.is_empty() => {}
+            None => name.push_str(&format!(" {}", f.scope)),
+        }
+        name
+    };
     let accounts: std::collections::BTreeSet<_> = all
         .iter()
         .filter(|o| o.provider == f.provider)
@@ -457,6 +459,22 @@ mod tests {
         );
         account.plan_history.pop();
         assert!(recent_change(&account, now).is_none());
+    }
+
+    #[test]
+    fn forecasts_name_each_quota_pool_and_keep_the_window_of_a_model_limit() {
+        for (provider, scope, label) in [
+            (Provider::Claude, "model:Fable", "claude weekly Fable"),
+            (Provider::Antigravity, "", "antigravity Gemini weekly"),
+            (
+                Provider::Antigravity,
+                "group:3p",
+                "antigravity Claude/GPT weekly",
+            ),
+        ] {
+            let f = forecast(provider, 10080, scope, 5.);
+            assert_eq!(forecast_label(&f, &[]), label);
+        }
     }
 
     #[test]

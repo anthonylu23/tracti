@@ -363,7 +363,7 @@ fn warning(
     if let Some(a) = login {
         let node = NodeId::Account {
             provider,
-            account_id: a.account_id.clone(),
+            account_id: tracti_model::ids::account_key(&a.account_id),
         };
         let r = engine
             .check(&CheckQuery {

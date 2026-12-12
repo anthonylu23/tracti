@@ -302,7 +302,7 @@ fn alerts(s: &State, p: Paint) -> Option<El> {
         let detail = format!(
             "{used} of {} {} allocation{}",
             plan::limit_text(&st.allocation.limit),
-            st.allocation.window,
+            st.allocation.window.label(),
             st.fraction
                 .map(|f| format!(" ({:.0}%)", f * 100.0))
                 .unwrap_or_default(),
@@ -313,7 +313,7 @@ fn alerts(s: &State, p: Paint) -> Option<El> {
                 .items_center()
                 .child(text("▲").font(theme::BODY).color(color))
                 .child(
-                    text(s.filter_label(&st.allocation.node))
+                    text(st.labeled_node(s.filter_label(&st.allocation.node)))
                         .font(theme::STRONG)
                         .color(p.text),
                 )

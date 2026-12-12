@@ -25,8 +25,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use tracti_model::{
-    Account, Cost, DetectedAccount, Machine, MeterReading, MeterWindow, Project, Provider,
-    ResolveMethod, SessionObservation, TokenCounts, UsageEvent, WindowKind,
+    Account, AccountSource, Cost, DetectedAccount, Machine, MeterReading, MeterWindow, Project,
+    Provider, ResolveMethod, SessionObservation, TokenCounts, UsageEvent, WindowKind,
 };
 
 pub struct Store {
@@ -34,7 +34,8 @@ pub struct Store {
     plan_cache: std::cell::RefCell<Option<(i64, plans::Histories)>>,
 }
 
-/// An event plus its computed cost (`None` when the model has no price).
+/// Synthetic fixture with an arbitrary price.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct PricedEvent {
     pub event: UsageEvent,
@@ -387,17 +388,23 @@ impl Store {
 
     /// Latest reading of each (provider, account, window, scope).
     pub fn meters(&self) -> Result<Vec<MeterWindow>> {
+        self.meters_at(i64::MAX)
+    }
+
+    /// Latest as of an inclusive millisecond. Filter before ranking so
+    /// a fast peer clock cannot hide a valid earlier reading.
+    pub fn meters_at(&self, at_ms: i64) -> Result<Vec<MeterWindow>> {
         let mut stmt = self.conn.prepare(
             "SELECT m.provider, m.account_id, m.window_minutes, m.used_percent, m.resets_at, m.observed_at, m.plan, m.source, m.machine, m.scope
              FROM meter_readings m
              WHERE m.rowid IN (SELECT winner FROM (
                SELECT rowid AS winner, row_number() OVER (
                    PARTITION BY provider, account_id, window_minutes, scope
-                   ORDER BY observed_at DESC, source, machine) AS position FROM meter_readings
+                   ORDER BY observed_at DESC, source, machine) AS position FROM meter_readings WHERE observed_at <= ?1
              ) WHERE position=1)
              ORDER BY m.provider, m.account_id, m.window_minutes, m.scope",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([at_ms], |r| {
             let minutes = r.get::<_, i64>(2)? as u64;
             let (used_percent, observed_ms): (f64, i64) = (r.get(3)?, r.get(5)?);
             Ok(MeterWindow {
@@ -427,10 +434,14 @@ impl Store {
             let mut m = row?;
             if let Some(id) = &m.account_id
                 && let Some(h) = histories.get(&(m.provider, id.clone()))
-                && let Some(p) = h.last()
+                && let Some((index, p)) = h
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, p)| ms(p.since) <= at_ms)
             {
                 // A returning plan starts a new period too.
-                if h.len() > 1 && m.observed_at < p.since {
+                if index > 0 && m.observed_at < p.since {
                     continue;
                 }
                 // A log and an API snapshot may disagree at the same
@@ -580,45 +591,124 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Insert events; a key seen before merges field-wise by maximum.
-    pub fn upsert_events(&self, events: &[PricedEvent], machine: &str) -> Result<usize> {
+    /// Merge raw facts before pricing. A single request can cross a tier as
+    /// fragments arrive, and a later observation can identify its model.
+    /// Both the lookup and the replacement run in this write transaction.
+    pub fn upsert_events(
+        &self,
+        events: &[UsageEvent],
+        machine: &str,
+        price: impl Fn(Provider, &str, &TokenCounts) -> Option<Cost>,
+    ) -> Result<usize> {
+        self.merge_events(events, machine, None, price)
+    }
+
+    /// Local non-empty owners come directly from the log. Peers include
+    /// their own evidence, or no sources for pre-migration batches.
+    pub fn merge_events(
+        &self,
+        events: &[UsageEvent],
+        machine: &str,
+        sources: Option<&[AccountSource]>,
+        price: impl Fn(Provider, &str, &TokenCounts) -> Option<Cost>,
+    ) -> Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut previous = self.tx.prepare_cached(
+            "SELECT provider, model, input, cache_read, cache_write_short, cache_write_long, output, reasoning, web_search
+             FROM usage_events WHERE key = ?1",
+        )?;
+        // Avoid revising every request on a full scan or a peer replay.
+        // A stronger account source is a correction even for the same ID.
         let mut stmt = self.tx.prepare_cached(
             "INSERT INTO usage_events(key, provider, session_id, machine, account_id, ts, model,
                 input, cache_read, cache_write_short, cache_write_long, output, reasoning, web_search,
-                cost_input, cost_cache_read, cost_cache_write, cost_output, cost_other, priced, cost_estimated, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                cost_input, cost_cache_read, cost_cache_write, cost_output, cost_other, priced, cost_estimated, rev, account_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(key) DO UPDATE SET
                rev = excluded.rev,
-               account_id = COALESCE(usage_events.account_id, excluded.account_id),
+               account_id = CASE WHEN usage_events.account_id IS NULL OR
+                    (excluded.account_source > MAX(1, usage_events.account_source)
+                     AND usage_events.machine = excluded.machine AND usage_events.session_id = excluded.session_id)
+                    THEN excluded.account_id ELSE usage_events.account_id END,
+               account_source = CASE WHEN usage_events.account_id IS NULL OR
+                    (excluded.account_source > MAX(1, usage_events.account_source)
+                     AND usage_events.machine = excluded.machine AND usage_events.session_id = excluded.session_id)
+                    THEN excluded.account_source ELSE usage_events.account_source END,
                ts = MIN(usage_events.ts, excluded.ts),
-               input = MAX(usage_events.input, excluded.input),
-               cache_read = MAX(usage_events.cache_read, excluded.cache_read),
-               cache_write_short = MAX(usage_events.cache_write_short, excluded.cache_write_short),
-               cache_write_long = MAX(usage_events.cache_write_long, excluded.cache_write_long),
-               output = MAX(usage_events.output, excluded.output),
-               reasoning = MAX(usage_events.reasoning, excluded.reasoning),
-               web_search = MAX(usage_events.web_search, excluded.web_search),
-               cost_input = MAX(usage_events.cost_input, excluded.cost_input),
-               cost_cache_read = MAX(usage_events.cost_cache_read, excluded.cost_cache_read),
-               cost_cache_write = MAX(usage_events.cost_cache_write, excluded.cost_cache_write),
-               cost_output = MAX(usage_events.cost_output, excluded.cost_output),
-               cost_other = MAX(usage_events.cost_other, excluded.cost_other),
-               cost_estimated = MAX(usage_events.cost_estimated, excluded.cost_estimated)",
+               model = excluded.model, input = excluded.input, cache_read = excluded.cache_read,
+               cache_write_short = excluded.cache_write_short, cache_write_long = excluded.cache_write_long,
+               output = excluded.output, reasoning = excluded.reasoning, web_search = excluded.web_search,
+               cost_input = excluded.cost_input, cost_cache_read = excluded.cost_cache_read,
+               cost_cache_write = excluded.cost_cache_write, cost_output = excluded.cost_output,
+               cost_other = excluded.cost_other, priced = excluded.priced, cost_estimated = excluded.cost_estimated
+             WHERE excluded.ts < usage_events.ts
+                OR (usage_events.account_id IS NULL AND excluded.account_id IS NOT NULL)
+                OR (excluded.account_source > MAX(1, usage_events.account_source)
+                    AND usage_events.machine = excluded.machine AND usage_events.session_id = excluded.session_id)
+                OR (model, input, cache_read, cache_write_short, cache_write_long, output, reasoning, web_search)
+                   IS NOT (excluded.model, excluded.input, excluded.cache_read, excluded.cache_write_short,
+                           excluded.cache_write_long, excluded.output, excluded.reasoning, excluded.web_search)
+                OR (cost_input, cost_cache_read, cost_cache_write, cost_output, cost_other, priced, cost_estimated)
+                   IS NOT (excluded.cost_input, excluded.cost_cache_read, excluded.cost_cache_write,
+                           excluded.cost_output, excluded.cost_other, excluded.priced, excluded.cost_estimated)",
         )?;
         let rev = self.rev()?;
         let mut n = 0;
-        for pe in events {
-            let e = &pe.event;
-            let t = &e.tokens;
-            let c = pe.cost.unwrap_or_default();
+        // Sessions cannot change between these inserts. Look up each owner
+        // once, even when a transcript has thousands of unowned requests.
+        let mut owners = HashMap::new();
+        for (i, e) in events.iter().enumerate() {
+            let mut source = match (e.account_id.is_some(), sources) {
+                (false, _) => AccountSource::Legacy,
+                (true, None) => AccountSource::Recorded,
+                (true, Some(s)) => s.get(i).copied().unwrap_or_default(),
+            };
+            let mut account = e.account_id.as_deref();
+            // A session correction may have arrived on an earlier page,
+            // or the event may be from a different file than its owner.
+            if e.provider == Provider::Claude
+                && (account.is_none()
+                    || matches!(source, AccountSource::Login | AccountSource::Session))
+            {
+                use std::collections::hash_map::Entry;
+                let known = match owners.entry(e.session_id.as_str()) {
+                    Entry::Occupied(o) => o.into_mut(),
+                    Entry::Vacant(v) => v.insert(self.claude_owner(machine, &e.session_id)?),
+                };
+                if let Some(owner) = known.as_deref() {
+                    account = Some(owner);
+                    source = AccountSource::Session;
+                }
+            }
+            let old = previous
+                .query_row([&e.key], |r| {
+                    Ok((
+                        parse_provider(&r.get::<_, String>(0)?),
+                        r.get::<_, String>(1)?,
+                        usage::tokens_at(r, 2)?,
+                    ))
+                })
+                .optional()?;
+            let (provider, model, t) = match &old {
+                Some((provider, model, tokens)) => (
+                    *provider,
+                    tracti_model::preferred_model(model, &e.model),
+                    (*tokens).max(e.tokens),
+                ),
+                None => (e.provider, e.model.as_str(), e.tokens),
+            };
+            let cost = price(provider, model, &t);
+            let c = cost.unwrap_or_default();
             n += stmt.execute(params![
                 e.key,
-                provider_col(e.provider),
+                provider_col(provider),
                 e.session_id,
                 machine,
-                e.account_id,
+                account,
                 ms(e.ts),
-                e.model,
+                model,
                 t.input as i64,
                 t.cache_read as i64,
                 t.cache_write_short as i64,
@@ -631,12 +721,46 @@ impl Tx<'_> {
                 c.cache_write,
                 c.output,
                 c.other,
-                pe.cost.is_some(),
+                cost.is_some(),
                 c.estimated,
                 rev,
+                source as i64,
             ])?;
         }
         Ok(n)
+    }
+
+    #[cfg(test)]
+    fn seed_events(&self, events: &[PricedEvent], machine: &str) -> Result<usize> {
+        for e in events {
+            self.upsert_events(std::slice::from_ref(&e.event), machine, |_, _, _| e.cost)?;
+        }
+        Ok(events.len())
+    }
+
+    /// Read and reprice under one write lock so a concurrent scan cannot
+    /// leave a request with an older cost. Only derived columns change.
+    pub fn reprice(
+        &self,
+        price: impl Fn(Provider, &str, &TokenCounts) -> Option<Cost>,
+    ) -> Result<usize> {
+        let mut stmt = self.tx.prepare(
+            "SELECT key, provider, model, input, cache_read, cache_write_short, cache_write_long, output, reasoning, web_search
+             FROM usage_events ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let provider = parse_provider(&row.get::<_, String>(1)?);
+            let cost = price(
+                provider,
+                &row.get::<_, String>(2)?,
+                &usage::tokens_at(row, 3)?,
+            );
+            self.set_event_cost(&row.get::<_, String>(0)?, cost)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Overwrite one event's cost (repricing).
@@ -653,6 +777,44 @@ impl Tx<'_> {
     /// Merge a session observation: earliest start, latest activity, first
     /// non-empty value for descriptive fields (titles: latest wins).
     pub fn upsert_session(&self, o: &SessionObservation, machine: &str) -> Result<()> {
+        self.merge_session(o, machine, AccountSource::Recorded)
+    }
+
+    fn claude_owner(&self, machine: &str, session: &str) -> Result<Option<String>> {
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT account_id FROM sessions WHERE provider = 'claude' AND machine = ?1
+                AND session_id = ?2 AND account_source >= 2 AND account_id IS NOT NULL",
+            )?
+            .query_row(params![machine, session], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn merge_session(
+        &self,
+        o: &SessionObservation,
+        machine: &str,
+        source: AccountSource,
+    ) -> Result<()> {
+        let provider = o.provider.unwrap_or(Provider::Claude);
+        let mut source = if o.account_id.is_some() {
+            source
+        } else {
+            AccountSource::Legacy
+        };
+        let mut account = o.account_id.as_deref();
+        let inherited;
+        if provider == Provider::Claude
+            && source < AccountSource::Session
+            && o.kind == Some(tracti_model::SessionKind::Subagent)
+            && let Some(parent) = &o.parent_session_id
+            && let Some(owner) = self.claude_owner(machine, parent)?
+        {
+            inherited = owner;
+            account = Some(&inherited);
+            source = AccountSource::Session;
+        }
         let kind = o.kind.and_then(|k| {
             serde_json::to_value(k)
                 .ok()
@@ -660,14 +822,19 @@ impl Tx<'_> {
         });
         self.tx.prepare_cached(
             "INSERT INTO sessions(provider, session_id, kind, parent_session_id, agent_name, account_id, machine,
-                cwd, git_branch, git_remote, title, first_ts, last_ts, reported_cost_usd, tool_version, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                cwd, git_branch, git_remote, title, first_ts, last_ts, reported_cost_usd, tool_version, rev, account_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(provider, session_id) DO UPDATE SET
                rev = excluded.rev,
                kind = CASE WHEN sessions.kind IS NULL OR sessions.kind = 'main' THEN COALESCE(excluded.kind, sessions.kind) ELSE sessions.kind END,
                parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
                agent_name = COALESCE(sessions.agent_name, excluded.agent_name),
-               account_id = COALESCE(sessions.account_id, excluded.account_id),
+               account_id = CASE WHEN sessions.account_id IS NULL OR
+                   (excluded.account_source > MAX(1, sessions.account_source) AND sessions.machine = excluded.machine)
+                   THEN excluded.account_id ELSE sessions.account_id END,
+               account_source = CASE WHEN sessions.account_id IS NULL OR
+                   (excluded.account_source > MAX(1, sessions.account_source) AND sessions.machine = excluded.machine)
+                   THEN excluded.account_source ELSE sessions.account_source END,
                cwd = COALESCE(sessions.cwd, excluded.cwd),
                git_branch = COALESCE(sessions.git_branch, excluded.git_branch),
                git_remote = COALESCE(sessions.git_remote, excluded.git_remote),
@@ -678,12 +845,12 @@ impl Tx<'_> {
                tool_version = COALESCE(excluded.tool_version, sessions.tool_version)",
         )?
         .execute(params![
-            provider_col(o.provider.unwrap_or(Provider::Claude)),
+            provider_col(provider),
             o.session_id,
             kind,
             o.parent_session_id,
             o.agent_name,
-            o.account_id,
+            account,
             machine,
             o.cwd,
             o.git_branch,
@@ -694,7 +861,44 @@ impl Tx<'_> {
             o.reported_cost_usd,
             o.tool_version,
             self.rev()?,
+            source as i64,
         ])?;
+        if provider == Provider::Claude
+            && source >= AccountSource::Session
+            && let Some(owner) = self.claude_owner(machine, &o.session_id)?
+        {
+            self.apply_claude_owner(machine, &o.session_id, &owner)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve earlier unowned requests and sole-login guesses, including
+    /// subagent transcripts. A subagent's own owner supersedes one it
+    /// inherited. Never move a request with a recorded owner or a
+    /// continuation with a different session ID.
+    fn apply_claude_owner(&self, machine: &str, session: &str, owner: &str) -> Result<()> {
+        let rev = self.rev()?;
+        self.tx
+            .prepare_cached(
+                "UPDATE sessions SET account_id = ?3, account_source = 2, rev = ?4
+             WHERE provider = 'claude' AND machine = ?1 AND parent_session_id = ?2
+               AND kind = 'subagent' AND account_source < 2",
+            )?
+            .execute(params![machine, session, owner, rev])?;
+        // The IN subquery can make SQLite prefer the machine/revision
+        // index. That visits the entire machine once per session on a
+        // rebuild. Look up only this session and its children.
+        self.tx
+            .prepare_cached(
+                "UPDATE usage_events INDEXED BY usage_events_session
+             SET account_id = ?3, account_source = 2, rev = ?4
+             WHERE provider = 'claude' AND machine = ?1
+               AND (account_source < 2 OR (session_id = ?2 AND account_source = 2 AND account_id IS NOT ?3))
+               AND session_id IN (SELECT ?2 UNION ALL SELECT session_id FROM sessions
+                 WHERE provider = 'claude' AND machine = ?1 AND parent_session_id = ?2
+                   AND kind = 'subagent' AND account_source = 2 AND account_id = ?3)",
+            )?
+            .execute(params![machine, session, owner, rev])?;
         Ok(())
     }
 
@@ -717,11 +921,11 @@ impl Tx<'_> {
         }
         let rev = self.rev()?;
         let n = self.tx.execute(
-            "UPDATE usage_events SET account_id = ?3, rev = ?4 WHERE provider = ?1 AND machine = ?2 AND account_id IS NULL",
+            "UPDATE usage_events SET account_id = ?3, account_source = 1, rev = ?4 WHERE provider = ?1 AND machine = ?2 AND account_id IS NULL",
             params![p, machine, account_id, rev],
         )?;
         self.tx.execute(
-            "UPDATE sessions SET account_id = ?3, rev = ?4 WHERE provider = ?1 AND machine = ?2 AND account_id IS NULL",
+            "UPDATE sessions SET account_id = ?3, account_source = 1, rev = ?4 WHERE provider = ?1 AND machine = ?2 AND account_id IS NULL",
             params![p, machine, account_id, rev],
         )?;
         Ok(n)

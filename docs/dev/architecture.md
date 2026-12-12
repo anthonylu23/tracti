@@ -116,7 +116,10 @@ connect timeout), writes one `ExportRequest` line to its stdin, and reads
   (`peers` table, per SSH destination), so an interrupted pull resumes.
   Initial backfill, incremental pulls and catching up after sleep are the
   same loop.
-- Batches carry raw tokens; **the puller prices** with its own tables.
+- Batches carry raw tokens. The puller prices the merged request with
+  its own tables. The optional `event_sources` and `session_sources` arrays
+  give the account evidence in page order. Older peers omit them. Treat
+  those rows as legacy evidence until their owner sends a correction.
 - Each database has a random id, sent with the cursor. An exporter whose id
   differs (rebuilt, wiped) ignores the cursor and sends everything, which
   is safe because ingestion is idempotent. A batch naming the puller's own
@@ -332,9 +335,11 @@ to the machine's only login for that tool, if it has exactly one.
 
 ### The session tree
 
-Usage rolls up `account → project → session → child sessions`; each account
-with plan meter readings also gets a `misc` child, which is not part of any
-total. Children are Claude subagents (`…/subagents/agent-<id>.jsonl`),
+Usage rolls up `account → project → session → child sessions`. When a
+session spans logins, each account shows just its own requests. Exploring
+a project or session from the tree keeps that account filter. Each
+metered pool gets a `misc` child outside the measured totals. Children
+are Claude subagents (`…/subagents/agent-<id>.jsonl`),
 Codex threads spawned by `spawn_agent` (`parent_thread_id`), and
 continuations (compaction, resume, fork).
 
@@ -445,7 +450,7 @@ The search starts 8 days before the range, so a weekly window is seen whole.
 ## Misc
 
 The factor (plan points per USD of API-equivalent cost) is learned per
-account and window length. Within a window, each stretch over which the
+account, quota pool and window length. Within a window, each stretch over which the
 meter rises 5 points (2 for 0.1% readings) is compared with that account's
 local cost on every machine over the same stretch. Untracked usage only
 adds to the meter, so the factor is a low quantile of these ratios: the
@@ -455,6 +460,14 @@ the same plan (4 weeks back, 8 for weekly windows), weighted by recency
 (14-day half-life); at least 3 stretches and $0.50 of local cost are needed.
 Misc is `used − factor × local cost` as of the latest reading, with a band
 from the factor's spread and a confidence.
+
+`QuotaPool` pairs Gemini requests with the Antigravity default scope and
+Claude/GPT requests with `group:3p`. Model suffixes such as effort levels
+do not change the pool. Skip calibration intervals that contain an
+unidentified model or a missing price in that pool. A missing model can
+affect both pools. Suppress misc estimates over affected intervals.
+Each pool gets its own tree child and independent resets. A combined
+Antigravity account has no single percentage.
 
 **Misc over a range** (the tree's `misc:` nodes) uses the account's weekly
 meter: its rise summed over the window instances the range touches, minus
@@ -470,6 +483,13 @@ API-equivalent USD or in plan percent. Track-and-warn: nothing is blocked.
 They live in the database (not the config file), are edited through the API
 and sync with the latest edit winning.
 
+A local edit reads its previous value, including a tombstone, under the
+same immediate transaction as its write. The timestamp advances by at
+least one stored millisecond even if a peer clock is ahead. An omitted
+note preserves the live value. Blank clears it. A successful write returns
+the value committed by that edit. The desktop keeps the original node,
+window and allocation in the draft and rechecks them on submit.
+
 `check` evaluates a node's own allocations and those of every node whose
 usage contains it, nearest first: session → parent sessions → the tags of
 its current launch (each followed by the tags above it) → root session's
@@ -483,6 +503,15 @@ calendar periods. Used % is the meter itself for an account; for other
 nodes it is their cost × the misc factor, and a percent limit without a
 factor is `unknown`. Below 80% is ok, below 100% warn, else over. Local CLI
 read commands print one stderr line per allocation at warn or over.
+
+Each check takes a single clock reading. SQL usage queries end at the
+next millisecond (exclusive), and meter selection ignores future
+observations before ranking. The `unknown` account key matches a null
+owner. It can carry a dollar limit and has no reference meter. For
+Antigravity, a percentage limit has separate statuses per quota pool.
+Provider and account checks use the reported meters. Other checks use
+the reference account's pool-specific costs and factors. Combined USD
+checks roll over the last five hours or seven days.
 
 ## Efficiency
 
@@ -498,7 +527,13 @@ negative when cache writes outweigh the reads.
 date) for uncached input, short- and long-retention cache writes, cache
 reads and output, plus long-context tiers chosen per request. Tables are
 compiled in; a user file can override them. Cost is stored per request and
-repriced when any table's fingerprint changes.
+repriced when any table's fingerprint changes. The store merges each
+token bucket by maximum and replaces an unknown model or numeric enum
+with a resolved name. The engine prices those merged fields once in the
+write transaction, replacing all cost columns and pricing flags together.
+The `v2:` fingerprint forces a one-time repair. Repricing uses the provider
+column and leaves raw sync revisions alone. Replaying an unchanged
+request also leaves its revision alone.
 
 - A cache rate the provider does not publish is omitted, never invented:
   those tokens are metered at the model's input rate and the cost carries
@@ -549,12 +584,21 @@ was sampling, or the peer was unreachable).
 SQLite (WAL) at `~/.local/share/tracti/tracti.db` (`$TRACTI_DB` or
 `--db`), the same schema on every machine: its own rows plus those pulled
 from peers. The main tables: `usage_events` (one row per request, keyed;
-duplicates merge field-wise by maximum), `sessions`, `accounts`,
+duplicate token counts merge by maximum), `sessions`, `accounts`,
 `meter_readings` (a time series), `project_map` (per machine and
 directory), `files` (incremental cursors and parser context), `peers` (pull
 position), `allocations`, `session_launches`, `system_latest` and
 `system_points` (resource samples, see below), and `meta` (revision
 counter, database id, machine name).
+
+Schema 10 tracks evidence for each event and session account. A recorded
+owner takes precedence over an inherited session owner, which in turn
+beats a sole-login guess. A late Claude owner repairs earlier guesses for
+the same session and its subagents on the same machine. Recorded requests
+keep their own owners across account changes. Corrections advance both
+session and event revisions. Claude and Antigravity cursors reset once to
+recover recorded owners and model names from available logs. Upgrade and
+scan the machine that owns the logs to send repairs to peers.
 
 Schema changes are new entries appended to `MIGRATIONS` in
 `tracti-store/src/schema.rs`; an applied migration is never edited.

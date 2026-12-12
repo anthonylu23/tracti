@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
-use tracti_model::{Account, Dim, NodeId, TreeNodeKind};
+use tracti_model::{Account, Dim, NodeId, TreeNode, TreeNodeKind};
 
 /// The time range every view is restricted to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,14 +45,13 @@ impl Range {
 }
 
 /// The node a row's value of `d` stands for (provider comes from the row's
-/// provider column, grouped hidden where needed). `None` for branches and
-/// unknown accounts, which have no node id.
+/// provider column, grouped hidden where needed). Branches have no node id.
 pub fn node_for(key: &BTreeMap<Dim, String>, d: Dim) -> Option<NodeId> {
     let provider = key.get(&Dim::Provider).and_then(|p| p.parse().ok());
     let v = key.get(&d).cloned().unwrap_or_default();
     match d {
         Dim::Provider => v.parse().ok().map(NodeId::Provider),
-        Dim::Account if v != "unknown" => provider.map(|provider| NodeId::Account {
+        Dim::Account if !v.is_empty() => provider.map(|provider| NodeId::Account {
             provider,
             account_id: v,
         }),
@@ -67,6 +66,26 @@ pub fn node_for(key: &BTreeMap<Dim, String>, d: Dim) -> Option<NodeId> {
         Dim::Pane if !v.is_empty() => Some(NodeId::Pane(v)),
         _ => None,
     }
+}
+
+/// Projects and sessions can both appear under multiple logins. Explore
+/// the usage that contributed to this particular tree row.
+pub fn tree_filters(
+    node: &TreeNode,
+    account: Option<&TreeNode>,
+) -> Result<(Vec<NodeId>, TreeNodeKind), String> {
+    let id = node.id.clone().ok_or("this node has no id")?;
+    if matches!(id, NodeId::Misc { .. }) {
+        return Err("misc usage can't be explored yet".into());
+    }
+    let mut filters = Vec::new();
+    if matches!(node.kind, TreeNodeKind::Project | TreeNodeKind::Session)
+        && let Some(acct @ NodeId::Account { .. }) = account.and_then(|n| n.id.as_ref())
+    {
+        filters.push(acct.clone());
+    }
+    filters.push(id);
+    Ok((filters, node.kind))
 }
 
 /// The grouping one level below `d` (drilling in).

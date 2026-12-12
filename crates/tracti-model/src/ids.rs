@@ -13,10 +13,12 @@
 //! | model    | `model:<model>`                   | `model:claude-opus-5-5`         |
 //! | tag      | `tag:<tag>`                       | `tag:team/lane-3`               |
 //! | misc     | `misc:<provider>:<account_id>`    | `misc:claude:fa5e…`             |
+//! | misc (Claude/GPT) | `misc:antigravity:group:3p:<account_id>` | `misc:antigravity:group:3p:abc` |
 //! | pane     | `pane:<REX_BLOCK>`                | `pane:block:01a2…`              |
 //!
-//! Project ids may themselves contain `:` or `/`; only the leading kind
-//! prefix (and provider, where present) is split off.
+//! Account nodes use [`account_key`]. The key `unknown` denotes missing
+//! ownership and `=unknown` denotes the literal account ID `unknown`.
+//! Project ids may themselves contain `:` or `/`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -112,7 +114,29 @@ pub enum NodeId {
     Misc {
         provider: Provider,
         account_id: String,
+        /// Empty for the default pool. Additional pools are addressed as
+        /// `misc:antigravity:group:3p:<account>`.
+        scope: String,
     },
+}
+
+/// Account grouping keys reserve `unknown` for requests with no owner.
+/// The SQL expression for `Dim::Account` uses the same escaping.
+pub fn account_key(id: &str) -> String {
+    if id == "unknown" || id.starts_with('=') {
+        format!("={id}")
+    } else {
+        id.to_owned()
+    }
+}
+
+pub fn account_id(key: &str) -> Option<&str> {
+    match key {
+        "unknown" => None,
+        "=unknown" => Some("unknown"),
+        k if k.starts_with("==") => Some(&k[1..]),
+        k => Some(k),
+    }
 }
 
 impl NodeId {
@@ -151,7 +175,14 @@ impl fmt::Display for NodeId {
             NodeId::Misc {
                 provider,
                 account_id,
-            } => write!(f, "misc:{provider}:{account_id}"),
+                scope,
+            } => {
+                write!(f, "misc:{provider}:")?;
+                if !scope.is_empty() {
+                    write!(f, "{scope}:")?;
+                }
+                write!(f, "{account_id}")
+            }
         }
     }
 }
@@ -192,9 +223,14 @@ impl FromStr for NodeId {
             }
             "misc" => {
                 let (provider, account_id) = provider_pair()?;
+                let (scope, account_id) = match (provider, account_id.strip_prefix("group:3p:")) {
+                    (Provider::Antigravity, Some(id)) => ("group:3p".to_string(), nonempty(id)?),
+                    _ => (String::new(), account_id),
+                };
                 NodeId::Misc {
                     provider,
                     account_id,
+                    scope,
                 }
             }
             "proj" | "project" => NodeId::Project(nonempty(rest)?),
@@ -254,6 +290,7 @@ mod tests {
             "model:gpt-6.2-sol",
             "tag:team/lane-3",
             "misc:codex:acc",
+            "misc:antigravity:group:3p:acc",
             "pane:block:01a2",
         ] {
             let id: NodeId = s.parse().unwrap();

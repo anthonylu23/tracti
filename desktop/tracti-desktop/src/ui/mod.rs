@@ -106,6 +106,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(col().w(c.width).gap(28.0).child(body)),
                 ),
         );
+    // Keep the target and both actions visible even on a long, scrolled tree.
+    if s.view == View::Sessions
+        && !s.flat
+        && let Some(editor) = sessions::alloc_editor(s, c)
+    {
+        main = main.child(
+            col()
+                .key("limit-editor")
+                .fill(p.card)
+                .items_center()
+                .py(14.0)
+                .child(col().w(c.width).child(editor)),
+        );
+    }
     if let Some(m) = message(s, p) {
         main = main.child(m);
     }

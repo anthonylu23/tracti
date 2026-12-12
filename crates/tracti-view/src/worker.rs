@@ -23,8 +23,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender};
 use tracti_model::api::RangeQuery;
 use tracti_model::{
-    Account, AllocState, Allocation, AllocationInput, AllocationKey, AllocationStatus, CheckQuery,
-    Dim, DiscoverQuery, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery,
+    Account, AllocState, AllocWindow, Allocation, AllocationInput, AllocationKey, AllocationStatus,
+    CheckQuery, Dim, DiscoverQuery, EfficiencyQuery, EfficiencyTable, ForecastBasis, ForecastQuery,
     MachineSystem, MeterWindow, MiscEstimate, MiscQuery, NodeId, PeerCandidate, PeerInput, PeerKey,
     Probe, ProjectSummary, Provider, Resets, ResetsQuery, Session, SessionQuery, Status,
     SystemQuery, TractiApi, TreeNode, TreeNodeKind, TreeQuery, UnresolvedDir, UsageQuery, UsageRow,
@@ -295,8 +295,7 @@ fn add_row(into: &mut UsageRow, r: &UsageRow) {
 pub struct MachinesData {
     pub status: Status,
     pub accounts: Vec<Account>,
-    /// Providers with usage but no known account (Antigravity), with the
-    /// machines that recorded it.
+    /// Providers with unattributed usage and the machines that recorded it.
     pub unaccounted: Vec<(Provider, Vec<String>)>,
     /// Usage in range per machine, and per provider and account
     /// (`unknown`: no account).
@@ -346,6 +345,12 @@ pub struct AlertsData {
 }
 
 impl AlertsData {
+    pub fn allocation(&self, id: &NodeId, window: AllocWindow) -> Option<&Allocation> {
+        self.allocations
+            .iter()
+            .find(|a| &a.node == id && a.window == window)
+    }
+
     /// Statuses close to or over their limit, worst first.
     pub fn warnings(&self) -> Vec<&AllocationStatus> {
         let mut v: Vec<&AllocationStatus> = self
@@ -370,6 +375,42 @@ impl AlertsData {
         self.statuses
             .iter()
             .filter(move |s| s.allocation.node == *id)
+    }
+
+    /// The most urgent status and how many other limits this row has.
+    /// A single limit can have multiple quota pool results.
+    pub fn limit_summary<'a>(&'a self, id: &'a NodeId) -> Option<(&'a AllocationStatus, usize)> {
+        let worst = self.for_node(id).max_by(|a, b| {
+            a.state.severity().cmp(&b.state.severity()).then_with(|| {
+                a.fraction
+                    .unwrap_or_default()
+                    .total_cmp(&b.fraction.unwrap_or_default())
+            })
+        })?;
+        let others = self
+            .allocations
+            .iter()
+            .filter(|a| a.node == *id && a.window != worst.allocation.window)
+            .count();
+        Some((worst, others))
+    }
+}
+
+/// A tree refresh can change the selection or the saved value while a
+/// draft or a deletion prompt is open. Both clients guard the same edit.
+pub fn allocation_problem(
+    selected: Option<&TreeNode>,
+    alerts: Option<&AlertsData>,
+    node: &NodeId,
+    window: AllocWindow,
+    original: Option<&Allocation>,
+) -> Option<&'static str> {
+    if selected.and_then(|n| n.id.as_ref()) != Some(node) {
+        Some("The original target is no longer selected.")
+    } else if alerts.and_then(|a| a.allocation(node, window)) != original {
+        Some("This limit changed while you were editing it.")
+    } else {
+        None
     }
 }
 

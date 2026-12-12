@@ -76,7 +76,10 @@ pub const UNASSIGNED: &str = "unassigned";
 pub(crate) fn dim_expr(d: Dim) -> &'static str {
     match d {
         Dim::Provider => "e.provider",
-        Dim::Account => "IFNULL(e.account_id, 'unknown')",
+        // Reserve "unknown" for NULL. Escape a literal ID with that name,
+        // including the escape prefix itself so the mapping is reversible.
+        Dim::Account => "CASE WHEN e.account_id IS NULL THEN 'unknown'
+            WHEN e.account_id = 'unknown' OR e.account_id GLOB '=*' THEN '=' || e.account_id ELSE e.account_id END",
         Dim::Machine => "e.machine",
         Dim::Project => "IFNULL(pm.project_id, 'unassigned')",
         // The root session: a session's row includes its subagents and
@@ -180,11 +183,14 @@ pub(crate) fn where_clause(
                 provider,
                 account_id,
             } => {
-                format!(
-                    "(e.provider = {} AND e.account_id = {})",
-                    p(provider.to_string()),
-                    p(account_id.clone())
-                )
+                let provider = p(provider.to_string());
+                match tracti_model::ids::account_id(account_id) {
+                    None => format!("(e.provider = {provider} AND e.account_id IS NULL)"),
+                    Some(id) => format!(
+                        "(e.provider = {provider} AND e.account_id = {})",
+                        p(id.to_owned())
+                    ),
+                }
             }
             NodeId::Project(id) if id == UNASSIGNED => "pm.project_id IS NULL".to_string(),
             NodeId::Project(id) => format!("pm.project_id = {}", p(id.clone())),
@@ -445,22 +451,62 @@ impl Store {
         from: Option<chrono::DateTime<chrono::Utc>>,
         to: Option<chrono::DateTime<chrono::Utc>>,
         filter: &[NodeId],
-    ) -> Result<HashMap<(Provider, String), SessionTotals>> {
+    ) -> Result<SessionMap> {
+        let mut totals = HashMap::new();
+        self.group_sessions(from, to, filter, false, |key, _, t| {
+            totals.insert(key, t);
+        })?;
+        Ok(totals)
+    }
+
+    /// One subtree per account. A session can span more than one login.
+    pub fn sessions_by_account(
+        &self,
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        to: Option<chrono::DateTime<chrono::Utc>>,
+        filter: &[NodeId],
+    ) -> Result<HashMap<(Provider, String), SessionMap>> {
+        let mut groups = HashMap::new();
+        self.group_sessions(from, to, filter, true, |key, account, t| {
+            groups
+                .entry((key.0, account))
+                .or_insert_with(HashMap::new)
+                .insert(key, t);
+        })?;
+        Ok(groups)
+    }
+
+    fn group_sessions(
+        &self,
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        to: Option<chrono::DateTime<chrono::Utc>>,
+        filter: &[NodeId],
+        by_account: bool,
+        mut push: impl FnMut((Provider, String), String, SessionTotals),
+    ) -> Result<()> {
         let mut params = Vec::new();
         let wh = where_clause(from, to, filter, &mut params)?;
         let from = from_clause(filter, &[], &mut params);
+        let account = if by_account {
+            dim_expr(Dim::Account)
+        } else {
+            "''"
+        };
+        let split = if by_account { ", 4" } else { "" };
         let sql = format!(
-            "SELECT e.provider, e.session_id, group_concat(DISTINCT e.model), {SUMS} {from} WHERE {wh} GROUP BY e.provider, e.session_id"
+            "SELECT e.provider, e.session_id, group_concat(DISTINCT e.model), {account}, {SUMS}
+             {from} WHERE {wh} GROUP BY e.provider, e.session_id{split}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
             let models: Option<String> = r.get(2)?;
-            let a = agg_at(r, 3)?;
+            let a = agg_at(r, 4)?;
             Ok((
                 (
                     parse_provider(&r.get::<_, String>(0)?),
                     r.get::<_, String>(1)?,
                 ),
+                r.get::<_, String>(3)?,
                 SessionTotals {
                     tokens: a.tokens,
                     cost: a.cost,
@@ -473,7 +519,11 @@ impl Store {
                 },
             ))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        for row in rows {
+            let (key, account, totals) = row?;
+            push(key, account, totals);
+        }
+        Ok(())
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
@@ -491,6 +541,8 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
+
+pub type SessionMap = HashMap<(Provider, String), SessionTotals>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionTotals {

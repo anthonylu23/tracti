@@ -10,15 +10,8 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
-use tracti_model::{DataSource, Dim, Provider, UsageRow, UsageTable};
-
-/// The row of `t` whose key matches every `(dim, value)`.
-fn find<'a>(t: &'a UsageTable, key: &[(Dim, &str)]) -> Option<&'a UsageRow> {
-    t.rows.iter().find(|r| {
-        key.iter()
-            .all(|(d, v)| r.key.get(d).map(String::as_str) == Some(*v))
-    })
-}
+use tracti_model::{DataSource, Dim, UsageRow};
+use tracti_view::usage::account_row;
 
 /// The usage block for a row; blanks (and `–` sessions) without usage.
 fn usage_cells(u: widgets::UsageCols, r: Option<&UsageRow>) -> Vec<Cell<'static>> {
@@ -30,17 +23,6 @@ fn usage_cells(u: widgets::UsageCols, r: Option<&UsageRow>) -> Vec<Cell<'static>
         ),
         None => u.cells(Some(0), None, right_styled("–", theme::muted())),
     }
-}
-
-fn account_usage<'a>(
-    m: &'a crate::worker::MachinesData,
-    p: Provider,
-    id: &str,
-) -> Option<&'a UsageRow> {
-    find(
-        &m.by_account,
-        &[(Dim::Provider, p.as_str()), (Dim::Account, id)],
-    )
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -179,7 +161,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
             ];
             cells.extend(usage_cells(
                 usage,
-                find(&m.by_machine, &[(Dim::Machine, mm.name.as_str())]),
+                m.by_machine
+                    .rows
+                    .iter()
+                    .find(|r| r.key.get(&Dim::Machine) == Some(&mm.name)),
             ));
             Row::new(cells)
         })
@@ -260,12 +245,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
             ];
             cells.extend(usage_cells(
                 usage,
-                account_usage(m, a.provider, &a.account_id),
+                account_row(&m.by_account.rows, a.provider, Some(&a.account_id)),
             ));
             Row::new(cells)
         })
         .collect();
-    // Usage without a login on disk (Antigravity names no account).
+    // Usage without an identified owner.
     rows.extend(m.unaccounted.iter().map(|(p, machines)| {
         let mut cells = vec![
             left_styled(tr(&p.to_string(), 0), theme::strong()),
@@ -273,7 +258,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
             left_styled(tr("none on disk", 2), theme::muted()),
             left_styled(tr(&machines.join(", "), 3), theme::muted()),
         ];
-        cells.extend(usage_cells(usage, account_usage(m, *p, "unknown")));
+        cells.extend(usage_cells(
+            usage,
+            account_row(&m.by_account.rows, *p, None),
+        ));
         Row::new(cells)
     }));
     let empty = rows.is_empty();

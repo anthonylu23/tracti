@@ -48,6 +48,7 @@ fn a_range_across_a_reset_sums_both_windows() {
     assert_eq!(
         m.id,
         Some(NodeId::Misc {
+            scope: String::new(),
             provider: Provider::Claude,
             account_id: "A".into()
         })
@@ -170,6 +171,7 @@ fn usage_cannot_be_filtered_by_misc() {
     let mut e = hub(dir.path());
     misc_fixture(&mut e);
     let misc = NodeId::Misc {
+        scope: String::new(),
         provider: Provider::Claude,
         account_id: "A".into(),
     };

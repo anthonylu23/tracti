@@ -98,6 +98,7 @@ pub struct TreeRow {
 pub struct AllocForm {
     pub node: NodeId,
     pub window: AllocWindow,
+    original: Option<Allocation>,
     /// The limit as typed: `$50`, `50` or `20%`.
     pub input: String,
     /// The text was typed (not prefilled), so changing the window keeps it.
@@ -111,7 +112,7 @@ pub struct AllocForm {
 pub struct AllocDelete {
     pub node: NodeId,
     /// The node's allocations, in window order (at least one).
-    pub choices: Vec<(AllocWindow, Limit)>,
+    pub choices: Vec<Allocation>,
     pub index: usize,
 }
 
@@ -120,6 +121,18 @@ pub struct AllocDelete {
 pub enum TreeEdit {
     Form(AllocForm),
     Delete(AllocDelete),
+}
+
+impl TreeEdit {
+    pub fn target(&self) -> (&NodeId, AllocWindow, Option<&Allocation>) {
+        match self {
+            Self::Form(f) => (&f.node, f.window, f.original.as_ref()),
+            Self::Delete(d) => {
+                let a = &d.choices[d.index];
+                (&d.node, a.window, Some(a))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -285,24 +298,11 @@ impl TreeView {
         self.rebuild();
     }
 
-    /// Filters that select the highlighted node: the node itself, plus its
-    /// account for a project (projects repeat under each account).
+    /// Filters that select the highlighted row.
     fn filters_for_selected(&self) -> Result<(Vec<NodeId>, TreeNodeKind), String> {
         let row = self.selected_row().ok_or("nothing selected")?;
         let node = self.node(&row.path).ok_or("nothing selected")?;
-        let id = node.id.clone().ok_or("this node has no id")?;
-        if matches!(id, NodeId::Misc { .. }) {
-            return Err("misc usage can't be explored yet".into());
-        }
-        let mut filters = Vec::new();
-        if node.kind == TreeNodeKind::Project
-            && let Some(parent) = self.node(&row.path[..1])
-            && let Some(acct @ NodeId::Account { .. }) = &parent.id
-        {
-            filters.push(acct.clone());
-        }
-        filters.push(id);
-        Ok((filters, node.kind))
+        tracti_view::nav::tree_filters(node, self.node(&row.path[..1]))
     }
 }
 
@@ -1185,11 +1185,15 @@ impl App {
         v
     }
 
-    fn current_limit(&self, id: &NodeId, window: AllocWindow) -> Option<Limit> {
-        self.allocations_of(id)
-            .into_iter()
-            .find(|a| a.window == window)
-            .map(|a| a.limit)
+    pub fn alloc_problem(&self) -> Option<&'static str> {
+        let (node, window, original) = self.tree.edit.as_ref()?.target();
+        tracti_view::worker::allocation_problem(
+            self.tree.selected_node(),
+            self.alerts.as_ref(),
+            node,
+            window,
+            original,
+        )
     }
 
     /// The selected tree node's id, for an allocation edit.
@@ -1207,17 +1211,16 @@ impl App {
             Ok(n) => n,
             Err(e) => return self.error(e),
         };
-        let window = self
-            .allocations_of(&node)
-            .first()
-            .map_or(AllocWindow::Weekly, |a| a.window);
-        let input = self
-            .current_limit(&node, window)
-            .map(|l| l.to_string())
+        let original = self.allocations_of(&node).into_iter().next().cloned();
+        let window = original.as_ref().map_or(AllocWindow::Weekly, |a| a.window);
+        let input = original
+            .as_ref()
+            .map(|a| a.limit.to_string())
             .unwrap_or_default();
         self.tree.edit = Some(TreeEdit::Form(AllocForm {
             node,
             window,
+            original,
             input,
             edited: false,
             saving: None,
@@ -1230,11 +1233,7 @@ impl App {
             Ok(n) => n,
             Err(e) => return self.error(e),
         };
-        let choices: Vec<(AllocWindow, Limit)> = self
-            .allocations_of(&node)
-            .into_iter()
-            .map(|a| (a.window, a.limit))
-            .collect();
+        let choices: Vec<_> = self.allocations_of(&node).into_iter().cloned().collect();
         if choices.is_empty() {
             let label = self.filter_label(&node);
             return self.error(format!("{label} has no allocation to delete"));
@@ -1247,6 +1246,24 @@ impl App {
     }
 
     fn on_edit_key(&mut self, key: KeyEvent) -> Vec<Request> {
+        let deleting = matches!(self.tree.edit, Some(TreeEdit::Delete(_)));
+        if self.alloc_problem().is_some() {
+            if key.code == KeyCode::Esc
+                || (deleting && matches!(key.code, KeyCode::Char('n' | 'q')))
+            {
+                self.tree.edit = None;
+            }
+            return Vec::new();
+        }
+        if (key.code == KeyCode::Enter || (deleting && key.code == KeyCode::Char('y')))
+            && (self.is_pending(Slot::Alerts)
+                || self.is_pending(Slot::Tree)
+                || !self.fresh.is_fresh(Slot::Alerts, "")
+                || !self.fresh.is_fresh(Slot::Tree, self.range.label()))
+        {
+            self.error("Refresh the limits and try again.");
+            return Vec::new();
+        }
         match self.tree.edit.take() {
             Some(TreeEdit::Form(f)) => self.on_form_key(f, key),
             Some(TreeEdit::Delete(d)) => self.on_delete_key(d, key),
@@ -1257,10 +1274,16 @@ impl App {
     fn on_form_key(&mut self, mut f: AllocForm, key: KeyEvent) -> Vec<Request> {
         let shift = |f: &mut AllocForm, app: &App, by: isize| {
             f.window = cycle_window(f.window, by);
+            f.original = app
+                .alerts
+                .as_ref()
+                .and_then(|a| a.allocation(&f.node, f.window))
+                .cloned();
             if !f.edited {
-                f.input = app
-                    .current_limit(&f.node, f.window)
-                    .map(|l| l.to_string())
+                f.input = f
+                    .original
+                    .as_ref()
+                    .map(|a| a.limit.to_string())
                     .unwrap_or_default();
             }
         };
@@ -1315,7 +1338,7 @@ impl App {
                 d.index = (d.index + n - 1) % n
             }
             KeyCode::Enter | KeyCode::Char('y') => {
-                let (window, _) = d.choices[d.index.min(n - 1)];
+                let window = d.choices[d.index].window;
                 let job = Job::DeleteAllocation(AllocationKey {
                     node: d.node,
                     window,
@@ -1856,10 +1879,12 @@ impl App {
     }
 
     pub fn account_name(&self, id: &str) -> String {
+        let Some(id) = tracti_model::ids::account_id(id).filter(|s| !s.is_empty()) else {
+            return "(no account)".into();
+        };
         let accounts: &[Account] = self.header.as_ref().map_or(&[], |h| &h.accounts);
         match accounts.iter().find(|a| a.account_id == id) {
             Some(a) => account_label(a),
-            None if id == "unknown" || id.is_empty() => "(no account)".into(),
             None => fmt::short_id(id),
         }
     }

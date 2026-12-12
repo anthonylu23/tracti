@@ -155,6 +155,9 @@ pub(crate) fn scan(
     let mut events: HashMap<String, UsageEvent> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut sessions: BTreeMap<String, SessionObservation> = BTreeMap::new();
+    // Requests preceding the first owner belong to that first owner,
+    // even if a different login appears later in the same pass.
+    let mut first_owners = BTreeMap::new();
     let mut bad_lines = 0usize;
 
     let end = crate::lines::for_each_line(path, offset, |raw| {
@@ -232,6 +235,9 @@ pub(crate) fn scan(
                 let tokens = usage.tokens();
                 match events.get_mut(&key) {
                     Some(e) => {
+                        if tracti_model::preferred_model(&e.model, &model) != e.model {
+                            e.model = model;
+                        }
                         e.tokens = e.tokens.max(tokens);
                         e.ts = e.ts.min(ts);
                     }
@@ -254,6 +260,9 @@ pub(crate) fn scan(
             }
             "session-owner" => {
                 if let Some(acct) = line.account_uuid.filter(|a| !a.is_empty()) {
+                    first_owners
+                        .entry(base_session.clone())
+                        .or_insert_with(|| acct.clone());
                     ctx.owners.insert(base_session.clone(), acct.clone());
                     fill(&mut obs.account_id, Some(&acct));
                 }
@@ -311,7 +320,7 @@ pub(crate) fn scan(
         let mut e = events.remove(&key).expect("ordered key present");
         if e.account_id.is_none() {
             let base = e.session_id.split('/').next().unwrap_or(&e.session_id);
-            e.account_id = ctx.owners.get(base).cloned();
+            e.account_id = first_owners.get(base).cloned();
         }
         batch.events.push(e);
     }
@@ -323,7 +332,10 @@ pub(crate) fn scan(
                 .next()
                 .unwrap_or(&obs.session_id)
                 .to_string();
-            obs.account_id = ctx.owners.get(&base).cloned();
+            obs.account_id = first_owners
+                .get(&base)
+                .or_else(|| ctx.owners.get(&base))
+                .cloned();
         }
         batch.sessions.push(obs);
     }

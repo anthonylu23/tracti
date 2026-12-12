@@ -9,8 +9,8 @@
 # name = "desktop"
 
 [privacy]
-# Store session titles (Claude AI titles, Codex thread names). They are
-# derived from prompts; set to false to keep only ids.
+# Set false to stop collecting session titles and hide them on reads and
+# sync exports. Earlier titles stay on disk. Restart running apps and servers.
 session_titles = true
 
 # Map directories to projects when git can't (deleted worktrees, sandboxes).

@@ -26,6 +26,7 @@ Nothing runs in the background.
 
 ## Features
 
+- Codex history includes both live logs and compressed `.jsonl.zst` rollouts.
 - **Usage by anything**: provider, account, machine, project, session (with
   subagents rolled in), model, git branch or a tag you set at launch.
 - **Plan meters** from the tools' own usage endpoints, with pace forecasts,
@@ -33,7 +34,8 @@ Nothing runs in the background.
   usage outside your machines. `tracti accounts --history` shows observed
   plan changes. Active limits and forecasts follow the current plan.
 - **Allocations**: optional limits on any node, in API-equivalent dollars or
-  plan percent. They warn; they never block.
+  plan percent. They warn without blocking work. Antigravity checks Gemini
+  and Claude/GPT percentages independently.
 - **Several machines** without a server: peers are pulled over SSH on
   demand, incrementally and idempotently.
 - **Compute per machine**: CPU, memory, swap, GPUs, temperatures, disk,
@@ -64,9 +66,9 @@ tracti usage            # last 7 days by provider and project
 tracti tui              # the terminal UI
 ```
 
-`tracti tree` shows each account's plan use over the range, its projects,
-and a misc row (usage outside your machines, estimated; never added into
-totals):
+`tracti tree` shows each account's projects and plan usage over the range.
+Misc estimates appear beside the measured totals. Antigravity has a
+separate misc row for each quota pool.
 
 ```
 all usage  $1,240  3.10B

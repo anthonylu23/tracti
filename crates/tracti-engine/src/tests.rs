@@ -106,6 +106,90 @@ fn engine(f: &Fixture) -> Engine {
 }
 
 #[test]
+fn disabled_titles_hide_existing_local_and_peer_sessions_on_read_and_export() {
+    let f = fixture();
+    let mut e = engine(&f);
+    let path = f.home.join(".claude/projects/-code-repo/S1.jsonl");
+    append(
+        &path,
+        &[
+            r#"{"sessionId":"S1","type":"custom-title","customTitle":"Private local title"}"#
+                .into(),
+        ],
+    );
+    e.scan(false).unwrap();
+    let batch = e.export(&Default::default(), 100).unwrap();
+    assert!(
+        batch
+            .sessions
+            .iter()
+            .any(|s| s.title.as_deref() == Some("Private local title"))
+    );
+    let mut peer = e.hello_batch();
+    peer.machine.name = "laptop".into();
+    peer.sessions.push(tracti_model::SessionObservation {
+        provider: Some(Provider::Claude),
+        session_id: "remote".into(),
+        title: Some("Private peer title".into()),
+        ..Default::default()
+    });
+    e.ingest(&peer).unwrap();
+    drop(e);
+
+    let config = f.home.join("config.toml");
+    std::fs::write(&config, "[privacy]\nsession_titles = false\n").unwrap();
+    let mut e = engine(&f);
+    let hidden = |e: &Engine| {
+        for id in ["S1", "remote"] {
+            assert_eq!(e.session(Provider::Claude, id).unwrap().title, None);
+        }
+        assert!(
+            e.sessions(&SessionQuery::default())
+                .unwrap()
+                .iter()
+                .all(|s| s.title.is_none())
+        );
+        let tree = e.tree(&TreeQuery::default()).unwrap();
+        assert!(!serde_json::to_string(&tree).unwrap().contains("Private"));
+        assert!(
+            e.export(&Default::default(), 100)
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|s| s.title.is_none())
+        );
+    };
+    hidden(&e);
+    append(
+        &path,
+        &[r#"{"sessionId":"S1","type":"custom-title","customTitle":"New local title"}"#.into()],
+    );
+    peer.sessions[0].title = Some("New peer title".into());
+    e.ingest(&peer).unwrap();
+    e.scan(true).unwrap();
+    hidden(&e);
+    let delta = e.export(&batch.upto, 100).unwrap();
+    assert!(delta.sessions.iter().any(|s| s.session_id == "S1"));
+    assert!(delta.sessions.iter().all(|s| s.title.is_none()));
+    drop(e);
+
+    // Opting out hides old data and prevents new collection. It doesn't erase history.
+    std::fs::write(config, "").unwrap();
+    let e = engine(&f);
+    assert_eq!(
+        e.session(Provider::Claude, "S1").unwrap().title.as_deref(),
+        Some("Private local title")
+    );
+    assert_eq!(
+        e.session(Provider::Claude, "remote")
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Private peer title")
+    );
+}
+
+#[test]
 fn scan_attributes_prices_and_groups() {
     let f = fixture();
     let mut e = engine(&f);
@@ -253,6 +337,50 @@ fn rescans_are_incremental_and_idempotent() {
     assert_eq!(full.files_scanned, 3);
     let t = e.usage(&UsageQuery::default()).unwrap();
     assert_eq!(t.total.requests, 4, "a full rescan does not double count");
+}
+
+#[test]
+fn compressed_codex_rollouts_are_read_once_without_double_counting() {
+    let f = fixture();
+    let mut e = engine(&f);
+    e.scan(false).unwrap();
+    let before = e.usage(&UsageQuery::default()).unwrap().total.requests;
+
+    let zst = |p: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, zstd::stream::encode_all(text.as_bytes(), 0).unwrap()).unwrap();
+    };
+    // Codex compresses a finished rollout: the plain file (already read) is
+    // replaced by `.jsonl.zst`, written without a final newline.
+    let plain = f.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl");
+    let text = std::fs::read_to_string(&plain).unwrap();
+    std::fs::remove_file(&plain).unwrap();
+    zst(&plain.with_extension("jsonl.zst"), text.trim_end());
+    // An older finished rollout, never seen uncompressed.
+    zst(
+        &f.home.join(".codex/archived_sessions/rollout-old.jsonl.zst"),
+        &[
+            r#"{"timestamp":"2026-11-20T09:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"T0","creator_account_id":"OA-1","cwd":"/w"}}"#,
+            r#"{"timestamp":"2026-11-20T09:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"U0","model":"gpt-6.2-sol"}}"#,
+            r#"{"timestamp":"2026-11-20T09:00:02Z","ordinal":2,"type":"token_usage_record","payload":{"thread_id":"T0","turn_id":"U0","response_id":"resp_0","usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    let r = e.scan(false).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.files_scanned, 2);
+    let t = e.usage(&UsageQuery::default()).unwrap();
+    assert_eq!(
+        t.total.requests,
+        before + 1,
+        "the compressed copy of a rollout already read is not counted again"
+    );
+    assert_eq!(
+        e.scan(false).unwrap().files_scanned,
+        0,
+        "unchanged compressed files are skipped"
+    );
 }
 
 #[test]
@@ -546,6 +674,335 @@ fn kept_evidence_the_disk_refutes_is_dropped() {
             ResolveMethod::Directory
         )
     );
+}
+
+#[test]
+fn a_late_owner_repairs_earlier_usage_and_survives_resume_and_peer_replay() {
+    let f = fixture();
+    let mut source = engine(&f);
+    source.scan(false).unwrap();
+    let original = source.export(&Default::default(), 100).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = other_engine(dir.path(), "");
+    hub.ingest(&original).unwrap();
+    // A protocol 4 batch from before owner provenance was recorded.
+    let mut legacy = serde_json::to_value(&original).unwrap();
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("event_sources");
+    obj.remove("session_sources");
+    let legacy = serde_json::from_value(legacy).unwrap();
+    let mut upgrading = other_engine(&dir.path().join("upgrading"), "");
+    upgrading.ingest(&legacy).unwrap();
+    let path = f.home.join(".claude/projects/-code-repo/S1.jsonl");
+    let owner =
+        |id: &str| format!(r#"{{"type":"session-owner","sessionId":"S1","accountUuid":"{id}"}}"#);
+    append(&path, &[owner("B")]); // No new usage and a subagent in a different file.
+    source.scan(false).unwrap();
+    let correction = source.export(&original.upto, 100).unwrap();
+    assert_eq!(correction.events.len(), 2);
+    assert_eq!(correction.sessions.len(), 2);
+    let cursor = pull(&source, &mut hub, original.upto, 1);
+    pull(&source, &mut upgrading, original.upto, 1);
+    upgrading.ingest(&legacy).unwrap();
+    let count = |e: &Engine, id: &str| {
+        e.usage(&UsageQuery {
+            filter: vec![NodeId::Account {
+                provider: Provider::Claude,
+                account_id: id.into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+        .total
+        .requests
+    };
+    for e in [&source, &hub, &upgrading] {
+        assert_eq!(count(e, "CL-1"), 0);
+        assert_eq!(count(e, "B"), 2);
+        for id in ["S1", "S1/agent-a1"] {
+            assert_eq!(
+                e.session(Provider::Claude, id)
+                    .unwrap()
+                    .account_id
+                    .as_deref(),
+                Some("B")
+            );
+        }
+    }
+    let msg = |id| {
+        claude_line(
+            "S1",
+            f.repo.to_str().unwrap(),
+            id,
+            "2026-12-01T11:00:00Z",
+            10,
+            None,
+        )
+    };
+    std::fs::write(
+        f.home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"C"}}"#,
+    )
+    .unwrap();
+    append(&path, &[msg("b"), owner("C"), msg("c")]);
+    source.scan(false).unwrap();
+    pull(&source, &mut hub, cursor, 1);
+    pull(&source, &mut upgrading, cursor, 1);
+    upgrading.ingest(&legacy).unwrap();
+    hub.ingest(&original).unwrap();
+    let fresh = f.home.join("new");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let mut rebuilt = Engine::open(EngineOptions {
+        db: Some(fresh.join("new.db")),
+        config: Some(f.home.join("config.toml")),
+        roots: Some(Roots::under(&f.home)),
+        machine: Some("rebuilt".into()),
+    })
+    .unwrap();
+    rebuilt.scan(false).unwrap();
+    let check = |e: &Engine| {
+        assert_eq!(count(e, "CL-1"), 0);
+        assert_eq!(count(e, "B"), 3);
+        assert_eq!(count(e, "C"), 1);
+        let q = tracti_model::CheckQuery::new("sess:claude:S1".parse().unwrap());
+        let chain = e
+            .check_at(&q, "2026-12-01T12:00:00Z".parse().unwrap())
+            .unwrap()
+            .chain;
+        assert!(!chain.contains(&"acct:claude:CL-1".parse().unwrap()));
+        let tree = e.tree(&TreeQuery::default()).unwrap();
+        for (account, n) in [("B", 3), ("C", 1)] {
+            let id = NodeId::Account {
+                provider: Provider::Claude,
+                account_id: account.into(),
+            };
+            assert!(chain.contains(&id));
+            let filtered = e
+                .tree(&TreeQuery {
+                    root: Some(id.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(filtered.requests, n);
+            assert_eq!(
+                tree.children
+                    .iter()
+                    .find(|a| a.id.as_ref() == Some(&id))
+                    .map(|a| a.requests),
+                Some(n)
+            );
+        }
+    };
+    check(&source);
+    check(&rebuilt);
+    check(&hub);
+    check(&upgrading);
+    source.scan(true).unwrap();
+    check(&source);
+}
+
+#[test]
+fn partial_account_sources_do_not_import_a_misaligned_batch() {
+    let f = fixture();
+    let mut source = engine(&f);
+    source.scan(false).unwrap();
+    let batch = source.export(&Default::default(), 100).unwrap();
+    let mut hub = other_engine(&f.home.join("other"), "");
+    for events in [true, false] {
+        let mut broken = batch.clone();
+        if events {
+            broken.event_sources.pop();
+        } else {
+            broken.session_sources.pop();
+        }
+        assert!(hub.ingest(&broken).is_err());
+        assert_eq!(hub.usage(&UsageQuery::default()).unwrap().total.requests, 0);
+    }
+}
+
+#[test]
+fn a_subagents_own_recorded_owner_supersedes_an_inherited_login() {
+    let f = fixture();
+    let mut e = engine(&f);
+    let proj = f.home.join(".claude/projects/-code-repo");
+    append(
+        &proj.join("S1.jsonl"),
+        &[r#"{"type":"session-owner","sessionId":"S1","accountUuid":"parent"}"#.into()],
+    );
+    e.scan(false).unwrap();
+    let before = e.export(&Default::default(), 100).unwrap();
+    let child = "S1/agent-a1";
+    let owner = |e: &Engine| e.session(Provider::Claude, child).unwrap().account_id;
+    assert_eq!(owner(&e).as_deref(), Some("parent"));
+    append(&proj.join("S1/subagents/agent-a1.jsonl"), &[r#"{"type":"session-owner","sessionId":"S1","isSidechain":true,"agentId":"a1","accountUuid":"child"}"#.into()]);
+    e.scan(false).unwrap();
+    let mut hub = other_engine(&f.home.join("other"), "");
+    hub.ingest(&before).unwrap();
+    pull(&e, &mut hub, before.upto, 1);
+    hub.ingest(&before).unwrap();
+    for engine in [&e, &hub] {
+        assert_eq!(owner(engine).as_deref(), Some("child"));
+        let t = engine
+            .usage(&UsageQuery {
+                filter: vec!["acct:claude:child".parse().unwrap()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t.total.requests, 1);
+    }
+}
+
+#[test]
+fn split_requests_are_priced_after_merging_in_any_order() {
+    use tracti_model::TokenCounts;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".claude/projects/test/s.jsonl");
+    let mut source = other_engine(dir.path(), "");
+    let mut revisions = Vec::new();
+    let mut cursor = Default::default();
+    for (input, cache) in [(60_000, 0), (0, 60_000)] {
+        append(
+            &path,
+            &[serde_json::json!({
+                "type": "assistant", "sessionId": "s", "timestamp": "2026-12-01T00:00:00Z",
+                "requestId": "r", "message": {"id": "m", "model": "claude-haiku-5-5",
+                    "usage": {"input_tokens": input, "cache_read_input_tokens": cache}}
+            })
+            .to_string()],
+        );
+        source.scan(false).unwrap();
+        let mut b = source.export(&cursor, 100).unwrap();
+        assert_eq!(b.events.len(), 1);
+        cursor = b.upto;
+        b.machine.name = "sender".into();
+        revisions.push(b);
+    }
+    let tokens = TokenCounts {
+        input: 60_000,
+        cache_read: 60_000,
+        ..Default::default()
+    };
+    let expected = source
+        .pricing
+        .cost(Provider::Claude, "claude-haiku-5-5", &tokens)
+        .unwrap();
+    let check = |e: &Engine| {
+        let t = usage_by(e, &[]).total;
+        assert_eq!(t.requests, 1);
+        assert_eq!(t.unpriced_requests, 0);
+        assert_eq!(t.tokens, tokens);
+        assert_eq!(t.cost, expected);
+    };
+    check(&source);
+    source.scan(true).unwrap();
+    check(&source);
+    assert!(
+        source.export(&cursor, 100).unwrap().events.is_empty(),
+        "the merged request is unchanged and should not be sent again"
+    );
+    assert_eq!(source.reprice().unwrap(), 1);
+    check(&source);
+    for order in [[0, 1], [1, 0], [1, 1]] {
+        let dest = tempfile::tempdir().unwrap();
+        let mut peer = other_engine(dest.path(), "");
+        for i in order {
+            peer.ingest(&revisions[i]).unwrap();
+        }
+        check(&peer);
+        peer.reprice().unwrap();
+        check(&peer);
+    }
+}
+
+#[test]
+fn replay_converges_at_every_builtin_long_context_boundary() {
+    use tracti_model::TokenCounts;
+    for file in PriceBook::builtin().files() {
+        for price in &file.models {
+            let Some(tier) = &price.long_context else {
+                continue;
+            };
+            let model = price.patterns[0].trim_end_matches('*');
+            for above in [0, 1] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut peer = other_engine(dir.path(), "");
+                let mut first = remote_batch("other", "s", "/w", None);
+                let e = &mut first.events[0];
+                e.model = model.to_owned();
+                e.provider = file.meta.provider;
+                e.tokens = TokenCounts {
+                    input: tier.above_prompt_tokens / 2,
+                    output: 650,
+                    ..Default::default()
+                };
+                first.sessions[0].provider = Some(file.meta.provider);
+                let mut second = first.clone();
+                second.events[0].tokens = TokenCounts {
+                    cache_read: tier.above_prompt_tokens - first.events[0].tokens.input + above,
+                    ..Default::default()
+                };
+                let tokens = first.events[0].tokens.max(second.events[0].tokens);
+                let expected = peer
+                    .pricing
+                    .cost(file.meta.provider, model, &tokens)
+                    .unwrap();
+                for fragment in [&second, &first, &second] {
+                    peer.ingest(fragment).unwrap();
+                }
+                let t = usage_by(&peer, &[]).total;
+                assert_eq!(t.requests, 1);
+                assert_eq!(t.tokens, tokens);
+                assert_eq!(t.cost, expected, "{model} at +{above}");
+                assert_eq!(t.estimated_requests, u64::from(expected.estimated));
+                assert_eq!(peer.reprice().unwrap(), 1);
+                assert_eq!(usage_by(&peer, &[]).total, t);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_final_model_replaces_the_placeholder_and_all_cost_fields() {
+    let mut early = remote_batch("other", "s", "/w", None);
+    let ev = &mut early.events[0];
+    ev.provider = Provider::Antigravity;
+    // Repricing uses the provider column, even for opaque keys.
+    ev.key = "opaque".into();
+    ev.model = "antigravity-model-1427".into();
+    ev.tokens.input = 100_000;
+    ev.tokens.output = 10_000;
+    early.sessions[0].provider = Some(Provider::Antigravity);
+    let mut complete = early.clone();
+    complete.events[0].model = "gemini-4-neon".into();
+    for order in [
+        [&early, &complete],
+        [&complete, &early],
+        [&complete, &complete],
+    ] {
+        let dest = tempfile::tempdir().unwrap();
+        let mut peer = other_engine(dest.path(), "");
+        for b in order {
+            peer.ingest(b).unwrap();
+        }
+        let expected = peer
+            .pricing
+            .cost(
+                Provider::Antigravity,
+                "gemini-4-neon",
+                &early.events[0].tokens,
+            )
+            .unwrap();
+        for reprice in [false, true] {
+            if reprice {
+                peer.reprice().unwrap();
+            }
+            let t = usage_by(&peer, &[Dim::Model]);
+            assert_eq!(t.rows[0].key[&Dim::Model], "gemini-4-neon");
+            assert_eq!(t.total.requests, 1);
+            assert_eq!(t.total.unpriced_requests, 0);
+            assert_eq!(t.total.cost, expected);
+        }
+    }
 }
 
 // ---- machine-to-machine sync ----

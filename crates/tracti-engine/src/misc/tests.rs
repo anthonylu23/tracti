@@ -98,6 +98,7 @@ impl Sim {
         self.costs.sort_by_key(|c| c.0);
         analyze(
             provider,
+            QuotaPool::Plan,
             "acct",
             window_min,
             &self.rows,
@@ -315,7 +316,6 @@ fn surfaces_without_calibration_bound_misc_from_below() {
 fn engine_answers_misc_and_calibration_from_the_store() {
     use chrono::TimeZone;
     use tracti_model::{Cost, MeterReading, TokenCounts, UsageEvent};
-    use tracti_store::PricedEvent;
 
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(crate::EngineOptions {
@@ -356,12 +356,9 @@ fn engine_answers_misc_and_calibration_from_the_store() {
                     "box",
                 )?;
             }
-            let events: Vec<PricedEvent> = sim
-                .costs
-                .iter()
-                .enumerate()
-                .map(|(i, (t, usd))| PricedEvent {
-                    event: UsageEvent {
+            for (i, (t, usd)) in sim.costs.iter().enumerate() {
+                tx.upsert_events(
+                    &[UsageEvent {
                         key: format!("codex:{i}"),
                         provider: Provider::Codex,
                         session_id: "s".into(),
@@ -369,14 +366,16 @@ fn engine_answers_misc_and_calibration_from_the_store() {
                         ts: at(*t),
                         model: "gpt".into(),
                         tokens: TokenCounts::default(),
+                    }],
+                    "box",
+                    |_, _, _| {
+                        Some(Cost {
+                            output: *usd,
+                            ..Default::default()
+                        })
                     },
-                    cost: Some(Cost {
-                        output: *usd,
-                        ..Default::default()
-                    }),
-                })
-                .collect();
-            tx.upsert_events(&events, "box")?;
+                )?;
+            }
             Ok(())
         })
         .unwrap();

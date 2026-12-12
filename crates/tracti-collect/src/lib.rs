@@ -74,10 +74,19 @@ pub struct SourceFile {
     pub path: PathBuf,
 }
 
+/// True for a zstd-compressed JSONL file (`*.jsonl.zst`), which Codex makes
+/// of a finished rollout.
+pub fn is_compressed_jsonl(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+
 /// Find every log file `tracti` knows how to read.
 pub fn discover(roots: &Roots) -> Vec<SourceFile> {
     let mut out = Vec::new();
-    let mut jsonl_under = |provider, dir: PathBuf| {
+    // `compressed`: also take `*.jsonl.zst` (Codex compresses finished rollouts).
+    let mut jsonl_under = |provider, dir: PathBuf, compressed: bool| {
         if !dir.is_dir() {
             return;
         }
@@ -86,7 +95,10 @@ pub fn discover(roots: &Roots) -> Vec<SourceFile> {
             .into_iter()
             .flatten()
         {
-            if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "jsonl")
+            let path = entry.path();
+            if entry.file_type().is_file()
+                && (path.extension().is_some_and(|e| e == "jsonl")
+                    || (compressed && is_compressed_jsonl(path)))
             {
                 out.push(SourceFile {
                     provider,
@@ -95,9 +107,9 @@ pub fn discover(roots: &Roots) -> Vec<SourceFile> {
             }
         }
     };
-    jsonl_under(Provider::Claude, roots.claude.join("projects"));
-    jsonl_under(Provider::Codex, roots.codex.join("sessions"));
-    jsonl_under(Provider::Codex, roots.codex.join("archived_sessions"));
+    jsonl_under(Provider::Claude, roots.claude.join("projects"), false);
+    jsonl_under(Provider::Codex, roots.codex.join("sessions"), true);
+    jsonl_under(Provider::Codex, roots.codex.join("archived_sessions"), true);
     let index = roots.codex.join(codex::SESSION_INDEX);
     if index.is_file() {
         out.push(SourceFile {
@@ -150,15 +162,20 @@ pub struct ScanOutput {
 /// re-read from double counting. A version never recorded counts as 1.
 pub fn parser_version(provider: Provider) -> u32 {
     match provider {
-        Provider::Claude | Provider::Codex => 1,
+        Provider::Codex => 1,
+        // 2: recover model names and recorded owners from later observations.
+        Provider::Claude => 2,
         // 2: generations seen at status 8 before completing were dropped.
-        Provider::Antigravity => 2,
+        // 3: recover names for generations ingested with only a model enum.
+        Provider::Antigravity => 3,
     }
 }
 
 /// Parse `path` from `offset`, continuing from `ctx` (pass `Value::Null` on
 /// the first pass). Only complete (newline-terminated) lines are consumed.
-/// Databases (Antigravity) ignore `offset` and resume from `ctx`.
+/// Databases (Antigravity) ignore `offset` and resume from `ctx`. Compressed
+/// Codex rollouts ignore both: they are read whole, and `end_offset` is
+/// their compressed size.
 pub fn scan_file(
     provider: Provider,
     path: &Path,

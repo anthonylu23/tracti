@@ -32,6 +32,12 @@ overrides `~/.claude`.
   `timestamp`, `version`. Subagent lines add `isSidechain: true` and
   `agentId`; `sessionId` is the parent's.
 - `session-owner`: `accountUuid`, `organizationUuid` per session.
+  A metadata-only check on 2026-12-11 found usage in 404 of 412 files.
+  237 of those usage files had no owner line. In this sample the first
+  owner, when present, preceded usage and no file contained two distinct
+  owners. Late owners and switches are synthetic ordering tests. Give
+  requests before the first owner to that owner, then follow the owner in
+  effect at each request. A sole login is weaker evidence.
 - `cost-state`: `totalCostUSD` and per-model usage: Claude Code's own running
   estimate (kept as `reported_cost_usd` for cross-checks).
 - `continued-in` (`continuedInSessionId`) and `derived-from`
@@ -60,6 +66,17 @@ a display name, the derived name includes the multiplier.
 
 Location: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` and
 `~/.codex/archived_sessions/`. `$CODEX_HOME` overrides `~/.codex`.
+
+**Finished rollouts are compressed** to `rollout-<ts>-<id>.jsonl.zst` (a
+zstd frame, magic `28 b5 2f fd`) in the same directories, and the plain
+file goes. Seen with Codex 0.177 on two Macs: 328 compressed and 1 live
+plain rollout on one, 3,110 and 193 on the other, dated back to 2025, so
+most history is compressed. The decompressed text is the same JSONL, with
+an `ordinal` on every line, but without a final newline. A compressed file
+is read whole each time it changes, from a fresh context, and its cursor is
+its compressed size; keys (`response_id`, or the thread and `ordinal` for
+fallback deltas) are the same as the plain file's, so a rollout read before
+and after compression counts once.
 
 Each line is `{timestamp, ordinal, type, payload}`.
 
@@ -277,6 +294,10 @@ wire format and cross-checked across every conversation.
   name (`Gemini 4 Neon (High)`), 1.20 key/value pairs (`cascade_id`,
   `used_claude`, …). Rows that never got usage carry only field 1.4.1.
   Joined to steps by response id; usage per response matched exactly.
+  A 2026-12-11 metadata check matched all 2,297 generation steps with
+  response IDs in 69 conversations to model names. Each also had a numeric
+  enum. The delayed model case is a synthetic test of scanning between
+  writes. Keep unresolved steps eligible for a later metadata match.
 - Claude through agy (three conversations, 2026-12-09): model id
   `claude-opus-5-5-high`, display name `Claude Opus 5.5 (High)`: unlike
   Gemini's, the id carries the effort level. Enum `1402`; 1.20 has

@@ -33,6 +33,8 @@ fn confidence(c: Confidence) -> &'static str {
 
 fn calibration(c: &Calibration) -> String {
     let target = match c.scope.as_str() {
+        "" if c.provider == tracti_model::Provider::Antigravity => "Gemini meter".into(),
+        "group:3p" => "Claude/GPT meter".into(),
         "" => "plan-wide meter".to_string(),
         s => s.strip_prefix("surface:").unwrap_or(s).replace('_', " ") + " share",
     };
@@ -64,11 +66,16 @@ pub fn misc(m: &[MiscEstimate]) {
         "range",
         "confidence",
     ]);
-    let mut prev: Option<(tracti_model::Provider, &str, u64)> = None;
+    let mut prev = None;
     for e in m {
         // Estimates come newest first per account and window; an older one
         // whose reset time is still ahead was reset early.
-        let key = (e.provider, e.account_id.as_str(), e.window_minutes);
+        let key = (
+            e.provider,
+            e.account_id.as_str(),
+            e.window_minutes,
+            &e.scope,
+        );
         let newest = prev != Some(key);
         prev = Some(key);
         let resets = match e.resets_at {
@@ -88,7 +95,12 @@ pub fn misc(m: &[MiscEstimate]) {
         tab.add_row(vec![
             e.provider.to_string(),
             fmt::short_id(&e.account_id),
-            window(e.window_minutes),
+            crate::render_meters::window_label(
+                e.provider,
+                WindowKind::from_minutes(e.window_minutes),
+                e.window_minutes,
+                &e.scope,
+            ),
             resets,
             pts(e.used_percent),
             fmt::usd(e.local_cost_usd),
@@ -101,9 +113,7 @@ pub fn misc(m: &[MiscEstimate]) {
     right(&mut tab, 4);
     println!("{tab}");
     if m.is_empty() {
-        println!(
-            "no plan readings yet: misc needs a plan meter (Codex logs, Claude usage endpoint)"
-        );
+        println!("Misc needs plan readings from Codex, Claude or Antigravity.");
         return;
     }
 
@@ -139,14 +149,25 @@ pub fn misc(m: &[MiscEstimate]) {
     for e in m {
         match &e.calibration {
             Some(c) => {
-                let key = (c.provider, c.account_id.clone(), c.window_minutes);
+                let key = (
+                    c.provider,
+                    c.account_id.clone(),
+                    c.window_minutes,
+                    c.scope.clone(),
+                );
                 if !seen.contains(&key) {
                     seen.push(key);
                     println!("{}", calibration(c));
                 }
             }
-            None => missing = true,
+            None if !e.incomplete => missing = true,
+            None => {}
         }
+    }
+    if m.iter().any(|e| e.incomplete) {
+        println!(
+            "Unidentified or unpriced requests make the affected local costs partial and misc unknown."
+        );
     }
     if missing {
         println!(
@@ -156,7 +177,12 @@ pub fn misc(m: &[MiscEstimate]) {
     }
     let mut prev = None;
     if m.iter().any(|e| {
-        let key = Some((e.provider, e.account_id.as_str(), e.window_minutes));
+        let key = Some((
+            e.provider,
+            e.account_id.as_str(),
+            e.window_minutes,
+            &e.scope,
+        ));
         let newest = prev != key;
         prev = key;
         newest

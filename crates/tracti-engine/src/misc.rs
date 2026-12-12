@@ -47,7 +47,7 @@ use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use tracti_model::api::ApiResult;
 use tracti_model::{
-    ApiError, Calibration, Confidence, MiscEstimate, MiscQuery, Provider, SurfaceShare,
+    ApiError, Calibration, Confidence, MiscEstimate, MiscQuery, Provider, QuotaPool, SurfaceShare,
 };
 use tracti_store::calib::ReadingRow;
 use tracti_store::{from_ms, ms};
@@ -153,12 +153,14 @@ fn instances<'a>(rows: impl IntoIterator<Item = &'a ReadingRow>, window_ms: i64)
 struct Costs {
     ts: Vec<i64>,
     cum: Vec<f64>,
+    gaps: Vec<i64>,
 }
 
 impl Costs {
     fn new(series: &[(i64, f64)]) -> Costs {
         let mut acc = 0.0;
         Costs {
+            gaps: Vec::new(),
             ts: series.iter().map(|s| s.0).collect(),
             cum: series
                 .iter()
@@ -181,6 +183,21 @@ impl Costs {
     /// Cost of events in `(a, b]`.
     fn between(&self, a: i64, b: i64) -> f64 {
         (self.upto(b) - self.upto(a)).max(0.0)
+    }
+
+    fn from_pool(series: tracti_store::calib::PoolCosts) -> Self {
+        Self {
+            gaps: series.gaps,
+            ..Self::new(&series.points)
+        }
+    }
+
+    /// An unresolved model could belong to either pool. Exclude only
+    /// stretches that include the uncertain request.
+    fn incomplete(&self, a: i64, b: i64) -> bool {
+        self.gaps
+            .get(self.gaps.partition_point(|&t| t <= a))
+            .is_some_and(|&t| t <= b)
     }
 
     /// Cost of an instance's window up to `t`.
@@ -218,11 +235,13 @@ fn samples(inst: &Instance, costs: &Costs, step: f64) -> Vec<Sample> {
     for p in &inst.points {
         let d = p.used - from;
         if d >= step - 1e-9 {
-            out.push(Sample {
-                end: p.t,
-                pct: d,
-                usd: costs.between(at, p.t),
-            });
+            if !costs.incomplete(at, p.t) {
+                out.push(Sample {
+                    end: p.t,
+                    pct: d,
+                    usd: costs.between(at, p.t),
+                });
+            }
             (at, from) = (p.t, p.used);
         }
     }
@@ -283,6 +302,7 @@ fn fit(samples: &[Sample], now: i64, qs: (f64, f64, f64)) -> Option<(f64, f64, f
 
 /// Everything the misc estimate needs about one account's window length.
 struct Analysis {
+    pool: QuotaPool,
     /// Plan-wide window instances, oldest first.
     plan_wide: Vec<Instance>,
     /// Surface key (`claude_code`, `chat`, …) → its instances.
@@ -293,6 +313,7 @@ struct Analysis {
 
 fn analyze(
     provider: Provider,
+    pool: QuotaPool,
     account_id: &str,
     window_minutes: u64,
     rows: &[ReadingRow],
@@ -304,7 +325,7 @@ fn analyze(
     for r in rows {
         by_scope.entry(r.scope.as_str()).or_default().push(r);
     }
-    let plan_rows = by_scope.get("").cloned().unwrap_or_default();
+    let plan_rows = by_scope.get(pool.scope()).cloned().unwrap_or_default();
     let plan_wide = instances(plan_rows.iter().copied(), window_ms);
     let surfaces: BTreeMap<String, Vec<Instance>> = by_scope
         .iter()
@@ -327,7 +348,7 @@ fn analyze(
     // moves with chat and cowork, which local usage cannot explain.
     let (scope, insts, qs) = match surfaces.get("claude_code") {
         Some(i) => (CODE_SCOPE, i, (0.25, 0.5, 0.75)),
-        None => ("", &plan_wide, (0.10, 0.25, 0.5)),
+        None => (pool.scope(), &plan_wide, (0.10, 0.25, 0.5)),
     };
     let step = min_step(precision(
         by_scope.get(scope).map(Vec::as_slice).unwrap_or_default(),
@@ -355,6 +376,7 @@ fn analyze(
         windows,
     });
     Analysis {
+        pool,
         plan_wide,
         surfaces,
         costs,
@@ -383,6 +405,17 @@ fn confidence(cal: Option<&Calibration>, band: f64, used: f64, stale: bool) -> C
     }
 }
 
+/// A fitted factor times its input can miss by a few units of floating
+/// point precision. Avoid showing a nonzero misc charge for that residue.
+fn unexplained(used: f64, explained: f64) -> f64 {
+    let difference = used - explained;
+    if difference > 8. * f64::EPSILON * used.abs().max(1.) {
+        difference
+    } else {
+        0.
+    }
+}
+
 impl Analysis {
     fn estimate(
         &self,
@@ -396,7 +429,8 @@ impl Analysis {
         let last = inst.last();
         let used = last.used;
         let cost = self.costs.in_window(inst, last.t);
-        let cal = self.calibration.as_ref();
+        let incomplete = self.costs.incomplete(inst.start - 1, last.t);
+        let cal = self.calibration.as_ref().filter(|_| !incomplete);
 
         // The latest share of each surface in the same window instance.
         let mut surfaces: Vec<SurfaceShare> = self
@@ -430,8 +464,8 @@ impl Analysis {
         let misc_at = |f: f64| -> f64 {
             let explained = f * cost;
             match (code, others) {
-                (Some(c), Some(o)) => (o + (c - explained).max(0.0)).min(used),
-                _ => (used - explained).max(0.0),
+                (Some(c), Some(o)) => (o + unexplained(c, explained)).min(used),
+                _ => unexplained(used, explained),
             }
         };
         let explained = cal.map(|c| c.percent_per_usd * cost);
@@ -446,6 +480,8 @@ impl Analysis {
         let stale = current && inst.resets > now && now - last.t > window_ms / 4;
         MiscEstimate {
             provider,
+            scope: self.pool.scope().to_string(),
+            incomplete,
             account_id: account_id.to_string(),
             window_minutes,
             window_start: Some(from_ms(inst.start)),
@@ -464,7 +500,7 @@ impl Analysis {
             observed_at: Some(from_ms(last.t)),
             other_surfaces_percent: others,
             untracked_code_percent: match (code, explained) {
-                (Some(c), Some(e)) => Some((c - e).max(0.0)),
+                (Some(c), Some(e)) => Some(unexplained(c, e)),
                 _ => None,
             },
         }
@@ -475,6 +511,7 @@ impl Engine {
     fn analyze_account(
         &self,
         provider: Provider,
+        pool: QuotaPool,
         account_id: &str,
         window_minutes: u64,
         from: i64,
@@ -488,9 +525,9 @@ impl Engine {
             .find(|p| ms(p.since) <= now)
             .map(|p| ms(p.since));
         let from = from.max(boundary.unwrap_or(i64::MIN));
-        let mut rows = self
-            .store
-            .account_readings(provider, account_id, window_minutes, from)?;
+        let mut rows =
+            self.store
+                .pool_readings(provider, account_id, window_minutes, pool.scope(), from)?;
         rows.retain(|r| r.observed_at <= now);
         let window_ms = window_minutes as i64 * 60_000;
         let cost_from = rows
@@ -499,18 +536,20 @@ impl Engine {
             .min()
             .map_or(from, |r| r - window_ms)
             .min(from);
-        let series = self.store.account_cost_series(
+        let series = self.store.pool_costs(
             provider,
             account_id,
+            pool,
             cost_from.max(boundary.unwrap_or(i64::MIN)),
             now,
         )?;
         Ok(analyze(
             provider,
+            pool,
             account_id,
             window_minutes,
             &rows,
-            Costs::new(&series),
+            Costs::from_pool(series),
             now,
         ))
     }
@@ -519,15 +558,21 @@ impl Engine {
         self.misc_at(q, Utc::now())
     }
 
-    fn misc_at(&self, q: &MiscQuery, now: DateTime<Utc>) -> ApiResult<Vec<MiscEstimate>> {
+    pub(crate) fn misc_at(
+        &self,
+        q: &MiscQuery,
+        now: DateTime<Utc>,
+    ) -> ApiResult<Vec<MiscEstimate>> {
         let now = ms(now);
         let mut out = Vec::new();
-        for m in self.store.meters().map_err(internal)? {
+        for m in self.store.meters_at(now).map_err(internal)? {
             let Some(acct) = m.account_id.as_deref() else {
                 continue;
             };
-            if !m.scope.is_empty()
-                || q.provider.is_some_and(|p| p != m.provider)
+            let Some(pool) = QuotaPool::for_meter(m.provider, &m.scope) else {
+                continue;
+            };
+            if q.provider.is_some_and(|p| p != m.provider)
                 || q.account_id.as_deref().is_some_and(|a| a != acct)
                 || q.window_minutes.is_some_and(|w| w != m.window_minutes)
             {
@@ -543,14 +588,19 @@ impl Engine {
                 .map_err(internal)?;
             // Fit each requested historical period independently, including
             // a return to a tier previously used by this account.
-            let ends = history.iter().skip(1).rev().map(|p| ms(p.since) - 1);
+            let ends = history
+                .iter()
+                .skip(1)
+                .rev()
+                .filter(|p| ms(p.since) <= now)
+                .map(|p| ms(p.since) - 1);
             let mut left = q.past_windows as usize + 1;
             for end in std::iter::once(now).chain(ends) {
                 if left == 0 || end < latest - span {
                     break;
                 }
                 let a = self
-                    .analyze_account(m.provider, acct, m.window_minutes, latest - span, end)
+                    .analyze_account(m.provider, pool, acct, m.window_minutes, latest - span, end)
                     .map_err(internal)?;
                 for inst in a.plan_wide.iter().rev().take(left) {
                     out.push(a.estimate(m.provider, acct, m.window_minutes, inst, end));
@@ -575,30 +625,48 @@ impl Engine {
         self.calibration_at(provider, account_id, window_minutes, Utc::now())
     }
 
-    fn calibration_at(
+    pub(crate) fn calibration_at(
         &self,
         provider: Provider,
         account_id: &str,
         window_minutes: u64,
         now: DateTime<Utc>,
     ) -> Option<Calibration> {
+        self.pool_calibration_at(
+            provider,
+            account_id,
+            QuotaPool::for_provider(provider)[0],
+            window_minutes,
+            now,
+        )
+    }
+
+    pub(crate) fn pool_calibration_at(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        pool: QuotaPool,
+        window_minutes: u64,
+        now: DateTime<Utc>,
+    ) -> Option<Calibration> {
         let now = ms(now);
         let latest = self
             .store
-            .meters()
+            .meters_at(now)
             .ok()?
             .into_iter()
             .filter(|m| {
                 m.provider == provider
                     && m.account_id.as_deref() == Some(account_id)
                     && m.window_minutes == window_minutes
-                    && m.scope.is_empty()
+                    && m.scope == pool.scope()
             })
             .map(|m| ms(m.observed_at))
             .max()?
             .min(now);
         self.analyze_account(
             provider,
+            pool,
             account_id,
             window_minutes,
             latest - lookback_ms(window_minutes),
