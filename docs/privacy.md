@@ -103,8 +103,10 @@ reads only `session_id`, `source`, `cwd`, `transcript_path` and
 two (the working directory is used for the allocation check, not stored).
 From the environment it reads only a few named variables, such as
 `TRACTI_TAG`, never the whole environment. Of other processes it
-reads only program names (`comm`), never their command lines or
-environments, which can contain prompts. The spool file it writes,
+reads only program names (the kernel's `comm`, not the titles some
+processes give themselves, such as sshd's, which name the user and
+terminal), never their command lines or environments, which can contain
+prompts. The spool file it writes,
 `launches.jsonl`, is created private (`0600`).
 
 ## Between machines

@@ -281,13 +281,15 @@ fn process_table() -> impl Fn(u32) -> Option<(u32, String)> {
     }
 }
 
-/// pid → (parent pid, program name) from one `ps -A -o pid=,ppid=,comm=`
-/// (the basename of `comm`; never `args`).
+/// pid → (parent pid, program name) from one `ps -A -o pid=,ppid=,ucomm=`:
+/// the kernel's name for the program, as on Linux. Never `args`, and not
+/// `comm`, which shows the title a process gives itself (on macOS,
+/// `sshd-session: <user>@<tty>` for every agent started over SSH).
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_table() -> impl Fn(u32) -> Option<(u32, String)> {
     let mut map = std::collections::HashMap::new();
     if let Ok(out) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .args(["-A", "-o", "pid=,ppid=,ucomm="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
