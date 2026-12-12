@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UsageEvent {
     /// Globally unique, stable key, e.g. `claude:<message id>:<request id>` or
-    /// `codex:<response id>`. Duplicates merge field-wise by maximum.
+    /// `codex:<response id>`. Duplicate token buckets merge by maximum.
     pub key: String,
     pub provider: Provider,
     pub session_id: String,
@@ -21,6 +21,23 @@ pub struct UsageEvent {
     pub ts: DateTime<Utc>,
     pub model: String,
     pub tokens: TokenCounts,
+}
+
+/// Keep the first identified model for a request. A numeric Antigravity
+/// enum is more informative than "unknown", but a name supersedes both.
+pub fn preferred_model<'a>(current: &'a str, incoming: &'a str) -> &'a str {
+    fn quality(model: &str) -> u8 {
+        match model {
+            "" | "unknown" => 0,
+            m if m.starts_with("antigravity-model-") => 1,
+            _ => 2,
+        }
+    }
+    if quality(incoming) > quality(current) {
+        incoming
+    } else {
+        current
+    }
 }
 
 /// What a log revealed about a session. Observations merge: earliest start,

@@ -70,9 +70,8 @@ impl Names {
                 || tracti_view::fmt::trunc_id(v, PROJECT_CHARS),
                 |name| tracti_view::fmt::trunc_project(name, PROJECT_CHARS),
             ),
-            Dim::Account => self
-                .accounts
-                .get(v)
+            Dim::Account => tracti_model::ids::account_id(v)
+                .and_then(|id| self.accounts.get(id))
                 .cloned()
                 .unwrap_or_else(|| fmt::short_id(v)),
             Dim::Session => fmt::short_id(v),
@@ -279,7 +278,7 @@ pub fn session_detail(engine: &dyn TractiApi, s: &Session) -> Result<()> {
         "account",
         s.account_id
             .as_deref()
-            .map(|a| names.dim(Dim::Account, a))
+            .map(|a| names.dim(Dim::Account, &tracti_model::ids::account_key(a)))
             .unwrap_or_else(|| "unknown".into()),
     );
     row("machine", s.machine.clone());
@@ -393,7 +392,7 @@ pub fn tree(root: &TreeNode, top: usize) {
                     continue;
                 }
                 Row::Misc(c) => {
-                    println!("{prefix}{branch}{}", misc_row(c.plan.as_ref()));
+                    println!("{prefix}{branch}{}", misc_row(&c.label, c.plan.as_ref()));
                     continue;
                 }
             };
@@ -434,15 +433,18 @@ fn plan_used(p: &PlanShare) -> String {
 }
 
 /// `misc (est.)  12% (8–17%)  ≈$34  medium confidence`.
-fn misc_row(p: Option<&PlanShare>) -> String {
+fn misc_row(label: &str, p: Option<&PlanShare>) -> String {
     let Some(p) = p else {
-        return "misc  unknown".into();
+        return format!("{label}  unknown");
     };
     if p.used_percent.is_none() {
-        return "misc  unknown (no plan readings in range)".into();
+        return format!("{label}  unknown (no plan readings in range)");
+    }
+    if p.incomplete {
+        return format!("{label}  unknown (unidentified or unpriced requests)");
     }
     let Some(m) = p.misc_percent else {
-        return "misc  learning (no calibration yet)".into();
+        return format!("{label}  learning (no calibration yet)");
     };
     let band = match (p.misc_low, p.misc_high) {
         (Some(l), Some(h)) if (h - l).abs() >= 0.5 => format!(" ({l:.0}–{h:.0}%)"),
@@ -458,7 +460,7 @@ fn misc_row(p: Option<&PlanShare>) -> String {
         Some(Confidence::Low) => "  low confidence",
         _ => "",
     };
-    format!("misc (est.)  {m:.0}%{band}{usd}{conf}")
+    format!("{label} (est.)  {m:.0}%{band}{usd}{conf}")
 }
 
 pub fn projects(projects: &[ProjectSummary]) {
@@ -706,7 +708,8 @@ pub fn meters(meters: &[MeterWindow]) {
         "provider", "account", "plan", "window", "used", "", "resets", "observed", "source",
     ]);
     for m in meters {
-        let window = crate::render_meters::window_label(m.window, m.window_minutes, &m.scope);
+        let window =
+            crate::render_meters::window_label(m.provider, m.window, m.window_minutes, &m.scope);
         let filled = ((m.used_percent / 100.0) * 20.0).round().clamp(0.0, 20.0) as usize;
         tab.add_row(vec![
             m.provider.to_string(),

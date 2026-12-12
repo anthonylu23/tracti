@@ -66,6 +66,10 @@ struct Ctx {
     /// Generations read before but not final yet: read again each pass.
     #[serde(default)]
     pending: BTreeSet<i64>,
+    /// Final usage already emitted with only a placeholder. Watch for
+    /// gen_metadata arriving separately without re-emitting on every pass.
+    #[serde(default)]
+    unidentified: BTreeSet<i64>,
     /// Model enum → model id, learned from `gen_metadata`.
     #[serde(default)]
     models: BTreeMap<u64, String>,
@@ -164,7 +168,7 @@ pub(crate) fn scan_conversation(
     {
         let mut one = conn
             .prepare("SELECT idx, status, metadata FROM steps WHERE step_type = ?1 AND idx = ?2")?;
-        for &idx in ctx.pending.range(..ctx.next_idx) {
+        for &idx in ctx.pending.union(&ctx.unidentified) {
             rows.extend(one.query_row((GENERATION_STEP, idx), row).optional()?);
         }
         let mut after = conn.prepare(
@@ -175,6 +179,7 @@ pub(crate) fn scan_conversation(
         }
     }
     let mut pending = BTreeSet::new();
+    let mut unidentified = BTreeSet::new();
     for (idx, status, blob) in rows {
         last_idx = last_idx.max(idx);
         let md = pb::Msg::new(blob.as_deref().unwrap_or_default());
@@ -189,9 +194,16 @@ pub(crate) fn scan_conversation(
         let (Some(usage), Some(resp), Some(ts)) = (usage, resp, ts) else {
             continue;
         };
-        let model = by_response
+        let identified = by_response
             .get(resp)
-            .or_else(|| usage.varint(1).and_then(|e| ctx.models.get(&e)))
+            .or_else(|| usage.varint(1).and_then(|e| ctx.models.get(&e)));
+        if is_final(status) && identified.is_none() {
+            unidentified.insert(idx);
+            if ctx.unidentified.contains(&idx) {
+                continue;
+            }
+        }
+        let model = identified
             .cloned()
             .unwrap_or_else(|| match usage.varint(1) {
                 Some(e) => format!("antigravity-model-{e}"),
@@ -221,6 +233,10 @@ pub(crate) fn scan_conversation(
         pending.pop_first();
     }
     ctx.pending = pending;
+    while unidentified.len() > MAX_PENDING {
+        unidentified.pop_first();
+    }
+    ctx.unidentified = unidentified;
     ctx.next_idx = last_idx + 1;
     batch.sessions.push(obs);
     Ok(crate::ScanOutput {
@@ -558,6 +574,34 @@ mod tests {
         // Nothing new: nothing emitted.
         let again = scan_conversation(&p, out.ctx.clone()).unwrap();
         assert!(again.batch.events.is_empty());
+    }
+
+    #[test]
+    fn metadata_can_arrive_after_a_completed_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, c) = conversation(dir.path());
+        let u = usage("R1", 1427, 100, 0, 0, 10);
+        add_step(&c, 0, 15, 3, step_md(1_796_000_001, Some(&u)));
+        let out = scan_conversation(&p, serde_json::Value::Null).unwrap();
+        assert_eq!(out.batch.events[0].model, "antigravity-model-1427");
+        let next = scan_conversation(&p, out.ctx).unwrap();
+        assert!(next.batch.events.is_empty());
+        c.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            [gen_md("gemini-4-neon", &u)],
+        )
+        .unwrap();
+        let ready = scan_conversation(&p, next.ctx).unwrap();
+        assert_eq!(ready.batch.events.len(), 1);
+        assert_eq!(ready.batch.events[0].key, out.batch.events[0].key);
+        assert_eq!(ready.batch.events[0].model, "gemini-4-neon");
+        assert!(
+            scan_conversation(&p, ready.ctx)
+                .unwrap()
+                .batch
+                .events
+                .is_empty()
+        );
     }
 
     #[test]

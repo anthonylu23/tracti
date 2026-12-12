@@ -97,7 +97,10 @@ window.
   ⌘, opens Settings, ⌘W closes the window.
 - Sessions: `v` switches between tree and list, arrows move, `a` sets an
   allocation on the selected node (or use the button below the tree), `⏎`
-  explores it.
+  explores it. The limit editor stays visible while the tree scrolls.
+  Changing windows loads that window's saved limit. If a refresh changes the
+  saved amount or the target disappears, discard the draft and reopen the
+  editor. Remove asks you to confirm the target, amount and window.
 - Explore: `t` cycles the time breakdown, `⌫` goes up a filter, Esc closes
   the filter list.
 

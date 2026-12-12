@@ -43,6 +43,19 @@ fn record(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<AllocationRecord>
 
 const COLS: &str = "t.node, t.win, t.limit_kind, t.amount, t.note, t.updated_at, t.updated_on";
 
+fn lookup(
+    conn: &rusqlite::Connection,
+    node: &NodeId,
+    window: AllocWindow,
+) -> Result<Option<AllocationRecord>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {COLS} FROM allocations t WHERE t.node = ?1 AND t.win = ?2"
+        ))?
+        .query_row(params![node.to_string(), window.as_str()], |r| record(r, 0))
+        .optional()?)
+}
+
 impl Store {
     /// Every live allocation (deletions omitted), by node then window.
     pub fn allocations(&self) -> Result<Vec<Allocation>> {
@@ -52,16 +65,8 @@ impl Store {
         let rows = stmt.query_map([], |r| record(r, 0))?;
         let mut out = Vec::new();
         for rec in rows {
-            let rec = rec?;
-            if let Some(limit) = rec.limit {
-                out.push(Allocation {
-                    node: rec.node,
-                    window: rec.window,
-                    limit,
-                    note: rec.note,
-                    updated_at: rec.updated_at,
-                    updated_on: rec.updated_on,
-                });
+            if let Some(a) = rec?.into_live() {
+                out.push(a);
             }
         }
         Ok(out)
@@ -69,10 +74,7 @@ impl Store {
 
     /// One live allocation.
     pub fn allocation(&self, node: &NodeId, window: AllocWindow) -> Result<Option<Allocation>> {
-        Ok(self
-            .allocations()?
-            .into_iter()
-            .find(|a| &a.node == node && a.window == window))
+        Ok(lookup(&self.conn, node, window)?.and_then(AllocationRecord::into_live))
     }
 
     /// A session's ancestors, nearest first (parent, grandparent, …), as far
@@ -120,6 +122,35 @@ impl Store {
 }
 
 impl Tx<'_> {
+    /// Serialize a local edit with the previous value (including tombstones).
+    /// A missing result means there was no live allocation to remove.
+    pub fn edit_allocation(&self, mut edit: AllocationRecord) -> Result<Option<AllocationRecord>> {
+        let previous = lookup(self.conn(), &edit.node, edit.window)?;
+        if edit.limit.is_none() && previous.as_ref().is_none_or(|r| r.limit.is_none()) {
+            return Ok(None);
+        }
+        // Both the ordering comparison and the returned acknowledgment must
+        // use the same millisecond resolution as the stored/synced edit.
+        edit.updated_at = from_ms(ms(edit.updated_at));
+        if let Some(old) = previous {
+            if old.updated_at >= edit.updated_at {
+                edit.updated_at = old
+                    .updated_at
+                    .checked_add_signed(chrono::Duration::milliseconds(1))
+                    .ok_or_else(|| anyhow!("allocation timestamp out of range"))?;
+            }
+            if edit.limit.is_some() && old.limit.is_some() && edit.note.is_none() {
+                edit.note = old.note;
+            }
+        }
+        edit.note = edit.note.filter(|n| !n.trim().is_empty());
+        anyhow::ensure!(
+            self.merge_allocation(&edit)?,
+            "allocation edit was not applied"
+        );
+        Ok(Some(edit))
+    }
+
     /// Store an allocation edit if it is newer than what is stored.
     /// Returns whether anything changed (re-applying a record is a no-op).
     pub fn merge_allocation(&self, rec: &AllocationRecord) -> Result<bool> {

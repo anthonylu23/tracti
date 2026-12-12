@@ -308,6 +308,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Tab::Overview => vec![("← →", "inspect a day")],
         Tab::Machines | Tab::Compute => vec![],
         Tab::Sessions if !app.sessions.flat => match &app.tree.edit {
+            Some(_) if app.alloc_problem().is_some() => vec![("esc", "discard")],
             Some(TreeEdit::Form(_)) => vec![
                 ("tab", "window"),
                 ("⏎", "save"),

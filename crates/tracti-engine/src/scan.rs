@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use tracti_collect::{SourceFile, accounts, discover, scan_file};
 use tracti_model::{IngestBatch, Provider};
-use tracti_store::{FileCursor, PricedEvent};
+use tracti_store::FileCursor;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScanReport {
@@ -30,10 +30,11 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
-    /// What the scan added: usage events, meter readings, launches and
+    /// What the scan added: usage events, session observations, meter readings, launches and
     /// newly detected accounts. Zero means nothing a client shows changed.
     pub fn rows_stored(&self) -> u64 {
-        (self.events + self.meter_readings + self.launches + self.accounts_detected) as u64
+        (self.events + self.sessions + self.meter_readings + self.launches + self.accounts_detected)
+            as u64
     }
 }
 
@@ -174,15 +175,7 @@ impl Engine {
                 s.title = None;
             }
         }
-        let priced: Vec<PricedEvent> = out
-            .batch
-            .events
-            .iter()
-            .map(|e| PricedEvent {
-                cost: self.pricing.cost(e.provider, &e.model, &e.tokens),
-                event: e.clone(),
-            })
-            .collect();
+        let pricing = &self.pricing;
         let accounts: BTreeSet<(Provider, String)> = out
             .batch
             .events
@@ -208,7 +201,9 @@ impl Engine {
         };
         let batch = out.batch;
         self.store.tx(|tx| {
-            tx.upsert_events(&priced, &machine)?;
+            tx.upsert_events(&batch.events, &machine, |p, model, t| {
+                pricing.cost(p, model, t)
+            })?;
             for s in &batch.sessions {
                 tx.upsert_session(s, &machine)?;
             }

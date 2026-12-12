@@ -7,8 +7,9 @@ use crate::state::State;
 use crate::theme;
 use chrono::{Duration, Utc};
 use rune::{El, col, row, text};
-use tracti_model::{Dim, Provider, UsageRow};
+use tracti_model::{Dim, UsageRow};
 use tracti_view::fmt;
+use tracti_view::usage::account_row;
 use tracti_view::worker::{MachinesData, Slot};
 
 fn machine_usage<'a>(m: &'a MachinesData, name: &str) -> Option<&'a UsageRow> {
@@ -16,13 +17,6 @@ fn machine_usage<'a>(m: &'a MachinesData, name: &str) -> Option<&'a UsageRow> {
         .rows
         .iter()
         .find(|r| r.key.get(&Dim::Machine).map(String::as_str) == Some(name))
-}
-
-fn account_usage<'a>(m: &'a MachinesData, p: Provider, id: &str) -> Option<&'a UsageRow> {
-    m.by_account.rows.iter().find(|r| {
-        r.key.get(&Dim::Provider).map(String::as_str) == Some(p.as_str())
-            && r.key.get(&Dim::Account).map(String::as_str) == Some(id)
-    })
 }
 
 pub fn view(s: &State, c: Ctx) -> El {
@@ -223,7 +217,11 @@ pub fn view(s: &State, c: Ctx) -> El {
                 .grow(1.0)
                 .min_w(machines_min),
         );
-        cells.extend(usage(account_usage(m, a.provider, &a.account_id)));
+        cells.extend(usage(account_row(
+            &m.by_account.rows,
+            a.provider,
+            Some(&a.account_id),
+        )));
         accts = accts.child(widgets::table_row(p, format!("account-{i}"), false, cells));
         if a.plan_history.len() > 1 {
             for line in tracti_view::plan::history_lines(a) {
@@ -260,7 +258,7 @@ pub fn view(s: &State, c: Ctx) -> El {
                 .grow(1.0)
                 .min_w(machines_min),
         );
-        cells.extend(usage(account_usage(m, *pr, "unknown")));
+        cells.extend(usage(account_row(&m.by_account.rows, *pr, None)));
         accts = accts.child(widgets::table_row(
             p,
             format!("unaccounted-{i}"),

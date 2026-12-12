@@ -67,9 +67,17 @@ typed id:
 | model | `model:<id>` |
 | tag | `tag:<t>` (that tag and every tag below it) |
 | misc estimate | `misc:<provider>:<account>` (tree, check and allocations only) |
+| Antigravity Claude/GPT misc | `misc:antigravity:group:3p:<account>` |
 
 Ids appear in `--json` output (`tracti projects --json`,
 `tracti accounts --json`, …).
+
+Use `acct:claude:unknown` to filter or set a dollar limit on Claude
+requests with no known owner. This works for each provider. The account
+grouping reserves `unknown` for this purpose. A literal ID of `unknown`
+appears as `=unknown`, and IDs that start with `=` gain an extra `=`.
+If a session switches accounts, its tree rows show only the requests made
+on each account. A session-wide limit still covers the whole session.
 
 ## The tree
 
@@ -136,7 +144,7 @@ end (`~/…/RDS/HW3`); `--json` has it whole.
   week (`weekly (chat)`). On macOS the Claude login is in the Keychain, so
   Claude is polled from Linux machines only. Antigravity's quota comes from
   running `agy usage --json` (no prompt is sent): the Gemini models' 5-hour
-  and weekly limits, and those of its Claude and GPT models (`weekly 3p`).
+  and weekly limits, and those of its Claude and GPT models (`Claude/GPT weekly`).
   Its account is a hash of the Google login (`g-…`; the email is never
   stored). [privacy.md](privacy.md) says how to turn polling off.
 - **Forecast.** `pace` is the share used over the share of the window
@@ -152,6 +160,10 @@ end (`~/…/RDS/HW3`); `--json` has it whole.
   learned %-per-$ factor per account and window; it comes with a range and
   a confidence. For Claude, chat/cowork/other shares are misc outright.
   `tracti misc` reports it per plan window; `tracti tree` over any range.
+  Antigravity estimates use separate Gemini and Claude/GPT costs and
+  factors. JSON identifies Gemini by an empty `scope` and Claude/GPT by
+  `group:3p`. If a request lacks a model or price, affected estimates show
+  `incomplete: true` and an unknown misc share. The meter remains usable.
 - **Allocations** are optional limits on accounts, projects, machines,
   sessions, providers, tags or misc nodes (measured by the misc estimate),
   per `five_hour`/`weekly` plan window or local `day`/`month`, in
@@ -159,9 +171,28 @@ end (`~/…/RDS/HW3`); `--json` has it whole.
   commands print a line on stderr when one is at 80% or over, and nothing
   is ever blocked. They sync between machines (the latest edit wins) and
   can be edited in the TUI, the desktop app and through `tracti serve`.
+  An amount edit preserves the note. Use `--note "new text"` to replace
+  it or `--note ""` to clear it. Each check uses readings and requests
+  through the same instant, including requests in that millisecond.
 - **Efficiency.** "Cache saved" is relative to API list prices: what the
   same requests would cost with every cached prompt token billed as
   uncached input (negative when cache writes outweigh the reads).
+
+### Antigravity limits
+
+`tracti alloc set provider:antigravity five_hour --percent 80` checks
+the 80% limit separately against each reported Gemini and Claude/GPT
+window on each account. Run `tracti check provider:antigravity` to see
+the most urgent result first. Each JSON status identifies its `pool`
+(`gemini` or `third_party`). Account limits use that login's meters.
+Projects, sessions and other subdivisions use each pool's calibrated
+share on the reference account. A missing calibration gives `unknown`.
+If a pool has recent usage but no reading, its result is also `unknown`.
+
+The pools can reset at different times. Combined five-hour and weekly
+dollar limits therefore use a rolling five hours or seven days. A misc
+limit follows its own pool. Use `misc:antigravity:<account>` for Gemini
+and `misc:antigravity:group:3p:<account>` for Claude/GPT.
 
 ## Tags
 

@@ -6,8 +6,8 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use tracti_model::{
-    DirMapping, MeterReading, Project, RevPos, SessionKind, SessionObservation, SyncAccount,
-    SyncCursor, UsageEvent,
+    AccountSource, DirMapping, MeterReading, Project, RevPos, SessionKind, SessionObservation,
+    SyncAccount, SyncCursor, UsageEvent,
 };
 
 /// Keyset condition for "after `pos`" on a table aliased `t`.
@@ -22,6 +22,15 @@ pub(crate) fn pos(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<RevPos> {
 
 /// Rows after a cursor; each paired with its position.
 pub type Page<T> = Vec<(RevPos, T)>;
+
+fn source(n: i64) -> AccountSource {
+    match n {
+        1 => AccountSource::Login,
+        2 => AccountSource::Session,
+        3 => AccountSource::Recorded,
+        _ => AccountSource::Legacy,
+    }
+}
 
 /// What this machine knows about one peer it pulls from.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,10 +62,10 @@ impl Store {
         machine: &str,
         after: RevPos,
         limit: usize,
-    ) -> Result<Page<UsageEvent>> {
+    ) -> Result<Page<(UsageEvent, AccountSource)>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT t.rev, t.rowid, t.key, t.provider, t.session_id, t.account_id, t.ts, t.model,
-                    t.input, t.cache_read, t.cache_write_short, t.cache_write_long, t.output, t.reasoning, t.web_search
+                    t.input, t.cache_read, t.cache_write_short, t.cache_write_long, t.output, t.reasoning, t.web_search, t.account_source
              FROM usage_events t WHERE t.machine = ?4 AND {AFTER} ORDER BY t.rev, t.rowid LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
@@ -64,15 +73,18 @@ impl Store {
             |r| {
                 Ok((
                     pos(r, 0)?,
-                    UsageEvent {
-                        key: r.get(2)?,
-                        provider: parse_provider(&r.get::<_, String>(3)?),
-                        session_id: r.get(4)?,
-                        account_id: r.get(5)?,
-                        ts: from_ms(r.get(6)?),
-                        model: r.get(7)?,
-                        tokens: tokens_at(r, 8)?,
-                    },
+                    (
+                        UsageEvent {
+                            key: r.get(2)?,
+                            provider: parse_provider(&r.get::<_, String>(3)?),
+                            session_id: r.get(4)?,
+                            account_id: r.get(5)?,
+                            ts: from_ms(r.get(6)?),
+                            model: r.get(7)?,
+                            tokens: tokens_at(r, 8)?,
+                        },
+                        source(r.get(15)?),
+                    ),
                 ))
             },
         )?;
@@ -85,10 +97,10 @@ impl Store {
         machine: &str,
         after: RevPos,
         limit: usize,
-    ) -> Result<Page<SessionObservation>> {
+    ) -> Result<Page<(SessionObservation, AccountSource)>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT t.rev, t.rowid, t.provider, t.session_id, t.kind, t.parent_session_id, t.agent_name, t.account_id,
-                    t.cwd, t.git_branch, t.git_remote, t.title, t.first_ts, t.last_ts, t.reported_cost_usd, t.tool_version
+                    t.cwd, t.git_branch, t.git_remote, t.title, t.first_ts, t.last_ts, t.reported_cost_usd, t.tool_version, t.account_source
              FROM sessions t WHERE t.machine = ?4 AND {AFTER} ORDER BY t.rev, t.rowid LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
@@ -97,24 +109,28 @@ impl Store {
                 let kind: Option<String> = r.get(4)?;
                 Ok((
                     pos(r, 0)?,
-                    SessionObservation {
-                        provider: Some(parse_provider(&r.get::<_, String>(2)?)),
-                        session_id: r.get(3)?,
-                        kind: kind.and_then(|k| {
-                            serde_json::from_value::<SessionKind>(serde_json::Value::String(k)).ok()
-                        }),
-                        parent_session_id: r.get(5)?,
-                        agent_name: r.get(6)?,
-                        account_id: r.get(7)?,
-                        cwd: r.get(8)?,
-                        git_branch: r.get(9)?,
-                        git_remote: r.get(10)?,
-                        title: r.get(11)?,
-                        first_ts: r.get::<_, Option<i64>>(12)?.map(from_ms),
-                        last_ts: r.get::<_, Option<i64>>(13)?.map(from_ms),
-                        reported_cost_usd: r.get(14)?,
-                        tool_version: r.get(15)?,
-                    },
+                    (
+                        SessionObservation {
+                            provider: Some(parse_provider(&r.get::<_, String>(2)?)),
+                            session_id: r.get(3)?,
+                            kind: kind.and_then(|k| {
+                                serde_json::from_value::<SessionKind>(serde_json::Value::String(k))
+                                    .ok()
+                            }),
+                            parent_session_id: r.get(5)?,
+                            agent_name: r.get(6)?,
+                            account_id: r.get(7)?,
+                            cwd: r.get(8)?,
+                            git_branch: r.get(9)?,
+                            git_remote: r.get(10)?,
+                            title: r.get(11)?,
+                            first_ts: r.get::<_, Option<i64>>(12)?.map(from_ms),
+                            last_ts: r.get::<_, Option<i64>>(13)?.map(from_ms),
+                            reported_cost_usd: r.get(14)?,
+                            tool_version: r.get(15)?,
+                        },
+                        source(r.get(16)?),
+                    ),
                 ))
             },
         )?;

@@ -32,6 +32,7 @@ pub(super) struct RangeUse {
     pub measured_to: Option<i64>,
     /// Local cost over the measured stretches.
     pub cost: f64,
+    pub incomplete: bool,
 }
 
 /// The rise of the meter over `[from, to)` across `insts` (oldest first).
@@ -59,6 +60,7 @@ pub(super) fn range_use(insts: &[Instance], costs: &Costs, from: i64, to: i64) -
         let after = after.max(prev_end);
         used += (last.used - base).max(0.0);
         out.cost += costs.between(after, last.t);
+        out.incomplete |= costs.incomplete(after, last.t);
         out.readings += inside.len() as u32;
         out.windows += 1;
         out.measured_from = out.measured_from.or(Some(shown.max(prev_end)));
@@ -77,22 +79,26 @@ impl Engine {
         &self,
         provider: Provider,
         account_id: &str,
+        pool: QuotaPool,
         from: Option<DateTime<Utc>>,
         to: Option<DateTime<Utc>>,
     ) -> anyhow::Result<Option<PlanShare>> {
-        self.plan_share_at(provider, account_id, from, to, Utc::now())
+        self.plan_share_at(provider, account_id, pool, from, to, Utc::now())
     }
 
-    pub(super) fn plan_share_at(
+    pub(crate) fn plan_share_at(
         &self,
         provider: Provider,
         account_id: &str,
+        pool: QuotaPool,
         from: Option<DateTime<Utc>>,
         to: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<PlanShare>> {
-        let (lo, hi) = (from.map_or(i64::MIN, ms), to.map_or(i64::MAX, ms));
-        let history = self.store.plan_history(provider, account_id)?;
+        let lo = from.map_or(i64::MIN, ms);
+        let hi = to.map_or(i64::MAX, ms).min(ms(now) + 1);
+        let mut history = self.store.plan_history(provider, account_id)?;
+        history.retain(|p| p.since <= now);
         let last_change = history
             .iter()
             .skip(1)
@@ -101,15 +107,17 @@ impl Engine {
             .map(|p| ms(p.since));
         let mut window = None;
         for w in [WEEK_MINUTES, FIVE_HOUR_MINUTES] {
-            let first = self.store.first_reading_ms(provider, account_id, w, "")?;
+            let first = self
+                .store
+                .first_reading_ms(provider, account_id, w, pool.scope())?;
             if first.is_some_and(|f| f < hi) {
                 window.get_or_insert(w);
                 if let Some(at) = last_change
                     && !self
                         .store
-                        .account_readings(provider, account_id, w, at)?
+                        .pool_readings(provider, account_id, w, pool.scope(), at)?
                         .iter()
-                        .any(|r| r.scope.is_empty() && r.observed_at < hi)
+                        .any(|r| r.scope == pool.scope() && r.observed_at < hi)
                 {
                     continue;
                 }
@@ -123,14 +131,15 @@ impl Engine {
         let window_ms = window_minutes as i64 * 60_000;
         let rows: Vec<ReadingRow> = self
             .store
-            .account_readings(
+            .pool_readings(
                 provider,
                 account_id,
                 window_minutes,
+                pool.scope(),
                 lo.saturating_sub(window_ms),
             )?
             .into_iter()
-            .filter(|r| r.scope.is_empty() && r.observed_at < hi)
+            .filter(|r| r.scope == pool.scope() && r.observed_at < hi)
             .collect();
         let period = |t| {
             history
@@ -143,24 +152,28 @@ impl Engine {
             .chunk_by(|a, b| period(a.observed_at) == period(b.observed_at))
             .flat_map(|group| instances(group, window_ms))
             .collect();
-        let series = self.store.account_cost_series(
+        let series = self.store.pool_costs(
             provider,
             account_id,
+            pool,
             lo.saturating_sub(window_ms),
             hi.min(ms(now)),
         )?;
-        let r = range_use(&insts, &Costs::new(&series), lo, hi);
+        let r = range_use(&insts, &Costs::from_pool(series), lo, hi);
 
         let cal = r
             .used
+            .filter(|_| !r.incomplete)
             .filter(|_| {
                 history.len() <= 1
                     || r.measured_from
                         .is_some_and(|t| period(t) == history.len() - 1)
             })
-            .and_then(|_| self.calibration_at(provider, account_id, window_minutes, now));
+            .and_then(|_| {
+                self.pool_calibration_at(provider, account_id, pool, window_minutes, now)
+            });
         let used = r.used.unwrap_or(0.0);
-        let misc_at = |f: f64| (used - f * r.cost).max(0.0);
+        let misc_at = |f: f64| unexplained(used, f * r.cost);
         let misc = cal.as_ref().map(|c| misc_at(c.percent_per_usd));
         let (low, high) = match &cal {
             Some(c) => (Some(misc_at(c.high)), Some(misc_at(c.low))),
@@ -168,6 +181,8 @@ impl Engine {
         };
         let band = high.unwrap_or(0.0) - low.unwrap_or(0.0);
         Ok(Some(PlanShare {
+            scope: pool.scope().to_owned(),
+            incomplete: r.incomplete,
             window_minutes,
             used_percent: r.used,
             readings: r.readings,

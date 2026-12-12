@@ -787,6 +787,8 @@ impl TractiApi for Fake {
     fn misc(&self, _: &MiscQuery) -> ApiResult<Vec<MiscEstimate>> {
         self.require_phase3()?;
         let est = |provider, account: &str, used: f64| MiscEstimate {
+            scope: String::new(),
+            incomplete: false,
             provider,
             account_id: account.into(),
             window_minutes: 10080,
@@ -962,6 +964,7 @@ impl TractiApi for Fake {
                     Limit::Percent(_) => None,
                 };
                 AllocationStatus {
+                    pool: None,
                     allocation: a,
                     window_start: None,
                     window_end: None,
@@ -1340,6 +1343,39 @@ fn plan_meters_show_scopes_pace_and_runout() {
 }
 
 #[test]
+fn one_limit_can_show_two_quota_pools_without_counting_a_second_limit() {
+    use tracti_model::QuotaPool;
+
+    let (mut app, fake) = loaded();
+    ch(&mut app, &fake, '2');
+    let id: NodeId = "acct:antigravity:agy".parse().unwrap();
+    let root = app.tree.root.as_mut().unwrap();
+    root.children[0].id = Some(id.clone());
+    root.children[0].label = "Antigravity".into();
+    let alerts = app.alerts.as_mut().unwrap();
+    let mut over = alerts.statuses[0].clone();
+    over.allocation.node = id.clone();
+    over.allocation.limit = Limit::Percent(80.);
+    over.allocation.window = AllocWindow::FiveHour;
+    over.pool = Some(QuotaPool::ThirdParty);
+    over.used_percent = Some(90.);
+    over.fraction = Some(90. / 80.);
+    over.state = AllocState::Over;
+    let mut ok = over.clone();
+    ok.pool = Some(QuotaPool::Gemini);
+    ok.used_percent = Some(30.);
+    ok.fraction = Some(30. / 80.);
+    ok.state = AllocState::Ok;
+    alerts.allocations = vec![over.allocation.clone()];
+    alerts.statuses = vec![over.clone(), ok];
+    assert_eq!(alerts.limit_summary(&id), Some((&over, 0)));
+    let s = render(&mut app, 160, 40);
+    assert_has(&s, "Claude/GPT over");
+    assert_has(&s, "Gemini 30.0%");
+    assert!(!s.contains("5h 112% +1"), "{s}");
+}
+
+#[test]
 fn allocation_warnings_show_in_header_overview_and_tree() {
     let (mut app, fake) = loaded();
     let s = render(&mut app, 160, 40);
@@ -1348,8 +1384,14 @@ fn allocation_warnings_show_in_header_overview_and_tree() {
         &s,
         "▲ project:alpha  $1,201 of $1,000 weekly allocation (120%)",
     );
-    assert_has(&s, "▲ project:beta  $34.06 of $40.00 day allocation (85%)");
-    assert!(!s.contains("month allocation"), "ok allocations stay quiet");
+    assert_has(
+        &s,
+        "▲ project:beta  $34.06 of $40.00 daily allocation (85%)",
+    );
+    assert!(
+        !s.contains("monthly allocation"),
+        "ok allocations stay quiet"
+    );
     assert_has(&render(&mut app, 80, 24), "▲ 1 over, 1 near");
 
     ch(&mut app, &fake, '2');
@@ -1872,6 +1914,24 @@ fn tree_expand_collapse_and_explore() {
     let rows = app.explore.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key[&Dim::Session], "s-alpha-1");
+}
+
+#[test]
+fn exploring_a_session_from_the_tree_preserves_its_account() {
+    let (mut app, fake) = loaded();
+    ch(&mut app, &fake, '2');
+    ch(&mut app, &fake, 'e');
+    ch(&mut app, &fake, 'j');
+    ch(&mut app, &fake, 'j');
+    ch(&mut app, &fake, 'f');
+    assert_eq!(
+        app.explore.filters,
+        vec![
+            "acct:claude:acct-a".parse().unwrap(),
+            "sess:claude:s-alpha-1".parse().unwrap()
+        ]
+    );
+    assert_eq!(app.explore.group_by, vec![Dim::Model]);
 }
 
 #[test]
@@ -2498,6 +2558,39 @@ fn alloc_form_puts_and_refreshes() {
 }
 
 #[test]
+fn a_refresh_cannot_retarget_a_terminal_edit_or_confirm_a_changed_limit() {
+    let (mut app, fake) = tree_at(1);
+    ch(&mut app, &fake, 'a');
+    typed(&mut app, &fake, "5");
+    // The selected project drops out while the editor owns the keyboard.
+    let mut root = app.tree.root.clone().unwrap();
+    root.children.remove(0);
+    app.tree.set_root(root);
+    key(&mut app, &fake, KeyCode::Enter);
+    assert!(fake.puts().is_empty());
+    assert_has(&render(&mut app, 80, 24), "esc discard");
+    key(&mut app, &fake, KeyCode::Esc);
+    assert!(app.tree.edit.is_none());
+
+    let (mut app, fake) = tree_at(3);
+    ch(&mut app, &fake, 'x');
+    let changed = app
+        .alerts
+        .as_mut()
+        .unwrap()
+        .allocations
+        .iter_mut()
+        .find(|a| a.node == NodeId::Project(BETA.into()))
+        .unwrap();
+    changed.limit = Limit::Usd(99.);
+    ch(&mut app, &fake, 'y');
+    assert!(fake.deletes().is_empty());
+    assert_has(&render(&mut app, 80, 24), "esc discard");
+    key(&mut app, &fake, KeyCode::Esc);
+    assert!(app.tree.edit.is_none());
+}
+
+#[test]
 fn alloc_form_window_cycles_and_prefills() {
     let (mut app, fake) = tree_at(1); // alpha: weekly $1000
     ch(&mut app, &fake, 'a');
@@ -2709,6 +2802,7 @@ fn alloc_form_works_on_misc_nodes() {
     let (mut app, fake) = tree_at(0);
     let mut root = fake.tree(&TreeQuery::default()).expect("tree");
     let misc = NodeId::Misc {
+        scope: String::new(),
         provider: Provider::Claude,
         account_id: "acct-a".into(),
     };
@@ -2722,6 +2816,8 @@ fn alloc_form_works_on_misc_nodes() {
         last_at: None,
         // An estimate (a misc node without one is not listed).
         plan: Some(tracti_model::PlanShare {
+            scope: String::new(),
+            incomplete: false,
             window_minutes: 10080,
             used_percent: Some(40.0),
             readings: 3,
@@ -2782,6 +2878,8 @@ fn tree_shows_plan_use_and_misc_estimates() {
     let (mut app, fake) = tree_at(0);
     let mut root = fake.tree(&TreeQuery::default()).expect("tree");
     let share = |used: f64, misc: Option<f64>| tracti_model::PlanShare {
+        scope: String::new(),
+        incomplete: false,
         window_minutes: 10080,
         used_percent: Some(used),
         readings: 12,
@@ -2802,6 +2900,7 @@ fn tree_shows_plan_use_and_misc_estimates() {
     };
     let misc_node = |acct: &str, plan| TreeNode {
         id: Some(NodeId::Misc {
+            scope: String::new(),
             provider: Provider::Claude,
             account_id: acct.into(),
         }),

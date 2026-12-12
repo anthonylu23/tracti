@@ -175,6 +175,205 @@ fn a_range_chip_reloads_the_header_for_its_range() {
 }
 
 #[test]
+fn long_trees_keep_the_editor_and_confirmation_on_screen() {
+    let (_dir, mut s) = state();
+    s.view = View::Sessions;
+    s.refresh(false);
+    let root = s.tree.root.as_mut().unwrap();
+    let row = root.children[0].children[0].clone();
+    root.children[0].children.extend(vec![row; 40]);
+    s.tree.rebuild();
+    s.tree.selected = Some(0);
+    s.open_alloc();
+    let mut rt = Runtime::new(
+        s,
+        ui::view,
+        (720.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    let visible = |rt: &Runtime<State>, key| {
+        let (x, y) = rt.find(key).expect("editor action");
+        assert!(
+            (0.0..720.0).contains(&x) && (0.0..480.0).contains(&y),
+            "{key} at {x}, {y}"
+        );
+    };
+    visible(&rt, "alloc-save");
+    visible(&rt, "alloc-cancel");
+    rt.update(|s, _| s.alloc.as_mut().unwrap().limit = rune::TextEdit::new("$20"));
+    click(&mut rt, "alloc-save");
+    rt.update(|s, _| {
+        let id = s.tree.selected_node().unwrap().id.clone().unwrap();
+        s.begin_alloc(id, tracti_model::AllocWindow::Weekly, true);
+    });
+    rt.frame(1. / 60.);
+    visible(&rt, "alloc-confirm-remove");
+    visible(&rt, "alloc-cancel");
+}
+
+#[test]
+fn a_reordered_tree_keeps_the_draft_bound_and_collapse_blocks_submit() {
+    let (_dir, mut s) = state();
+    s.view = View::Sessions;
+    let mut rt = runtime(s);
+    let api = rt.state.api.clone().unwrap();
+    let project = rt.state.tree.node(&[0, 0]).unwrap().id.clone().unwrap();
+    rt.update(|s, _| {
+        s.tree.selected = Some(1);
+        s.open_alloc();
+        s.alloc.as_mut().unwrap().limit = rune::TextEdit::new("$36");
+        let mut root = s.tree.root.clone().unwrap();
+        root.children[0].children.reverse();
+        s.tree.set_root(root);
+    });
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.tree.selected, Some(2));
+    assert!(rt.find("alloc-save").is_some());
+    // Submit through Rune's focused input, including its on_submit handler.
+    click(&mut rt, "alloc-limit");
+    let enter = || rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: Default::default(),
+    };
+    rt.key(enter());
+    rt.frame(1. / 60.);
+    let saved = api.allocations().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].node, project);
+    assert_eq!(saved[0].limit, tracti_model::Limit::Usd(36.));
+    rt.update(|s, _| {
+        s.open_alloc();
+        s.alloc.as_mut().unwrap().limit = rune::TextEdit::new("$50");
+    });
+    rt.frame(1. / 60.);
+    rt.update(|s, _| s.tree.toggle(0));
+    rt.frame(1. / 60.);
+    assert!(rt.find("alloc-save").is_none());
+    assert!(rt.find("alloc-discard").is_some());
+    rt.key(enter());
+    rt.frame(1. / 60.);
+    assert_eq!(api.allocations().unwrap(), saved);
+}
+
+#[test]
+fn changing_the_range_cannot_save_a_limit_for_a_hidden_project() {
+    let (dir, mut s) = state();
+    let home = dir.path();
+    append(
+        &home.join(".claude/projects/-code-repo/S3.jsonl"),
+        &[claude_line("S3", "/old/work", "m4", 48, 80_000)],
+    );
+    let mut writer = Engine::open(EngineOptions {
+        db: Some(home.join("tracti.db")),
+        config: Some(home.join("config.toml")),
+        roots: Some(Roots::under(home)),
+        machine: Some("testbox".into()),
+    })
+    .unwrap();
+    writer.scan(false).unwrap();
+    s.view = View::Sessions;
+    let mut rt = runtime(s);
+    rt.update(|s, _| {
+        s.tree.selected = s
+            .tree
+            .rows
+            .iter()
+            .position(|r| s.tree.node(&r.path).unwrap().label == "/old/work");
+        s.open_alloc();
+        s.alloc.as_mut().unwrap().limit = rune::TextEdit::new("$35");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("alloc-save").is_some());
+    click(&mut rt, "range-0");
+    assert!(rt.find("alloc-save").is_none());
+    rt.update(|s, _| s.save_alloc());
+    assert!(writer.allocations().unwrap().is_empty());
+    click(&mut rt, "alloc-discard");
+    assert!(rt.state.alloc.is_none());
+}
+
+#[test]
+fn a_limit_tracks_its_window_and_removal_requires_confirmation() {
+    use tracti_model::{AllocWindow, AllocationInput, Limit};
+    let (_dir, mut s) = state();
+    s.view = View::Sessions;
+    let mut rt = runtime(s);
+    let api = rt.state.api.clone().unwrap();
+    rt.update(|s, _| s.tree.selected = Some(0));
+    let node = rt.state.tree.selected_node().unwrap().id.clone().unwrap();
+    let a = api
+        .put_allocation(&AllocationInput {
+            node: node.clone(),
+            window: AllocWindow::Weekly,
+            limit: Limit::Usd(50.0),
+            note: Some("Keep this".into()),
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.invalidate();
+        s.open_alloc();
+        s.set_alloc_window(AllocWindow::Day);
+        assert!(s.alloc.as_ref().unwrap().limit.text.is_empty());
+        s.set_alloc_window(AllocWindow::Weekly);
+        s.alloc.as_mut().unwrap().limit = rune::TextEdit::new("$35");
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "alloc-save");
+    let saved = api.allocations().unwrap().pop().unwrap();
+    assert_eq!(saved.note, a.note);
+    assert_eq!(saved.node, node);
+    assert_eq!(saved.limit, Limit::Usd(35.0));
+    click(&mut rt, "alloc-del-weekly");
+    // A queued keyboard submit from the amount field cannot confirm removal.
+    rt.update(|s, _| s.save_alloc());
+    assert_eq!(api.allocations().unwrap(), vec![saved.clone()]);
+    click(&mut rt, "alloc-cancel");
+    assert_eq!(api.allocations().unwrap(), vec![saved]);
+    click(&mut rt, "alloc-del-weekly");
+    click(&mut rt, "alloc-confirm-remove");
+    assert!(api.allocations().unwrap().is_empty());
+}
+
+#[test]
+fn a_refreshed_limit_cannot_be_overwritten_or_removed_by_a_stale_form() {
+    use tracti_model::{AllocWindow, AllocationInput, Limit};
+    let (_dir, mut s) = state();
+    s.view = View::Sessions;
+    let mut rt = runtime(s);
+    let api = rt.state.api.clone().unwrap();
+    rt.update(|s, _| s.tree.selected = Some(0));
+    let node = rt.state.tree.selected_node().unwrap().id.clone().unwrap();
+    for removing in [false, true] {
+        rt.update(|s, _| s.begin_alloc(node.clone(), AllocWindow::Weekly, removing));
+        let newer = api
+            .put_allocation(&AllocationInput {
+                node: node.clone(),
+                window: AllocWindow::Weekly,
+                limit: Limit::Usd(if removing { 77. } else { 66. }),
+                note: Some("Other edit".into()),
+            })
+            .unwrap();
+        rt.update(|s, _| {
+            s.invalidate();
+            if removing {
+                s.confirm_remove_alloc();
+            } else {
+                s.save_alloc();
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("alloc-stale").is_some());
+        assert!(rt.find("alloc-confirm-remove").is_none());
+        assert_eq!(api.allocations().unwrap(), vec![newer]);
+        click(&mut rt, "alloc-discard");
+    }
+}
+
+#[test]
 fn an_allocation_saved_from_the_tree_is_stored_and_shown() {
     let (_d, mut s) = state();
     s.view = View::Sessions;

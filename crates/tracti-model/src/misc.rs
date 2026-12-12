@@ -3,7 +3,7 @@
 //!
 //! Misc = plan % used − % explained by local usage, where local usage (its
 //! API-equivalent cost) is converted to plan % with a factor learned per
-//! account and window ([`Calibration`]). It is an estimate and carries its
+//! account, quota pool and window ([`Calibration`]). It is an estimate and carries its
 //! uncertainty.
 
 use crate::ids::Provider;
@@ -37,9 +37,9 @@ pub struct Calibration {
     /// Intervals of readings the fit used.
     pub samples: u32,
     pub fitted_at: DateTime<Utc>,
-    /// The meter the factor was fitted against: `""` (plan-wide) or
-    /// `surface:claude_code` (Claude's weekly Claude Code share, which
-    /// excludes chat and cowork usage and so gives a cleaner fit).
+    /// Meter used for the fit. The default scope is plan-wide or Gemini
+    /// on Antigravity. `group:3p` covers Antigravity's Claude/GPT usage.
+    /// Claude's weekly `surface:claude_code` excludes chat and cowork.
     #[serde(default)]
     pub scope: String,
     /// Window instances the samples came from.
@@ -72,6 +72,12 @@ pub struct SurfaceShare {
 pub struct MiscEstimate {
     pub provider: Provider,
     pub account_id: String,
+    /// Meter scope. Antigravity reports Gemini and Claude/GPT separately.
+    #[serde(default)]
+    pub scope: String,
+    /// Some local requests could not be assigned to a priced quota pool.
+    #[serde(default)]
+    pub incomplete: bool,
     pub window_minutes: u64,
     pub window_start: Option<DateTime<Utc>>,
     pub resets_at: Option<DateTime<Utc>>,

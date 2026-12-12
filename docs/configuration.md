@@ -14,7 +14,7 @@ are an error, so a typo is reported rather than ignored.
 | Section | What it does | More |
 |---|---|---|
 | `[machine]` | `name`: the name this machine's usage is recorded under (default: its Tailscale name, else its hostname) | [multi-machine.md](multi-machine.md) |
-| `[privacy]` | `session_titles = false` keeps only session ids | [privacy.md](privacy.md) |
+| `[privacy]` | `session_titles = false` stops title collection and hides stored titles from reads and sync exports | [privacy.md](privacy.md) |
 | `[[rules]]` | Map directories to projects (below) | |
 | `[accounts."<provider>:<id>"]` | `label`: a name for an account (ids from `tracti accounts`) | |
 | `[pricing]` | `file`: extra or overriding price tables, in the format of `pricing/*.toml` | |

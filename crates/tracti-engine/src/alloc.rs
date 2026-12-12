@@ -7,13 +7,16 @@
 //! and its USD is that % divided by the account's factor. Without a
 //! calibration it cannot be compared with any limit (`unknown`).
 
+mod pools;
+
 use crate::Engine;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use tracti_model::api::ApiResult;
+use tracti_model::ids::{account_id as raw_account, account_key};
 use tracti_model::{
     AllocState, AllocWindow, Allocation, AllocationInput, AllocationKey, AllocationRecord,
     AllocationStatus, ApiError, CheckQuery, CheckResult, Dim, Limit, MeterWindow, MiscQuery,
-    NodeId, PercentSource, Provider, TractiApi, UsageQuery, WindowBasis,
+    NodeId, PercentSource, Provider, QuotaPool, TractiApi, UsageQuery, WindowBasis,
 };
 
 fn internal(e: anyhow::Error) -> ApiError {
@@ -66,81 +69,52 @@ impl Engine {
                     a.window
                 )));
             }
-            Limit::Percent(_) => {
-                if let Some(p) = node_provider(&a.node).filter(|p| !plan_metered(*p)) {
-                    return Err(ApiError::invalid(format!(
-                        "{p} reports no plan usage, so a percent limit on {} cannot be checked: use --usd",
-                        a.node
-                    )));
-                }
-            }
             _ => {}
         }
-        let rec = AllocationRecord {
-            node: a.node.clone(),
-            window: a.window,
-            limit: Some(a.limit),
-            note: a.note.clone().filter(|n| !n.trim().is_empty()),
-            updated_at: self.edit_time(&a.node, a.window)?,
-            updated_on: self.machine.clone(),
-        };
-        self.store
-            .tx_shared(|tx| tx.merge_allocation(&rec))
-            .map_err(internal)?;
-        self.store
-            .allocation(&a.node, a.window)
-            .map_err(internal)?
-            .ok_or_else(|| ApiError::internal("allocation not stored"))
+        if let NodeId::Misc {
+            provider, scope, ..
+        } = &a.node
+            && QuotaPool::for_meter(*provider, scope).is_none()
+        {
+            return Err(ApiError::invalid("misc requires a supported quota pool"));
+        }
+        self.edit_allocation(&a.node, a.window, Some(a.limit), a.note.clone())?
+            .into_live()
+            .ok_or_else(|| ApiError::internal("the stored allocation has no limit"))
     }
 
     pub(crate) fn delete_allocation_impl(&self, k: &AllocationKey) -> ApiResult<()> {
-        if self
-            .store
-            .allocation(&k.node, k.window)
-            .map_err(internal)?
-            .is_none()
-        {
-            return Err(ApiError::not_found(format!(
-                "no {} allocation on {}",
-                k.window, k.node
-            )));
-        }
-        let rec = AllocationRecord {
-            node: k.node.clone(),
-            window: k.window,
-            limit: None,
-            note: None,
-            updated_at: self.edit_time(&k.node, k.window)?,
-            updated_on: self.machine.clone(),
-        };
-        self.store
-            .tx_shared(|tx| tx.merge_allocation(&rec))
-            .map_err(internal)?;
+        self.edit_allocation(&k.node, k.window, None, None)?;
         Ok(())
     }
 
-    /// Now, or just after the stored edit if the clock is behind it, so a
-    /// local edit always supersedes what this machine has seen.
-    fn edit_time(&self, node: &NodeId, window: AllocWindow) -> ApiResult<chrono::DateTime<Utc>> {
-        // Edit times are stored in whole milliseconds: compare in them, or
-        // a second edit within the same millisecond would tie and be lost.
-        let now = chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis())
-            .unwrap_or_else(Utc::now);
-        let stored = self
-            .store
-            .export_allocations(Default::default(), usize::MAX >> 1)
+    fn edit_allocation(
+        &self,
+        node: &NodeId,
+        window: AllocWindow,
+        limit: Option<Limit>,
+        note: Option<String>,
+    ) -> ApiResult<AllocationRecord> {
+        self.store
+            .tx_shared(|tx| {
+                tx.edit_allocation(AllocationRecord {
+                    node: node.clone(),
+                    window,
+                    limit,
+                    note,
+                    updated_at: Utc::now(),
+                    updated_on: self.machine.clone(),
+                })
+            })
             .map_err(internal)?
-            .into_iter()
-            .map(|(_, r)| r)
-            .find(|r| &r.node == node && r.window == window)
-            .map(|r| r.updated_at);
-        Ok(match stored {
-            Some(t) if t >= now => t + chrono::Duration::milliseconds(1),
-            _ => now,
-        })
+            .ok_or_else(|| ApiError::not_found(format!("no {window} allocation on {node}")))
     }
 
     pub(crate) fn check_impl(&self, q: &CheckQuery) -> ApiResult<CheckResult> {
+        self.check_at(q, Utc::now())
+    }
+
+    pub(super) fn check_at(&self, q: &CheckQuery, now: DateTime<Utc>) -> ApiResult<CheckResult> {
         if !allocatable(&q.node) {
             return Err(ApiError::invalid(format!(
                 "{NOT_ALLOCATABLE}, not {} nodes",
@@ -151,23 +125,23 @@ impl Engine {
         let chain = if q.own_only {
             vec![q.node.clone()]
         } else {
-            self.check_chain(&q.node)?
+            self.check_chain(&q.node, now)?
         };
         let mut ctx = Ctx {
-            now: Utc::now(),
+            now,
             tz_offset_secs: q.tz_offset_secs,
             meters: None,
         };
         let mut statuses = Vec::new();
         for node in &chain {
             for a in allocations.iter().filter(|a| &a.node == node) {
-                statuses.push(self.evaluate(a, &mut ctx)?);
+                statuses.extend(self.evaluate(a, &mut ctx)?);
             }
         }
         let state = statuses
             .iter()
             .map(|s| s.state)
-            .max_by_key(|s| severity(*s))
+            .max_by_key(|s| s.severity())
             .unwrap_or(AllocState::Ok);
         let warnings = statuses.iter().filter_map(warning).collect();
         Ok(CheckResult {
@@ -183,7 +157,7 @@ impl Engine {
     /// [`CheckQuery`]). Containment comes from the node's usage over all
     /// time, so a node that has not been used recently still sees the
     /// allocations above it.
-    fn check_chain(&self, node: &NodeId) -> ApiResult<Vec<NodeId>> {
+    fn check_chain(&self, node: &NodeId, now: DateTime<Utc>) -> ApiResult<Vec<NodeId>> {
         let mut chain = vec![node.clone()];
         match node {
             NodeId::Session {
@@ -204,7 +178,7 @@ impl Engine {
                 // and Rex pane: their usage contains the session's from now on.
                 if let Some(l) = self
                     .store
-                    .launch_in_effect(*provider, session_id, Utc::now())
+                    .launch_in_effect(*provider, session_id, now)
                     .map_err(internal)?
                 {
                     for t in &l.tags {
@@ -213,7 +187,7 @@ impl Engine {
                     chain.extend(l.rex_block.filter(|b| !b.is_empty()).map(NodeId::Pane));
                 }
                 let rows =
-                    self.usage_rows(node, &[Dim::Project, Dim::Account, Dim::Machine], None)?;
+                    self.usage_rows(node, &[Dim::Project, Dim::Account, Dim::Machine], None, now)?;
                 let col = |d: Dim| -> Vec<String> {
                     let mut v: Vec<String> = Vec::new();
                     for r in &rows {
@@ -228,7 +202,6 @@ impl Engine {
                 chain.extend(
                     col(Dim::Account)
                         .into_iter()
-                        .filter(|a| a != UNKNOWN_ACCOUNT)
                         .map(|account_id| NodeId::Account {
                             provider: *provider,
                             account_id,
@@ -241,7 +214,7 @@ impl Engine {
                 if let NodeId::Tag(t) = node {
                     chain.extend(tag_and_parents(t).skip(1).map(NodeId::Tag));
                 }
-                let accounts = self.accounts_of(node, None)?;
+                let accounts = self.accounts_of(node, None, now)?;
                 let mut providers: Vec<Provider> = Vec::new();
                 for (p, a) in accounts {
                     if !providers.contains(&p) {
@@ -258,10 +231,11 @@ impl Engine {
             NodeId::Misc {
                 provider,
                 account_id,
+                ..
             } => {
                 chain.push(NodeId::Account {
                     provider: *provider,
-                    account_id: account_id.clone(),
+                    account_id: account_key(account_id),
                 });
                 chain.push(NodeId::Provider(*provider));
             }
@@ -279,11 +253,13 @@ impl Engine {
         node: &NodeId,
         dims: &[Dim],
         from: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
     ) -> ApiResult<Vec<tracti_model::UsageRow>> {
         let mut rows = TractiApi::usage(
             self,
             &UsageQuery {
                 from,
+                to: Some(through(now)),
                 group_by: dims.to_vec(),
                 filter: vec![node.clone()],
                 ..Default::default()
@@ -294,19 +270,20 @@ impl Engine {
         Ok(rows)
     }
 
-    /// The (known) accounts a node's usage is under, most expensive first.
+    /// Account grouping keys, including unowned usage, most expensive first.
     fn accounts_of(
         &self,
         node: &NodeId,
         from: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
     ) -> ApiResult<Vec<(Provider, String)>> {
         Ok(self
-            .usage_rows(node, &[Dim::Provider, Dim::Account], from)?
+            .usage_rows(node, &[Dim::Provider, Dim::Account], from, now)?
             .into_iter()
             .filter_map(|r| {
                 let p: Provider = r.key[&Dim::Provider].parse().ok()?;
                 let a = r.key[&Dim::Account].clone();
-                (a != UNKNOWN_ACCOUNT).then_some((p, a))
+                Some((p, a))
             })
             .collect())
     }
@@ -326,21 +303,33 @@ impl Engine {
             account_id,
         } = node
         {
-            return Ok(Some((*provider, account_id.clone())));
+            return Ok(raw_account(account_id).map(|id| (*provider, id.to_owned())));
         }
-        if let Some(a) = self.accounts_of(node, Some(now - len))?.into_iter().next() {
-            return Ok(Some(a));
+        for from in [Some(now - len), None] {
+            if let Some(a) = self
+                .accounts_of(node, from, now)?
+                .into_iter()
+                .find_map(|(p, key)| raw_account(&key).map(|id| (p, id.to_owned())))
+            {
+                return Ok(Some(a));
+            }
         }
-        Ok(self.accounts_of(node, None)?.into_iter().next())
+        Ok(None)
     }
 
     /// API-equivalent cost of the usage under every node of `filter` (AND
     /// across kinds) since `from`, and the requests left unpriced.
-    fn cost_since(&self, filter: Vec<NodeId>, from: DateTime<Utc>) -> ApiResult<(f64, u64)> {
+    fn cost_since(
+        &self,
+        filter: Vec<NodeId>,
+        from: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> ApiResult<(f64, u64)> {
         let t = TractiApi::usage(
             self,
             &UsageQuery {
                 from: Some(from),
+                to: Some(through(now)),
                 filter,
                 ..Default::default()
             },
@@ -348,13 +337,18 @@ impl Engine {
         Ok((t.total.cost.total(), t.total.unpriced_requests))
     }
 
-    fn evaluate(&self, a: &Allocation, ctx: &mut Ctx) -> ApiResult<AllocationStatus> {
+    fn evaluate(&self, a: &Allocation, ctx: &mut Ctx) -> ApiResult<Vec<AllocationStatus>> {
         if let NodeId::Misc {
             provider,
             account_id,
+            scope,
         } = &a.node
         {
-            return self.evaluate_misc(a, *provider, account_id, ctx);
+            let pool = QuotaPool::for_meter(*provider, scope)
+                .ok_or_else(|| ApiError::invalid("unsupported misc pool"))?;
+            return Ok(vec![
+                self.evaluate_misc(a, *provider, account_id, pool, ctx)?,
+            ]);
         }
         let now = ctx.now;
         let mut notes: Vec<String> = Vec::new();
@@ -364,7 +358,7 @@ impl Engine {
         let (start, end, basis, used_usd, unpriced) = match window_minutes(a.window) {
             None => {
                 let (start, end) = calendar_period(a.window, now, ctx.tz_offset_secs);
-                let (used, unpriced) = self.cost_since(vec![a.node.clone()], start)?;
+                let (used, unpriced) = self.cost_since(vec![a.node.clone()], start, now)?;
                 if matches!(a.limit, Limit::Percent(_)) {
                     notes.push(format!(
                         "a percent limit needs a plan window (five_hour or weekly), not {}",
@@ -375,14 +369,28 @@ impl Engine {
             }
             Some(minutes) => {
                 let len = Duration::minutes(minutes as i64);
+                // A provider-wide Antigravity limit checks every login.
+                if matches!(a.node, NodeId::Provider(Provider::Antigravity)) {
+                    return self.evaluate_pools(a, None, minutes, ctx);
+                }
                 let acct = self.reference_account(&a.node, len, now)?;
+                if node_provider(&a.node) == Some(Provider::Antigravity)
+                    || matches!(acct, Some((Provider::Antigravity, _)))
+                {
+                    return self.evaluate_pools(
+                        a,
+                        acct.as_ref().map(|(_, id)| id.as_str()),
+                        minutes,
+                        ctx,
+                    );
+                }
                 let reading = match &acct {
                     Some((p, id)) => ctx.meter(self, *p, id, minutes)?,
                     None => None,
                 };
                 let acct_node = acct.as_ref().map(|(p, id)| NodeId::Account {
                     provider: *p,
-                    account_id: id.clone(),
+                    account_id: account_key(id),
                 });
                 let current = reading
                     .as_ref()
@@ -402,7 +410,7 @@ impl Engine {
                         (now - len, now, WindowBasis::Rolling)
                     }
                 };
-                let (used, unpriced) = self.cost_since(vec![a.node.clone()], start)?;
+                let (used, unpriced) = self.cost_since(vec![a.node.clone()], start, now)?;
                 // Plan percent: exact from the meter for the account itself,
                 // else the node's usage on that account times the learned
                 // factor.
@@ -410,33 +418,28 @@ impl Engine {
                     used_percent = Some(m.used_percent);
                     percent_source = Some(PercentSource::Meter);
                 } else if let Some((p, id)) = &acct {
-                    match self.calibration(*p, id, minutes) {
+                    match self.calibration_at(*p, id, minutes, now) {
                         Some(cal) => {
-                            let change = self.store.plan_change(*p, id).map_err(internal)?;
+                            let change = self.store.plan_history(*p, id).map_err(internal)?.iter()
+                                .skip(1).rev().find(|period| period.since <= now).map(|p| p.since);
                             let plan_start = change.map_or(start, |t| t.max(start));
                             let on_account = if matches!(a.node, NodeId::Account { .. }) {
-                                self.cost_since(vec![a.node.clone()], plan_start)?.0
+                                self.cost_since(vec![a.node.clone()], plan_start, now)?.0
                             } else {
                                 self.cost_since(
                                     vec![a.node.clone(), acct_node.clone().expect("account")],
                                     plan_start,
+                                    now,
                                 )?
                                 .0
                             };
                             used_percent = Some(on_account * cal.percent_per_usd);
                             percent_source = Some(PercentSource::Calibration);
                         }
-                        None if matches!(a.limit, Limit::Percent(_)) => notes.push(
-                            if plan_metered(*p) {
-                                format!(
-                                    "no cost-to-plan-% calibration for the {} window of {} yet (it needs meter readings alongside local usage)",
-                                    a.window,
-                                    acct_node.as_ref().expect("account")
-                                )
-                            } else {
-                                format!("{p} reports no plan usage")
-                            },
-                        ),
+                        None if matches!(a.limit, Limit::Percent(_)) => notes.push(format!(
+                            "no cost-to-plan-% calibration for the {} window of {} yet (it needs meter readings alongside local usage)",
+                            a.window, acct_node.as_ref().expect("account")
+                        )),
                         None => {}
                     }
                 }
@@ -456,7 +459,8 @@ impl Engine {
                 None => (None, AllocState::Unknown),
             },
         };
-        Ok(AllocationStatus {
+        Ok(vec![AllocationStatus {
+            pool: None,
             allocation: a.clone(),
             window_start: Some(start),
             window_end: Some(end),
@@ -468,7 +472,7 @@ impl Engine {
             fraction,
             state,
             note: (!notes.is_empty()).then(|| notes.join("; ")),
-        })
+        }])
     }
 }
 
@@ -481,32 +485,40 @@ impl Engine {
         a: &Allocation,
         provider: Provider,
         account_id: &str,
+        pool: QuotaPool,
         ctx: &Ctx,
     ) -> ApiResult<AllocationStatus> {
         let now = ctx.now;
         let acct_node = NodeId::Account {
             provider,
-            account_id: account_id.to_string(),
+            account_id: account_key(account_id),
         };
         let mut notes: Vec<String> = Vec::new();
         let (start, end, basis, misc, factor) = match window_minutes(a.window) {
             Some(minutes) => {
                 let len = Duration::minutes(minutes as i64);
                 let est = self
-                    .misc_impl(&MiscQuery {
-                        provider: Some(provider),
-                        account_id: Some(account_id.to_string()),
-                        window_minutes: Some(minutes),
-                        past_windows: 0,
-                    })?
+                    .misc_at(
+                        &MiscQuery {
+                            provider: Some(provider),
+                            account_id: Some(account_id.to_string()),
+                            window_minutes: Some(minutes),
+                            past_windows: 0,
+                        },
+                        now,
+                    )?
                     .into_iter()
-                    .next()
+                    .find(|e| e.scope == pool.scope())
                     .filter(|e| e.resets_at.is_some_and(|r| r > now));
                 match est {
                     Some(e) => {
                         let end = e.resets_at.expect("filtered");
                         let factor = e.calibration.as_ref().map(|c| c.percent_per_usd);
-                        if factor.is_none() {
+                        if e.incomplete {
+                            notes.push(
+                                "some requests have no model or price, so misc is unknown".into(),
+                            );
+                        } else if factor.is_none() {
                             notes.push(format!(
                                 "no cost-to-plan-% calibration for the {} window of {acct_node} yet: misc is unknown",
                                 a.window
@@ -532,7 +544,14 @@ impl Engine {
             None => {
                 let (start, end) = calendar_period(a.window, now, ctx.tz_offset_secs);
                 let share = self
-                    .plan_share(provider, account_id, Some(start), Some(now))
+                    .plan_share_at(
+                        provider,
+                        account_id,
+                        pool,
+                        Some(start),
+                        Some(through(now)),
+                        now,
+                    )
                     .map_err(internal)?;
                 match &share {
                     None => notes.push(format!("{acct_node} has no plan meter readings")),
@@ -540,6 +559,8 @@ impl Engine {
                         "no plan meter reading of {acct_node} this {}",
                         a.window
                     )),
+                    Some(s) if s.incomplete => notes
+                        .push("some requests have no model or price, so misc is unknown".into()),
                     Some(s) if s.percent_per_usd.is_none() => notes.push(format!(
                         "no cost-to-plan-% calibration for {acct_node} yet: misc is unknown"
                     )),
@@ -568,6 +589,7 @@ impl Engine {
             _ => (None, AllocState::Unknown),
         };
         Ok(AllocationStatus {
+            pool: (pool != QuotaPool::Plan).then_some(pool),
             allocation: a.clone(),
             window_start: Some(start),
             window_end: Some(end),
@@ -583,8 +605,10 @@ impl Engine {
     }
 }
 
-/// Account id the usage tables use when no account is known.
-const UNKNOWN_ACCOUNT: &str = "unknown";
+/// Usage queries are half-open and stored at millisecond precision.
+fn through(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + Duration::milliseconds(1)
+}
 
 /// Share of a limit at which an allocation warns.
 const WARN_AT: f64 = 0.8;
@@ -597,6 +621,18 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn readings(&mut self, engine: &Engine) -> ApiResult<&[MeterWindow]> {
+        if self.meters.is_none() {
+            self.meters = Some(
+                engine
+                    .store
+                    .meters_at(self.now.timestamp_millis())
+                    .map_err(internal)?,
+            );
+        }
+        Ok(self.meters.as_deref().unwrap_or_default())
+    }
+
     /// The latest plan-wide reading of an account's window of this length.
     fn meter(
         &mut self,
@@ -605,13 +641,9 @@ impl Ctx {
         account_id: &str,
         minutes: u64,
     ) -> ApiResult<Option<MeterWindow>> {
-        if self.meters.is_none() {
-            self.meters = Some(engine.store.meters().map_err(internal)?);
-        }
         Ok(self
-            .meters
+            .readings(engine)?
             .iter()
-            .flatten()
             .find(|m| {
                 m.provider == provider
                     && m.account_id.as_deref() == Some(account_id)
@@ -638,11 +670,6 @@ fn window_minutes(w: AllocWindow) -> Option<u64> {
 
 fn human_len(minutes: u64) -> &'static str {
     if minutes == 300 { "5 hours" } else { "7 days" }
-}
-
-/// Providers that report plan usage (meters), so percent limits apply.
-fn plan_metered(p: Provider) -> bool {
-    matches!(p, Provider::Claude | Provider::Codex)
 }
 
 /// The provider a node belongs to, where the node itself says.
@@ -708,15 +735,6 @@ fn compare(used: f64, limit: f64) -> (Option<f64>, AllocState) {
     (Some(f), state)
 }
 
-fn severity(s: AllocState) -> u8 {
-    match s {
-        AllocState::Ok => 0,
-        AllocState::Unknown => 1,
-        AllocState::Warn => 2,
-        AllocState::Over => 3,
-    }
-}
-
 /// `$12.30` / `14.2%`: the used amount in the limit's unit (`≈$` for a
 /// misc estimate).
 fn used_and_limit(s: &AllocationStatus) -> (String, String) {
@@ -743,20 +761,23 @@ fn warning(s: &AllocationStatus) -> Option<String> {
         .fraction
         .map(|f| format!(" ({:.0}%)", f * 100.0))
         .unwrap_or_default();
+    let name = s.labeled_node(a.node.to_string());
     Some(match s.state {
         AllocState::Ok => return None,
         AllocState::Over => format!(
             "{} is over its {} allocation: {used} of {limit}{pct}",
-            a.node, a.window
+            name,
+            a.window.label()
         ),
         AllocState::Warn => format!(
             "{} is close to its {} allocation: {used} of {limit}{pct}",
-            a.node, a.window
+            name,
+            a.window.label()
         ),
         AllocState::Unknown => format!(
             "{}'s {} allocation of {limit} cannot be checked: {}",
-            a.node,
-            a.window,
+            name,
+            a.window.label(),
             s.note
                 .as_deref()
                 .unwrap_or("usage is not comparable with the limit")

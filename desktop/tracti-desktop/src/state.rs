@@ -225,30 +225,20 @@ impl TreeState {
         }
     }
 
-    /// Filters that select a node: the node itself, plus its account for a
-    /// project (projects repeat under each account).
+    /// Filters that select the highlighted row.
     pub fn filters_for(&self, i: usize) -> Result<(Vec<NodeId>, TreeNodeKind), String> {
         let row = self.rows.get(i).ok_or("nothing selected")?;
         let node = self.node(&row.path).ok_or("nothing selected")?;
-        let id = node.id.clone().ok_or("this node has no id")?;
-        if matches!(id, NodeId::Misc { .. }) {
-            return Err("misc usage can't be explored yet".into());
-        }
-        let mut filters = Vec::new();
-        if node.kind == TreeNodeKind::Project
-            && let Some(parent) = self.node(&row.path[..1])
-            && let Some(acct @ NodeId::Account { .. }) = &parent.id
-        {
-            filters.push(acct.clone());
-        }
-        filters.push(id);
-        Ok((filters, node.kind))
+        tracti_view::nav::tree_filters(node, self.node(&row.path[..1]))
     }
 }
 
 /// The allocation editor under the tree.
 #[derive(Debug, Clone)]
 pub struct AllocForm {
+    /// The value the user saw before editing, also used for confirmation.
+    original: Option<Allocation>,
+    pub removing: bool,
     pub node: NodeId,
     pub window: AllocWindow,
     /// `$50` or `20%`.
@@ -957,6 +947,9 @@ impl State {
                 ));
             }
             Ok(Payload::AllocationDeleted(k)) => {
+                if ours {
+                    self.alloc = None;
+                }
                 self.info(format!("{} allocation removed", k.window))
             }
             Ok(_) => {}
@@ -1181,40 +1174,92 @@ impl State {
             self.error("this node can't take an allocation");
             return;
         };
-        let window = AllocWindow::Weekly;
-        let current = self
-            .allocations_of(&id)
-            .into_iter()
-            .find(|a| a.window == window)
+        self.begin_alloc(id, AllocWindow::Weekly, false);
+    }
+
+    pub fn begin_alloc(&mut self, node: NodeId, window: AllocWindow, removing: bool) {
+        if self
+            .alloc
+            .as_ref()
+            .is_some_and(|draft| draft.saving.is_some())
+        {
+            return;
+        }
+        if self.tree.selected_node().and_then(|n| n.id.as_ref()) != Some(&node) {
+            return;
+        }
+        let original = self
+            .alerts
+            .as_ref()
+            .and_then(|a| a.allocation(&node, window))
+            .cloned();
+        if removing && original.is_none() {
+            return;
+        }
+        let amount = original
+            .as_ref()
             .map(|a| a.limit.to_string())
             .unwrap_or_default();
         self.alloc = Some(AllocForm {
-            node: id,
+            node,
             window,
-            limit: TextEdit::new(current),
+            original,
+            removing,
+            limit: TextEdit::new(amount),
             error: None,
             saving: None,
         });
     }
 
     pub fn set_alloc_window(&mut self, w: AllocWindow) {
-        let current = self.alloc.as_ref().and_then(|f| {
-            self.allocations_of(&f.node)
-                .into_iter()
-                .find(|a| a.window == w)
-                .map(|a| a.limit.to_string())
-        });
-        if let Some(f) = self.alloc.as_mut() {
-            f.window = w;
-            f.error = None;
-            if let Some(c) = current {
-                f.limit = TextEdit::new(c);
-            }
+        if let Some(f) = &self.alloc
+            && !f.removing
+            && f.saving.is_none()
+            && f.window != w
+        {
+            self.begin_alloc(f.node.clone(), w, false);
         }
     }
 
+    /// A refresh can remove or reorder rows without a selection event.
+    /// Never let the visible target or value diverge from the draft.
+    pub fn alloc_problem(&self, f: &AllocForm) -> Option<&'static str> {
+        worker::allocation_problem(
+            self.tree.selected_node(),
+            self.alerts.as_ref(),
+            &f.node,
+            f.window,
+            f.original.as_ref(),
+        )
+    }
+
     pub fn save_alloc(&mut self) {
+        self.submit_alloc(false);
+    }
+
+    pub fn confirm_remove_alloc(&mut self) {
+        self.submit_alloc(true);
+    }
+
+    fn submit_alloc(&mut self, removing: bool) {
         let Some(f) = self.alloc.as_ref() else { return };
+        if f.removing != removing || f.saving.is_some() || self.alloc_problem(f).is_some() {
+            return;
+        }
+        if self.is_pending(Slot::Tree)
+            || self.is_pending(Slot::Alerts)
+            || !self.fresh.is_fresh(Slot::Alerts, "")
+            || !self.fresh.is_fresh(Slot::Tree, self.range.label())
+        {
+            self.error("Refresh the limits and try again.");
+            return;
+        }
+        if f.removing {
+            return self.send_alloc(Job::DeleteAllocation(AllocationKey {
+                node: f.node.clone(),
+                window: f.window,
+            }));
+        }
         let text = f.limit.text.trim().to_string();
         let limit: Limit = match text.parse() {
             Ok(l) => l,
@@ -1239,27 +1284,17 @@ impl State {
             limit,
             note: None,
         };
+        self.send_alloc(Job::PutAllocation(input));
+    }
+
+    fn send_alloc(&mut self, job: Job) {
         self.generation += 1;
         let g = self.generation;
         if let Some(f) = self.alloc.as_mut() {
             f.saving = Some(g);
             f.error = None;
         }
-        self.send(Request {
-            rescan: false,
-            jobs: vec![(g, Job::PutAllocation(input))],
-            background: false,
-        });
-    }
-
-    pub fn delete_alloc(&mut self, node: NodeId, window: AllocWindow) {
-        self.generation += 1;
-        let g = self.generation;
-        self.send(Request {
-            rescan: false,
-            jobs: vec![(g, Job::DeleteAllocation(AllocationKey { node, window }))],
-            background: false,
-        });
+        self.send(Request::jobs(vec![(g, job)]));
     }
 
     // -------------------------------------------------------------- explore
@@ -1431,17 +1466,14 @@ impl State {
     }
 
     pub fn account_name(&self, id: &str) -> String {
+        let Some(id) = tracti_model::ids::account_id(id) else {
+            return "no account".into();
+        };
         self.header
             .as_ref()
             .and_then(|h| h.accounts.iter().find(|a| a.account_id == id))
             .map(tracti_view::nav::account_label)
-            .unwrap_or_else(|| {
-                if id == "unknown" {
-                    "no account".into()
-                } else {
-                    tracti_view::fmt::short_id(id)
-                }
-            })
+            .unwrap_or_else(|| tracti_view::fmt::short_id(id))
     }
 
     /// A value of `d` as shown: project and account names, session titles,

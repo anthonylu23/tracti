@@ -3,9 +3,9 @@
 //! Usage rolls up: every node's totals include its children, except misc
 //! nodes. Allocations (optional limits) hang on nodes of this same tree.
 //!
-//! Each account with plan meter readings in or before the range gets a
-//! `misc` child (`misc:<provider>:<account>`, sorted last): plan usage that
-//! local logs do not explain, estimated over the tree's range. It has no
+//! Each metered quota pool gets its own `misc` child, sorted after the
+//! projects. It estimates plan usage that local logs do not explain
+//! over the tree's range. It has no
 //! tokens, cost or requests, and its estimated $ ([`PlanShare::est_cost_usd`])
 //! is never added to any total: account and root totals are measured local
 //! usage only.
@@ -48,7 +48,7 @@ pub struct TreeNode {
     pub plan: Option<PlanShare>,
 }
 
-/// An account's plan usage over a tree's range, from its plan-wide meter.
+/// One account's usage of a single quota pool over the tree's range.
 ///
 /// `used_percent` is the meter's rise within the range, summed over the
 /// window instances the range touches (a reset starts a new instance). In
@@ -60,11 +60,17 @@ pub struct TreeNode {
 ///
 /// On misc nodes: misc = `used_percent − factor × local_cost_usd`, never
 /// below 0, with the band from the factor's low/high ends.
-/// `local_cost_usd` is the account's API-equivalent cost (all machines)
+/// `local_cost_usd` is the pool's API-equivalent cost (all machines)
 /// over the stretches the readings measured, so both terms cover the same
 /// time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanShare {
+    /// Quota scope of the meter, including `group:3p` for Claude/GPT.
+    #[serde(default)]
+    pub scope: String,
+    /// Unidentified or unpriced usage prevents a reliable estimate.
+    #[serde(default)]
+    pub incomplete: bool,
     /// The meter used: the weekly window (10080), else the 5-hour one (300).
     pub window_minutes: u64,
     /// Plan % used over the range; `None` when no reading falls in it.

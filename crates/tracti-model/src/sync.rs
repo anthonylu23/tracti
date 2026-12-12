@@ -122,6 +122,21 @@ pub struct ExportRequest {
 /// Default rows per table in one batch.
 pub const DEFAULT_PAGE: usize = 5_000;
 
+/// Strength of the evidence for an account. Values are persisted by the
+/// store. Older senders did not distinguish a login guess from a log owner.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[repr(i64)]
+pub enum AccountSource {
+    #[default]
+    Legacy = 0,
+    Login = 1,
+    Session = 2,
+    Recorded = 3,
+}
+
 /// One page of a machine's own rows (`tracti sync export` writes one per line).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SyncBatch {
@@ -143,6 +158,12 @@ pub struct SyncBatch {
     pub events: Vec<UsageEvent>,
     #[serde(default)]
     pub sessions: Vec<SessionObservation>,
+    /// Evidence in the same order as `events` and `sessions`. Absent on
+    /// older peers. A later recorded owner can correct earlier login guesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_sources: Vec<AccountSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_sources: Vec<AccountSource>,
     #[serde(default)]
     pub meters: Vec<MeterReading>,
     #[serde(default)]

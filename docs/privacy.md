@@ -10,8 +10,13 @@ for plan usage.
 Per request and session: token counts, ids (request, session, account),
 timestamps, models, the working directory and its project (git remote) and
 branch, and session titles. Session titles (Claude's AI titles, Codex
-thread names) are derived from prompts; set `privacy.session_titles = false`
-in the config to keep only ids.
+thread names) can be derived from prompts. Set `privacy.session_titles = false`
+in the config and restart any running clients and server. This stops collection
+of new titles from local logs and incoming sync batches. Existing titles are
+hidden in lists, details, tree labels and outgoing sync batches, including a
+full export. The setting leaves previously stored titles on disk. They can
+appear again if you re-enable titles. Set the preference on each machine
+that holds a copy, including the server used by remote clients.
 
 Per account: its id and the plan name. Antigravity's account is a hash of
 the signed-in Google login (`g-…`); the email itself is never stored.

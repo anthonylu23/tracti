@@ -302,6 +302,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX meter_plan_history ON meter_readings(provider, account_id, observed_at, source)
         WHERE plan IS NOT NULL AND account_id IS NOT NULL AND scope = '';
     "#,
+    // 10: old IDs are retained until stronger evidence is re-read or pulled.
+    // 0 legacy/absent, 1 sole login, 2 inherited session, 3 recorded owner.
+    r#"
+    ALTER TABLE sessions ADD COLUMN account_source INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE usage_events ADD COLUMN account_source INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// The schema version this build expects (`PRAGMA user_version`).
