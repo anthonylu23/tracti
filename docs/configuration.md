@@ -17,7 +17,7 @@ are an error, so a typo is reported rather than ignored.
 | `[privacy]` | `session_titles = false` stops title collection and hides stored titles from reads and sync exports | [privacy.md](privacy.md) |
 | `[[rules]]` | Map directories to projects (below) | |
 | `[accounts."<provider>:<id>"]` | `label`: a name for an account (ids from `tracti accounts`) | |
-| `[pricing]` | `file`: extra or overriding price tables, in the format of `pricing/*.toml` | |
+| `[pricing]` | Automatic model price updates and local overrides | [Pricing](#pricing) |
 | `[[peers]]` | `ssh` (and optionally `command`): machines to pull usage from | [multi-machine.md](multi-machine.md) |
 | `[meters]` | `claude`, `codex`, `antigravity`, `min_interval_secs`: plan-meter polling | [privacy.md](privacy.md#plan-usage-polling) |
 | `[serve]` | `listen`, `allow_logins`: how `tracti serve` listens and who may call | [multi-machine.md](multi-machine.md#tracti-serve) |
@@ -30,6 +30,26 @@ without a restart; `tracti serve` reads them once at start.
 
 The desktop app keeps its own preferences in `desktop.toml` beside
 `config.toml` (see [desktop.md](desktop.md#settings)).
+
+## Pricing
+
+```toml
+[pricing]
+auto_refresh = false
+# file = "~/.config/tracti/pricing.toml"
+```
+
+Automatic [models.dev requests](privacy.md#model-prices) are on by default.
+Use `auto_refresh = false` to keep the last downloaded prices and bundled
+fallbacks without checking for updates. `tracti pricing --refresh` still
+works. To skip checks for one command, pass `--no-poll`.
+
+The optional `file` uses the format of [the bundled tables](../pricing).
+Matching entries take precedence over downloaded and bundled prices.
+Clients sharing a database use the override table from the most recent
+writable open. Use the same configuration for each client.
+Restart running apps and the server after changing these settings.
+See [price coverage](usage.md#price-coverage) for how this affects past usage.
 
 ## `[[rules]]`: projects git can't resolve
 

@@ -1,5 +1,7 @@
 //! End-to-end: fake agent logs in a temp home → scan → API answers.
 
+mod catalog;
+
 use super::*;
 use std::io::Write;
 use tracti_model::api::RangeQuery;

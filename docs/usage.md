@@ -1,11 +1,11 @@
 # Using tracti
 
-Every read command first brings the data up to date: it scans new local log
-data (incremental and idempotent; `--no-scan` skips it), pulls new data
-from the configured peers (`--no-pull` skips it, see
-[multi-machine.md](multi-machine.md)) and polls the plan-usage endpoints if
-the last reading is more than 5 minutes old (`--no-poll` skips it, see
-[privacy.md](privacy.md)). Every command takes `--json`, which prints the
+Usage reads scan new local log data (`--no-scan` skips it), pull new data
+from [configured peers](multi-machine.md) (`--no-pull` skips it), and
+refresh prices and plan meters when due. By default prices refresh daily
+and meter readings after five minutes. Pass `--no-poll` to skip both
+automatic checks (see [privacy.md](privacy.md)).
+Every command takes `--json`, which prints the
 API response unchanged (`tracti schema` prints its JSON Schemas).
 
 For Codex, the next scan picks up both plain `.jsonl` and compressed
@@ -45,7 +45,9 @@ tracti compute                                # each machine's CPU, memory, GPUs
 tracti compute --history                      # … with the last hour as sparklines
 tracti status                                 # machines, peers (last pull, errors), plan-meter polling
 tracti tui                                    # the terminal UI (docs/tui.md)
-tracti pricing                                # price tables in use
+tracti pricing                                # effective rates, sources and last update
+tracti pricing --refresh                      # fetch all three local price tables now
+tracti pricing --no-poll --json               # inspect prices offline
 tracti schema                                 # JSON Schemas of the API types
 tracti skill install                          # teach your agents to use tracti (docs/agents.md)
 ```
@@ -56,6 +58,39 @@ filters by a node id and can be repeated.
 
 Most reads take `--since 30m|24h|7d|2w|today|all` (default `7d`), or
 `--from YYYY-MM-DD [--to YYYY-MM-DD]` (local dates, `--to` exclusive).
+
+## Price coverage
+
+`tracti pricing` lists API-equivalent rates in USD per million tokens.
+`CACHE READ` is the price of a cache hit. For a long prompt, the higher
+tier applies to the whole request once the prompt, including cache hits
+and writes, exceeds the listed threshold. Antigravity reports no Gemini
+cache writes, so a missing write price there has no effect.
+
+Local usage reads, `tracti pricing`, the TUI, desktop and server check
+[models.dev](privacy.md#model-prices) for new prices once a day per
+provider. An unavailable provider is retried after 15 minutes. Tracti
+keeps the last usable rate for a missing or incomplete model, with the
+bundled tables available even on the first offline run. A matching entry
+in your [pricing file](configuration.md#pricing) takes priority.
+When rates change, **all stored usage is recalculated at current rates**.
+Past totals can change. A subscription bill can differ from this estimate.
+
+`tracti pricing --json` shows each provider's `feed.last_success` and
+`feed.error`, each model's `source` and `last_seen`, and the full
+`long_context` rates where applicable. A partial update lists the older
+quotes it kept in `feed.retained_models`. If a provider permanently removes
+a rate, you can supply a verified replacement in your pricing file.
+
+Use `tracti pricing --refresh` to
+retry immediately, even with automatic refreshes disabled. It requires
+a local database and cannot be combined with `--no-poll` or `--remote`.
+With `--remote`, `tracti pricing` reads the server's effective prices.
+
+To check historical coverage, run
+`tracti usage --since all -b provider,model --json`. Each row reports
+`unpriced_requests` for unknown models and `estimated_requests` when a
+missing cache rate required using the input price.
 
 ## Node ids
 

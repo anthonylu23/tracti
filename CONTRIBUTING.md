@@ -60,9 +60,10 @@ humans alike; read it before your first change. In short:
   and record what you found in
   [docs/dev/data-sources.md](docs/dev/data-sources.md). Test fixtures are
   synthetic: never commit real transcript content, account ids or emails.
-- **Prices** live in `pricing/*.toml`, each change with its source and
-  date. Never invent a rate: omit an unpublished one and let it fall back
-  with the `estimated` flag.
+- **Prices** refresh from models.dev. [Regenerate and review the offline
+  snapshot](docs/dev/architecture.md#pricing) in `pricing/*.toml` with its
+  source and date. Omit unpublished rates so the fallback carries the
+  `estimated` flag.
 - **Migrations are append-only**: a schema change is a new entry in
   `MIGRATIONS` (`crates/tracti-store/src/schema.rs`); never edit an applied
   one.

@@ -670,6 +670,9 @@ impl TractiApi for Fake {
         ])
     }
 
+    fn pricing(&self) -> ApiResult<Vec<tracti_model::PricingTable>> {
+        Ok(Vec::new())
+    }
     fn status(&self) -> ApiResult<Status> {
         let m = |name: &str, os: Option<&str>, push: Option<Duration>| Machine {
             name: name.into(),

@@ -54,6 +54,7 @@ pub struct Engine {
     store: Store,
     config: Config,
     pricing: PriceBook,
+    active_pricing: std::cell::RefCell<Option<(String, std::sync::Arc<PriceBook>)>>,
     roots: Roots,
     resolver: Resolver,
     machine: String,
@@ -139,6 +140,7 @@ impl Parts {
             store,
             config: self.config,
             pricing: self.pricing,
+            active_pricing: Default::default(),
             roots: self.roots,
             resolver: self.resolver.with_machine(&machine),
             machine,
@@ -227,10 +229,6 @@ impl Engine {
         &self.db_path
     }
 
-    pub fn pricing(&self) -> &PriceBook {
-        &self.pricing
-    }
-
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -285,10 +283,7 @@ impl Engine {
                 })?;
             }
         }
-        let fp = self.pricing_fingerprint();
-        if self.store.meta_get(PRICING_FP_KEY)?.as_deref() != Some(fp.as_str()) {
-            self.reprice()?;
-        }
+        self.reconcile_prices()?;
         let rules_fp = format!(
             "v{RESOLVER_VERSION}:{:?}",
             self.config
@@ -304,21 +299,9 @@ impl Engine {
         Ok(())
     }
 
-    // v2 repairs rows previously priced by taking maxima of fragment costs.
-    fn pricing_fingerprint(&self) -> String {
-        format!("v2:{}", self.pricing.fingerprint())
-    }
-
     /// Recompute every stored event's cost from the current price book.
     pub fn reprice(&mut self) -> Result<usize> {
-        let pricing = &self.pricing;
-        let fp = self.pricing_fingerprint();
-        self.store.tx(|tx| {
-            let count =
-                tx.reprice(|provider, model, tokens| pricing.cost(provider, model, tokens))?;
-            tx.meta_set(PRICING_FP_KEY, &fp)?;
-            Ok(count)
-        })
+        self.reprice_active()
     }
 
     /// Re-run project resolution for every known working directory.

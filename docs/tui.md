@@ -12,6 +12,9 @@ Machines, Explore, Efficiency and Compute Usage. `r` cycles the range,
 `R` syncs now (rescans local logs, pulls peers, polls meters), `?` lists
 every key and `q` quits.
 
+The local TUI [refreshes model prices](usage.md#price-coverage) daily
+in the background. Remote views use the server's prices.
+
 The TUI checks GitHub for a newer stable release at launch, every six
 hours and after sleep. If the header
 shows `U update`, press `U` to see details. On a [supported CLI

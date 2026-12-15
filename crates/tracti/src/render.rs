@@ -6,7 +6,7 @@ use chrono::Utc;
 use comfy_table::presets::NOTHING;
 use comfy_table::{Cell, CellAlignment, Table};
 use std::collections::HashMap;
-use tracti_engine::{PriceBook, ScanReport};
+use tracti_engine::ScanReport;
 use tracti_model::{
     Account, Confidence, DataSource, Dim, Machine, MeterWindow, PlanShare, ProjectSummary, Session,
     Status, TractiApi, TreeNode, TreeNodeKind, UnresolvedDir, UsageTable,
@@ -739,32 +739,8 @@ pub fn meters(meters: &[MeterWindow]) {
     }
 }
 
-pub fn pricing(book: &PriceBook, json: bool) -> Result<()> {
-    if json {
-        let v: Vec<serde_json::Value> = book
-            .files()
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "provider": f.meta.provider,
-                    "as_of": f.meta.as_of,
-                    "source": f.meta.source,
-                    "priced_from": f.meta.priced_from,
-                    "models": f.models.iter().map(|m| serde_json::json!({
-                        "match": m.patterns,
-                        "input": m.rates.input,
-                        "cache_write_short": m.rates.cache_write_short,
-                        "cache_write_long": m.rates.cache_write_long,
-                        "cache_read": m.rates.cache_read,
-                        "output": m.rates.output,
-                        "long_context_above": m.long_context.as_ref().map(|l| l.above_prompt_tokens),
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(());
-    }
+pub fn pricing(tables: &[tracti_model::PricingTable]) {
+    use tracti_model::PriceSource;
     let mut tab = table(&[
         "provider",
         "models",
@@ -773,46 +749,75 @@ pub fn pricing(book: &PriceBook, json: bool) -> Result<()> {
         "cache read",
         "output",
         "long context",
+        "source",
     ]);
-    for f in book.files() {
-        for m in &f.models {
-            let r = &m.rates;
+    for file in tables {
+        for model in &file.models {
+            let rates = &model.rates;
+            let source = match model.source {
+                PriceSource::Bundled => "bundled",
+                PriceSource::Override => "override",
+                PriceSource::ModelsDev
+                    if model.last_seen != file.feed.as_ref().and_then(|f| f.last_success) =>
+                {
+                    "retained"
+                }
+                PriceSource::ModelsDev => "models.dev",
+            };
             tab.add_row(vec![
-                f.meta.provider.to_string(),
-                m.patterns.join(", "),
-                format!("${}", r.input),
+                file.provider.to_string(),
+                model.patterns.join(", "),
+                format!("${}", rates.input),
                 format!(
                     "{} / {}",
-                    rate(r.cache_write_short),
-                    rate(r.cache_write_long)
+                    rate(rates.cache_write_short),
+                    rate(rates.cache_write_long)
                 ),
-                rate(r.cache_read),
-                format!("${}", r.output),
-                m.long_context
-                    .as_ref()
-                    .map(|l| format!("> {} tokens", fmt::tokens(l.above_prompt_tokens)))
+                rate(rates.cache_read),
+                format!("${}", rates.output),
+                model
+                    .long_context_above
+                    .map(|n| format!("> {} tokens", fmt::tokens(n)))
                     .unwrap_or_default(),
+                source.to_owned(),
             ]);
         }
     }
     println!("{tab}");
-    for f in book
-        .files()
-        .iter()
-        .filter(|f| !f.meta.priced_from.is_empty())
-    {
-        let from: Vec<String> = f.meta.priced_from.iter().map(|p| p.to_string()).collect();
-        println!(
-            "{}: other models priced from the {} tables (a trailing effort level such as -high is ignored).",
-            f.meta.provider,
-            from.join(", ")
-        );
+    for file in tables {
+        if let Some(feed) = &file.feed {
+            let success = feed
+                .last_success
+                .map_or_else(|| "never".into(), |t| t.to_rfc3339());
+            let mut status = format!("{} models.dev last success {success}", file.provider);
+            if let Some(error) = &feed.error {
+                status.push_str(&format!(" (last attempt failed, {error})"));
+            }
+            if !feed.retained_models.is_empty() {
+                status.push_str(&format!(
+                    ", {} retained from earlier refreshes",
+                    feed.retained_models.len()
+                ));
+            }
+            if !feed.auto_refresh {
+                status.push_str(" (automatic refresh off)");
+            }
+            if let Some(date) = &file.as_of {
+                status.push_str(&format!(", bundled {date}"));
+            }
+            println!("{status}");
+        }
+        if !file.priced_from.is_empty() {
+            let from: Vec<String> = file.priced_from.iter().map(|p| p.to_string()).collect();
+            println!(
+                "{} also uses the {} tables for third-party models.",
+                file.provider,
+                from.join(", ")
+            );
+        }
     }
-    println!("~ not published: metered at the input rate and flagged as estimated.");
-    println!(
-        "USD per 1M tokens. Tables: pricing/*.toml (compiled in); override with [pricing] file = … in the config."
-    );
-    Ok(())
+    println!("USD per 1M tokens. ~ means unpublished and estimated at the input rate.");
+    println!("Use `tracti pricing --json` for full tier rates and individual refresh times.");
 }
 
 fn rate(r: Option<f64>) -> String {
@@ -824,6 +829,7 @@ pub fn schemas() -> serde_json::Value {
     use schemars::schema_for;
     serde_json::json!({
         "NodeId": schema_for!(tracti_model::NodeId),
+        "PricingTable": schema_for!(tracti_model::PricingTable),
         "UsageQuery": schema_for!(tracti_model::UsageQuery),
         "UsageTable": schema_for!(tracti_model::UsageTable),
         "SessionQuery": schema_for!(tracti_model::SessionQuery),

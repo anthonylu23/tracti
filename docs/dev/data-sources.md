@@ -108,6 +108,31 @@ Account and plan: `~/.codex/auth.json` → `tokens.account_id` (equals
 `https://api.openai.com/auth.chatgpt_plan_type` (e.g. `plus`). The JWT
 payload is decoded without verification, only for the label.
 
+## Model prices
+
+Checked 2026-12-12 against the [models.dev v2 schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts)
+and the public [Anthropic](https://models.dev/experimental/v2.0/providers/anthropic.json),
+[OpenAI](https://models.dev/experimental/v2.0/providers/openai.json) and
+[Google](https://models.dev/experimental/v2.0/providers/google.json)
+provider documents. The endpoint is experimental. A change in format can
+leave Tracti using its previously accepted prices.
+
+- Check the provider ID, model key and model ID. Read `type = "chat"`
+  and standard `cost.text` prices only. `input.price`, `input.cache.read`
+  and `output.price` are USD per million tokens. No regional, priority or
+  batch multipliers apply to the standard estimate.
+- `input.cache.write` can be a flat price or a map by retention time.
+  Map Anthropic's `5m` and `1h` and OpenAI's `30m` and `12h` to short
+  and long writes respectively. A single flat price supplies the short
+  rate only. Google cache storage is a time-based fee and is excluded.
+  `cost.web_search.price` is USD per thousand searches.
+- A `when.context.gt` override applies strictly above the stated prompt
+  size. Observed breakpoints include 100,000 for Haiku 5.5, 272,000
+  for GPT-6.3 Astra and 200,000 for Gemini 3.1 Pro Preview. Google also publishes
+  future `when.date.gte` changes for non-batch requests. Use the latest
+  applicable date as of the refresh in UTC. See [pricing](architecture.md#pricing) for how
+  updates, fallback prices and user overrides interact.
+
 ## Plan-usage endpoints (polled)
 
 Both providers expose the numbers behind their own usage displays at

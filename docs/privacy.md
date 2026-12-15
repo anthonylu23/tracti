@@ -2,8 +2,8 @@
 
 `tracti` reads the logs your agents already write, and keeps only the
 metadata needed to count and attribute usage. Usage data stays on your
-machines. The apps can also check GitHub for updates and poll providers
-for plan usage.
+machines. The apps can also check GitHub for updates, download model
+prices from models.dev and poll providers for plan usage.
 
 ## What is stored
 
@@ -58,7 +58,25 @@ Auto-update defaults to off and is stored locally in `desktop.toml`.
 
 Set `TRACTI_NO_UPDATE_CHECK=1` to disable release checks and downloads,
 including manual checks. Passing `--no-poll` also disables automatic
-plan-usage polls.
+model-price and plan-usage polls.
+
+## Model prices
+
+Local usage reads and `tracti pricing` can fetch the public Anthropic,
+OpenAI and Google catalogs from
+`https://models.dev/experimental/v2.0/providers/{anthropic,openai,google}.json`.
+The TUI, desktop app and server check in the background. Each provider
+is due once a day, or after 15 minutes following a failure. The requests
+are independent of which providers or models you use. The service sees
+your IP address and a `tracti` user agent. No account, model selection,
+credentials or usage data are sent. The local database keeps parsed
+price tables including active overrides, refresh timestamps and error
+codes. Peer exports exclude the catalog.
+
+Set [`pricing.auto_refresh = false`](configuration.md#pricing) to disable
+automatic requests or pass `--no-poll` for one run. `tracti pricing --refresh`
+explicitly requests an update. Remote clients read the server's prices.
+Hooks and sync exports never fetch prices.
 
 ## Plan-usage polling
 

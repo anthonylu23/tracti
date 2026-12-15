@@ -16,6 +16,7 @@
 //! label = "personal"
 //!
 //! [pricing]
+//! auto_refresh = true                 # check models.dev daily
 //! file = "~/.config/tracti/pricing.toml"   # optional overrides, same format as pricing/*.toml
 //!
 //! [[peers]]                     # machines to pull usage from, over SSH
@@ -149,10 +150,21 @@ pub struct AccountConfig {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
     pub file: Option<String>,
+    #[serde(default = "yes")]
+    pub auto_refresh: bool,
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            file: None,
+            auto_refresh: true,
+        }
+    }
 }
 
 impl Config {

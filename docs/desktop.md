@@ -43,8 +43,9 @@ scripts/bundle-mac.sh --install             # from the repo root, on macOS: trac
 ```
 
 Locally the app does what `tracti tui` does: it reads this machine's
-database, scans the logs before each refresh, and pulls peers and polls
-plan meters in the background. With `--remote HOST` it reads another
+database, scans the logs before each refresh, and pulls peers, polls
+plan meters and [refreshes prices](usage.md#price-coverage) in the
+background. With `--remote HOST` it reads another
 machine's [`tracti serve`](multi-machine.md#tracti-serve) instead (a bare
 host means `http://HOST:7878`).
 

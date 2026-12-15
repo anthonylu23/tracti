@@ -131,7 +131,6 @@ impl Engine {
             "session account sources do not match the sessions in this batch"
         );
         let now = Utc::now();
-        let pricing = &self.pricing;
         let labels: Vec<Option<String>> = batch
             .accounts
             .iter()
@@ -140,7 +139,8 @@ impl Engine {
         let strip_titles = !self.config.privacy.session_titles;
         let resolver = &self.resolver;
         let info = &batch.machine;
-        self.store.tx(|tx| {
+        self.store.tx_shared(|tx| {
+            let pricing = self.current_prices()?;
             tx.touch_machine(machine, &info.hostname, now)?;
             tx.set_machine_info(machine, &info.os, &info.version, Some(now))?;
             // Not counted in the rows returned: a resource sample comes

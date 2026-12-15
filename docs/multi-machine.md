@@ -78,6 +78,11 @@ re-pulling never double counts. `tracti pull` pulls now and reports per
 peer; `--no-pull` on any read skips pulling and shows what was pulled
 last.
 
+Each database has its own [price catalog](usage.md#price-coverage).
+Two machines with different refresh times or local overrides can show
+different costs for the same token counts. Use `tracti --remote HOST pricing`
+to inspect the server's rates. A remote read never forces a price refresh.
+
 A peer that is asleep or offline keeps the data last pulled from it;
 `tracti` says so on stderr and retries it after two minutes (`tracti pull`
 retries at once). Any machine can be the one you look from, or several

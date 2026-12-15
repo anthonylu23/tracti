@@ -13,6 +13,10 @@ by machine, project/repository, session, subagent, model and account. Usage
 is priced at list API rates (cache reads and writes priced separately) to
 give an **API-equivalent cost** that is comparable across providers, next to
 the **plan windows** (5-hour / weekly) that actually limit you.
+Tracti refreshes list prices daily from [models.dev](https://models.dev)
+and keeps an offline copy. Run `tracti pricing` to see input, cache-hit,
+cache-write and output rates, their sources and the last successful update.
+[Check coverage by model or configure refreshes](docs/usage.md#price-coverage).
 
 Every machine tracks its own usage. Any machine can show all of them by
 pulling the others' data over SSH when you look; Tailscale is optional.

@@ -15,15 +15,17 @@ installed `tracti` version.
   which change allocations on every machine, and `tracti peers add` and
   `tracti peers rm`, which edit the config's machines. Ask the user before
   running them, and say exactly what you will set.
-- Reads bring data up to date first (scan local logs, pull other machines,
-  poll plan meters when stale); that can take a few seconds. Add
+- Usage reads scan local logs, pull other machines and refresh stale plan
+  meters and model prices. This can take a few seconds. Add
   `--no-pull` (or `--no-scan`, `--no-poll`) when the answer may be a
   little stale.
 - Do not run `tracti tui`, `tracti serve`, `tracti pull` in a loop, `tracti hooks …`,
   `tracti skill install|uninstall` or `tracti sync …`: they are interactive,
   long-running or change the user's setup.
 - Costs are API-equivalent list prices, not what a subscription bills.
-  Say "API-equivalent" when you quote them.
+  Say "API-equivalent" when you quote them. Price changes apply to past
+  usage too. Check `unpriced_requests` and `estimated_requests` in
+  `tracti usage --since all -b provider,model --json` for coverage.
 
 ## Time ranges
 
@@ -74,7 +76,8 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Remove an allocation (ask first) | `tracti alloc rm <node> weekly` |
 | Is the data fresh? Which machines report? | `tracti status`, `tracti machines` |
 | Which machine is free / busy? CPU, memory, GPU, temperatures, disk | `tracti compute [--machine NAME] [--history]` (peers as of their last pull: check `seen`) |
-| Prices in use | `tracti pricing` |
+| Rates, sources and refresh errors | `tracti pricing --json` (add `--no-poll` to inspect offline) |
+| Refresh local prices from models.dev now | `tracti pricing --refresh` (incompatible with `--remote` or `--no-poll`) |
 | Which machines could this one pull from? Why can't it pull one? | `tracti peers` (tailnet nodes and `~/.ssh/config` hosts, each tried over SSH; a few seconds) or `tracti peers probe HOST` |
 | Add or remove a machine (ask first) | `tracti peers add HOST` (refuses one that does not check out) / `tracti peers rm HOST` |
 

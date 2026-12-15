@@ -30,7 +30,7 @@ pub struct Cli {
     /// Do not pull from peers before answering (show what was pulled last).
     #[arg(long, global = true)]
     pub no_pull: bool,
-    /// Skip plan-usage polls and the TUI's release checks.
+    /// Skip price and plan-usage polls and the TUI's release checks.
     #[arg(long, global = true)]
     pub no_poll: bool,
     /// Machine name to record usage under (default: config, else the Tailscale name, else hostname).
@@ -223,8 +223,12 @@ pub enum Command {
     },
     /// Check a node and its ancestors against their allocations.
     Check { node: NodeId },
-    /// Price tables in use.
-    Pricing,
+    /// API-equivalent rates, sources and last successful price checks.
+    Pricing {
+        /// Refresh local prices from models.dev now, even if fresh.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Recompute costs of stored usage from the current price tables.
     Reprice,
     /// Re-run project resolution (after editing rules).
@@ -391,6 +395,10 @@ impl Backend {
 /// brought up to date first (unless `fresh` is false): scan the local logs
 /// and pull from the peers.
 fn connect(cli: &Cli, fresh: bool) -> Result<Backend> {
+    let force_prices = matches!(cli.command, Command::Pricing { refresh: true });
+    if force_prices && (cli.no_poll || cli.remote.is_some()) {
+        bail!("pricing --refresh cannot be combined with --no-poll or --remote");
+    }
     if let Some(url) = &cli.remote {
         if refresh_meters(cli) {
             bail!("--refresh polls from this machine; it cannot be combined with --remote");
@@ -403,6 +411,12 @@ fn connect(cli: &Cli, fresh: bool) -> Result<Backend> {
     let sampler = matches!(cli.command, Command::Compute { .. })
         .then(|| std::thread::spawn(|| tracti_collect::system::Sampler::new().sample()));
     let mut engine = open(cli)?;
+    if !cli.no_poll && (fresh || matches!(cli.command, Command::Pricing { .. })) {
+        let report = engine.poll_pricing(force_prices)?;
+        for (provider, code) in report.errors {
+            eprintln!("tracti: {provider} prices {code}, keeping previous prices");
+        }
+    }
     if fresh {
         auto_scan(cli, &mut engine)?;
         auto_pull(cli, &mut engine)?;
@@ -509,7 +523,6 @@ pub fn run(cli: Cli) -> Result<()> {
             render::scan_report(&report, engine.db_path());
             Ok(())
         }
-        Command::Pricing => render::pricing(open(&cli)?.pricing(), cli.json),
         Command::Reprice => {
             let n = open(&cli)?.reprice()?;
             println!("repriced {n} requests");
@@ -556,7 +569,11 @@ pub fn run(cli: Cli) -> Result<()> {
         _ => {
             let fresh = !matches!(
                 cli.command,
-                Command::Machines | Command::Status | Command::Alloc { .. } | Command::Peers { .. }
+                Command::Machines
+                    | Command::Status
+                    | Command::Pricing { .. }
+                    | Command::Alloc { .. }
+                    | Command::Peers { .. }
             );
             let backend = connect(&cli, fresh)?;
             read(&cli, backend.api())?;
@@ -654,6 +671,13 @@ fn peers(
 fn read(cli: &Cli, engine: &dyn TractiApi) -> Result<()> {
     let api = api_err;
     match &cli.command {
+        Command::Pricing { .. } => {
+            let tables = engine.pricing().map_err(api)?;
+            if cli.json {
+                return print_json(&tables);
+            }
+            render::pricing(&tables);
+        }
         Command::Status => {
             let st = engine.status().map_err(api)?;
             if cli.json {

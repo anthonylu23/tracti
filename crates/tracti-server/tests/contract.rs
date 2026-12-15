@@ -360,6 +360,7 @@ fn every_method_over_http_matches_the_engine() {
         same("unresolved", direct.unresolved(&r), api.unresolved(&r));
     }
     same("meters", direct.meters(), api.meters());
+    same("pricing", direct.pricing(), api.pricing());
     for q in [
         tracti_model::SystemQuery::default(),
         tracti_model::SystemQuery {

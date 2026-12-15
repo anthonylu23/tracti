@@ -119,6 +119,7 @@ pub fn router(state: ServerState) -> Router {
         .route(routes::PROJECTS, get(projects))
         .route(routes::UNRESOLVED, get(unresolved))
         .route(routes::METERS, get(meters))
+        .route(routes::PRICING, get(pricing))
         .route(routes::STATUS, get(status))
         .route(routes::METER_HISTORY, get(meter_history))
         .route(routes::FORECAST, get(forecast))
@@ -388,6 +389,10 @@ async fn unresolved(
 
 async fn meters(State(s): State<ServerState>) -> Result<impl IntoResponse, Failure> {
     s.call(|e| e.meters()).await
+}
+
+async fn pricing(State(s): State<ServerState>) -> Result<impl IntoResponse, Failure> {
+    s.call(|e| e.pricing()).await
 }
 
 async fn status(State(s): State<ServerState>) -> Result<impl IntoResponse, Failure> {

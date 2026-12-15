@@ -1,8 +1,6 @@
-//! The background loop of an interactive client (the TUI, the desktop
-//! app): pull every peer, then poll the plan meters when they are due, on
-//! a thread of its own with its own database connection, so a slow or
-//! sleeping peer never holds up the screen. Between passes it samples this
-//! machine's resources every few seconds.
+//! The TUI and desktop app refresh prices, pull peers and poll plan meters
+//! on a background thread with its own database connection. Between passes
+//! it samples this machine's resources every few seconds.
 
 use crate::{PeerConfig, PullOptions, Ssh, pull};
 use std::path::PathBuf;
@@ -14,8 +12,8 @@ use tracti_collect::system::Sampler;
 use tracti_engine::Engine;
 use tracti_model::{UpdateEvent, UpdateKind};
 
-/// How often interactive clients pull from peers (and check whether the
-/// plan meters are due for a poll).
+/// How often interactive clients pull from peers and check for stale
+/// prices and plan meters.
 pub const PULL_EVERY: Duration = Duration::from_secs(30);
 
 /// How often this machine's resources are sampled (when `sample` is on).
@@ -62,8 +60,8 @@ pub struct Background {
     pub peers: PeerSource,
     /// Pull `peers` (nothing to do without any).
     pub pull: bool,
-    /// Poll plan meters, at most every `[meters] min_interval_secs` and
-    /// only when no machine has a fresh reading.
+    /// Refresh prices daily. Poll plan meters at most every
+    /// `[meters] min_interval_secs` when no machine has a fresh reading.
     pub poll: bool,
     pub every: Duration,
     /// Sample this machine's resources every [`SAMPLE_EVERY`]. Samples
@@ -107,6 +105,25 @@ impl Background {
                 loop {
                     sample(&mut engine);
                     started.fetch_add(1, Ordering::SeqCst);
+                    if self.poll {
+                        match engine.poll_pricing(false) {
+                            Ok(report) if report.repriced > 0 => {
+                                if tx
+                                    .send(UpdateEvent {
+                                        kind: UpdateKind::Scan,
+                                        machine: engine.machine().to_string(),
+                                        rows: report.repriced,
+                                        at: chrono::Utc::now(),
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(e) => tracing::warn!("price poll failed: {e:#}"),
+                            _ => {}
+                        }
+                    }
                     let peers = if self.pull {
                         self.peers.current(&mut last_peers)
                     } else {

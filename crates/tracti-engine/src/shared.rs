@@ -58,6 +58,9 @@ impl TractiApi for SharedEngine {
     fn meters(&self) -> ApiResult<Vec<MeterWindow>> {
         self.lock().meters()
     }
+    fn pricing(&self) -> ApiResult<Vec<tracti_model::PricingTable>> {
+        self.lock().pricing()
+    }
     fn status(&self) -> ApiResult<Status> {
         self.lock().status()
     }

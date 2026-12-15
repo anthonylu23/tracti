@@ -144,16 +144,26 @@ impl Engine {
             group_by: dims,
             ..q.clone()
         };
-        let tiers = thresholds(&self.pricing);
+        // Keep prices and stored costs in the same read snapshot even if
+        // another connection publishes a new catalog during this query.
+        let snapshot = self
+            .store
+            .conn()
+            .unchecked_transaction()
+            .map_err(ApiError::internal)?;
+        let pricing = self.current_prices().map_err(ApiError::internal)?;
+        let tiers = thresholds(&pricing);
         let groups = self
             .store
             .efficiency_groups(&query, &tiers)
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
 
+        snapshot.commit().map_err(ApiError::internal)?;
+
         let mut rows: BTreeMap<Vec<String>, Acc> = BTreeMap::new();
         let mut total = Acc::default();
         for g in &groups {
-            let saved = rates_for(&self.pricing, g.provider, &g.model, g.tier, &tiers)
+            let saved = rates_for(&pricing, g.provider, &g.model, g.tier, &tiers)
                 .map_or(0.0, |r| savings(r, &g.tokens));
             rows.entry(g.key.clone()).or_default().add(g, saved);
             total.add(g, saved);

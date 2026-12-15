@@ -6,7 +6,7 @@
 //! - serves the read API (`GET /v1/usage`, `/v1/tree`, …; paths in
 //!   [`tracti_model::api::routes`]);
 //! - keeps its store fresh: scans this machine's logs when they change and
-//!   pulls its `[[peers]]` and polls the plan meters periodically;
+//!   refreshes prices, pulls its `[[peers]]` and polls plan meters periodically;
 //! - streams changes over server-sent events (`GET /v1/events`).
 //!
 //! It listens on this machine's tailnet addresses and 127.0.0.1. Callers
@@ -44,8 +44,8 @@ pub struct ServeOptions {
     /// Peers to pull from, and how often.
     pub peers: Vec<PeerConfig>,
     pub pull_interval: Duration,
-    /// Poll the providers' plan-usage endpoints after each pull (at most
-    /// every `[meters] min_interval_secs`).
+    /// Refresh prices daily. Poll plan usage after each pull, at most
+    /// every `[meters] min_interval_secs`.
     pub poll_meters: bool,
 }
 
@@ -182,9 +182,9 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
 
 /// Pull from every peer now and then every `interval`, until shutdown;
 /// publishes an [`UpdateKind::Pull`] event per peer that delivered rows.
-/// With `poll_meters`, polls the plan meters after each pull (they are
-/// skipped while fresh) and publishes an [`UpdateKind::Scan`] event when
-/// readings were stored.
+/// With `poll_meters`, refreshes stale prices before pulling and polls
+/// stale meters afterwards. Publishes an [`UpdateKind::Scan`] event for
+/// repriced rows or new meter readings.
 pub async fn pull_peers(
     state: ServerState,
     engine: Engine,
@@ -199,6 +199,7 @@ pub async fn pull_peers(
         let Some(mut e) = engine.take() else { break };
         let p = peers.clone();
         let done = tokio::task::spawn_blocking(move || {
+            let prices = poll_meters.then(|| e.poll_pricing(false));
             let r = if p.is_empty() {
                 Ok(Vec::new())
             } else {
@@ -210,10 +211,20 @@ pub async fn pull_peers(
                 )
             };
             let polled = poll_meters.then(|| e.poll_meters(false));
-            (e, r, polled)
+            (e, r, polled, prices)
         });
         match done.await {
-            Ok((e, r, polled)) => {
+            Ok((e, r, polled, prices)) => {
+                match prices {
+                    Some(Ok(report)) if report.repriced > 0 => state.publish(UpdateEvent {
+                        kind: UpdateKind::Scan,
+                        machine: e.machine().to_string(),
+                        rows: report.repriced,
+                        at: Utc::now(),
+                    }),
+                    Some(Err(err)) => tracing::warn!("price poll failed: {err:#}"),
+                    _ => {}
+                }
                 match polled {
                     Some(Ok(report)) => {
                         for (account, code) in &report.errors {

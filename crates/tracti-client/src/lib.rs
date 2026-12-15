@@ -318,6 +318,9 @@ impl TractiApi for HttpClient {
     fn meters(&self) -> ApiResult<Vec<MeterWindow>> {
         self.get(routes::METERS)
     }
+    fn pricing(&self) -> ApiResult<Vec<tracti_model::PricingTable>> {
+        self.get(routes::PRICING)
+    }
     fn status(&self) -> ApiResult<Status> {
         self.get(routes::STATUS)
     }

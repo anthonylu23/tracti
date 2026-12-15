@@ -1,9 +1,10 @@
 //! API list prices and per-request cost.
 //!
 //! Price tables live in `pricing/*.toml` at the repository root and are
-//! compiled in; a user file (`[pricing] file = …` in the config) can add or
-//! override models. Cost is computed per request because long-context tiers
-//! depend on each request's prompt size.
+//! compiled in. Verified models.dev entries overlay that snapshot. A user
+//! file (`[pricing] file = …` in the config) takes precedence over both.
+//! Cost is computed per request because long-context tiers depend on each
+//! request's prompt size.
 //!
 //! A model id may carry a reasoning-effort suffix (Antigravity's
 //! `claude-opus-5-5-high`); it is ignored when the id itself has no price.
@@ -14,8 +15,14 @@
 //! tokens are then charged at the standard input rate and the cost is marked
 //! `estimated`, so interfaces can flag it.
 
+mod catalog;
+mod models_dev;
+
+pub use catalog::PricePollReport;
+pub use tracti_model::{LongContext, PriceRates as Rates};
+
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracti_model::{Cost, Provider, TokenCounts};
 
 const BUILTIN: &[(&str, &str)] = &[
@@ -27,36 +34,17 @@ const BUILTIN: &[(&str, &str)] = &[
     ("google.toml", include_str!("../../../pricing/google.toml")),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-pub struct Rates {
-    pub input: f64,
-    /// `None`: not published; the input rate is used and the cost is estimated.
-    #[serde(default)]
-    pub cache_write_short: Option<f64>,
-    #[serde(default)]
-    pub cache_write_long: Option<f64>,
-    #[serde(default)]
-    pub cache_read: Option<f64>,
-    pub output: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct LongContext {
-    pub above_prompt_tokens: u64,
-    #[serde(flatten)]
-    pub rates: Rates,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPrice {
     #[serde(rename = "match")]
     pub patterns: Vec<String>,
     #[serde(flatten)]
     pub rates: Rates,
     pub long_context: Option<LongContext>,
+    pub web_search_per_1k: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub provider: Provider,
     pub as_of: Option<String>,
@@ -69,7 +57,7 @@ pub struct Meta {
     pub priced_from: Vec<Provider>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceFile {
     pub meta: Meta,
     #[serde(default, rename = "model")]
@@ -80,33 +68,71 @@ pub struct PriceFile {
 pub struct PriceBook {
     /// Later files win (user overrides are appended last and searched first).
     files: Vec<PriceFile>,
-    fingerprint: u64,
 }
 
 impl PriceBook {
     pub fn builtin() -> PriceBook {
-        let mut book = PriceBook::default();
-        for (name, text) in BUILTIN {
-            book.add_toml(text)
-                .unwrap_or_else(|e| panic!("built-in pricing/{name} is invalid: {e:#}"));
-        }
-        book
+        Self::snapshot().clone()
+    }
+
+    fn snapshot() -> &'static PriceBook {
+        static SNAPSHOT: std::sync::OnceLock<PriceBook> = std::sync::OnceLock::new();
+        SNAPSHOT.get_or_init(|| {
+            let mut book = PriceBook::default();
+            for (name, text) in BUILTIN {
+                book.add_toml(text)
+                    .unwrap_or_else(|e| panic!("built-in pricing/{name} is invalid: {e:#}"));
+            }
+            book
+        })
     }
 
     pub fn add_toml(&mut self, text: &str) -> Result<()> {
         let file: PriceFile = toml::from_str(text).context("parsing pricing table")?;
-        self.fingerprint = fnv1a(self.fingerprint ^ fnv1a(0, text.as_bytes()), b"|");
         self.files.push(file);
         Ok(())
     }
 
-    /// Changes whenever any price table changes; stored to trigger repricing.
+    /// Hash the rates and matching rules, never poll times, errors or comments.
+    /// Splitting a row of identical aliases into individual prices is a no-op.
     pub fn fingerprint(&self) -> String {
-        format!("{:016x}", self.fingerprint)
+        let mut hash = 0;
+        for file in &self.files {
+            let mut entries = Vec::new();
+            for model in &file.models {
+                for pattern in self.active_patterns(file.meta.provider, model) {
+                    entries.push((
+                        pattern,
+                        &model.rates,
+                        &model.long_context,
+                        model
+                            .web_search_per_1k
+                            .unwrap_or(file.meta.web_search_per_1k),
+                    ));
+                }
+            }
+            entries.sort_by_key(|e| e.0);
+            let bytes = serde_json::to_vec(&(file.meta.provider, &file.meta.priced_from, entries))
+                .expect("price tables serialize");
+            hash = fnv1a(hash, &bytes);
+        }
+        format!("{hash:016x}")
     }
 
     pub fn files(&self) -> &[PriceFile] {
         &self.files
+    }
+
+    /// Hide overridden patterns from both the public view and the fingerprint.
+    fn active_patterns<'a>(
+        &'a self,
+        provider: Provider,
+        model: &'a ModelPrice,
+    ) -> impl Iterator<Item = &'a String> {
+        model.patterns.iter().filter(move |id| {
+            self.lookup_in(provider, id)
+                .is_some_and(|(_, active)| std::ptr::eq(model, active))
+        })
     }
 
     /// The price entry and provider metadata for a model: from the
@@ -128,27 +154,27 @@ impl PriceBook {
                 }
             }
         }
-        let ids = [Some(model), strip_effort_suffix(model)];
-        providers
-            .iter()
-            .find_map(|&p| ids.iter().flatten().find_map(|id| self.lookup_in(p, id)))
+        providers.iter().find_map(|&p| self.lookup_in(p, model))
     }
 
-    /// [`PriceBook::lookup`] in one provider's tables, for an exact id.
+    /// Search each file in priority order. A precise price for a base
+    /// model wins over a legacy prefix matching its effort suffix.
     fn lookup_in(&self, provider: Provider, model: &str) -> Option<(&Meta, &ModelPrice)> {
+        let effort_base = strip_effort_suffix(model);
         for file in self
             .files
             .iter()
             .rev()
             .filter(|f| f.meta.provider == provider)
         {
-            // Exact ids first, then prefixes (longest first).
-            if let Some(m) = file
-                .models
-                .iter()
-                .find(|m| m.patterns.iter().any(|p| p == model))
-            {
-                return Some((&file.meta, m));
+            for id in std::iter::once(model).chain(effort_base) {
+                if let Some(m) = file
+                    .models
+                    .iter()
+                    .find(|m| m.patterns.iter().any(|p| p == id))
+                {
+                    return Some((&file.meta, m));
+                }
             }
             let best = file
                 .models
@@ -192,7 +218,9 @@ impl PriceBook {
             cache_read,
             cache_write,
             output: per(t.output, rates.output),
-            other: t.web_search_requests as f64 * meta.web_search_per_1k / 1000.0,
+            other: t.web_search_requests as f64
+                * price.web_search_per_1k.unwrap_or(meta.web_search_per_1k)
+                / 1000.0,
             estimated,
         })
     }
@@ -235,6 +263,41 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn builtin_input_cache_hit_and_output_rates_cover_every_tier() {
+        for file in PriceBook::builtin().files() {
+            for model in &file.models {
+                let long = model.long_context.as_ref().map(|tier| &tier.rates);
+                for rates in std::iter::once(&model.rates).chain(long) {
+                    assert!(
+                        [Some(rates.input), rates.cache_read, Some(rates.output)]
+                            .into_iter()
+                            .all(|rate| rate.is_some_and(|r| r.is_finite() && r > 0.0)),
+                        "missing or invalid rate for {:?}: {rates:?}",
+                        model.patterns
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn astra_cache_hits_count_towards_the_long_context_threshold() {
+        let book = PriceBook::builtin();
+        for (input, hit_rate) in [(1_000, 0.40), (1_001, 0.80)] {
+            let tokens = TokenCounts {
+                input,
+                cache_read: 271_000,
+                ..Default::default()
+            };
+            let cost = book
+                .cost(Provider::Codex, "gpt-6.3-astra", &tokens)
+                .unwrap();
+            assert!(close(cost.cache_read, 0.271 * hit_rate));
+            assert!(!cost.estimated);
+        }
     }
 
     #[test]
@@ -287,6 +350,14 @@ mod tests {
                 .is_some()
         );
         assert!(book.lookup(Provider::Claude, "claude-sonnet-4-5").is_some());
+        let (_, sonnet) = book
+            .lookup(Provider::Claude, "claude-sonnet-4-20250514")
+            .unwrap();
+        assert_eq!(sonnet.rates.cache_read, Some(0.30));
+        let (_, hydrogen) = book
+            .lookup(Provider::Antigravity, "gemini-4-hydrogen-xhigh")
+            .unwrap();
+        assert_eq!(hydrogen.rates.cache_read, Some(0.075));
         assert!(
             book.lookup(Provider::Claude, "gpt-6.2-sol").is_none(),
             "provider-scoped"
@@ -323,6 +394,25 @@ mod tests {
             Some("claude-opus-5-5")
         );
         assert_eq!(strip_effort_suffix("gpt-6-luna"), None);
+    }
+
+    #[test]
+    fn exact_override_beats_a_bundled_prefix_for_effort_suffixed_ids() {
+        let mut book = PriceBook::builtin();
+        book.add_toml(
+            r#"[meta]
+provider = "claude"
+[[model]]
+match = ["claude-haiku-4-5"]
+input = 1.234
+output = 5.678
+"#,
+        )
+        .unwrap();
+        let (_, price) = book
+            .lookup(Provider::Antigravity, "claude-haiku-4-5-high")
+            .unwrap();
+        assert_eq!(price.rates.input, 1.234);
     }
 
     #[test]

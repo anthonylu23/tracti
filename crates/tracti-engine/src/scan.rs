@@ -175,7 +175,6 @@ impl Engine {
                 s.title = None;
             }
         }
-        let pricing = &self.pricing;
         let accounts: BTreeSet<(Provider, String)> = out
             .batch
             .events
@@ -200,7 +199,8 @@ impl Engine {
             ctx: out.ctx,
         };
         let batch = out.batch;
-        self.store.tx(|tx| {
+        self.store.tx_shared(|tx| {
+            let pricing = self.current_prices()?;
             tx.upsert_events(&batch.events, &machine, |p, model, t| {
                 pricing.cost(p, model, t)
             })?;

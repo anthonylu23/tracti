@@ -546,6 +546,9 @@ impl TractiApi for Engine {
         self.store.meters().map_err(internal)
     }
 
+    fn pricing(&self) -> ApiResult<Vec<tracti_model::PricingTable>> {
+        self.pricing_tables().map_err(ApiError::internal)
+    }
     fn status(&self) -> ApiResult<Status> {
         Ok(Status {
             source: self.source,

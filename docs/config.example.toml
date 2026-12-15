@@ -34,8 +34,11 @@ session_titles = true
 # [accounts."antigravity:g-0123456789abcdef"]
 # label = "gemini"
 
-# Extra or overriding price tables, same format as pricing/*.toml.
+# Prices refresh daily from models.dev. Set auto_refresh to false for
+# manual updates only (tracti pricing --refresh). A matching entry in
+# file takes priority over all other rates, in the format of pricing/*.toml.
 # [pricing]
+# auto_refresh = true
 # file = "~/.config/tracti/pricing.toml"
 
 # Machines to pull usage from, over SSH (`tracti sync export` runs there).

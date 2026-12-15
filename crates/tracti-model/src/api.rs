@@ -106,6 +106,8 @@ pub trait TractiApi {
     fn unresolved(&self, q: &RangeQuery) -> ApiResult<Vec<UnresolvedDir>>;
     /// `GET /v1/meters`: latest reading of every plan window.
     fn meters(&self) -> ApiResult<Vec<MeterWindow>>;
+    /// `GET /v1/pricing`: effective local rates and catalog freshness.
+    fn pricing(&self) -> ApiResult<Vec<crate::PricingTable>>;
     /// `GET /v1/status`: where answers come from and how fresh each machine is.
     fn status(&self) -> ApiResult<Status>;
     /// `GET /v1/meters/history`: readings of plan meters over time.
@@ -174,6 +176,9 @@ impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
     }
     fn meters(&self) -> ApiResult<Vec<MeterWindow>> {
         (**self).meters()
+    }
+    fn pricing(&self) -> ApiResult<Vec<crate::PricingTable>> {
+        (**self).pricing()
     }
     fn status(&self) -> ApiResult<Status> {
         (**self).status()
@@ -254,6 +259,9 @@ impl<T: TractiApi + ?Sized> TractiApi for std::sync::Arc<T> {
     fn meters(&self) -> ApiResult<Vec<MeterWindow>> {
         (**self).meters()
     }
+    fn pricing(&self) -> ApiResult<Vec<crate::PricingTable>> {
+        (**self).pricing()
+    }
     fn status(&self) -> ApiResult<Status> {
         (**self).status()
     }
@@ -320,6 +328,7 @@ pub mod routes {
     pub const PROJECTS: &str = "/v1/projects";
     pub const UNRESOLVED: &str = "/v1/projects/unresolved";
     pub const METERS: &str = "/v1/meters";
+    pub const PRICING: &str = "/v1/pricing";
     pub const STATUS: &str = "/v1/status";
     pub const METER_HISTORY: &str = "/v1/meters/history";
     pub const FORECAST: &str = "/v1/forecast";

@@ -238,7 +238,7 @@ and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
 `tracti-model/src/api.rs` (`routes`): `usage`, `sessions`, `session`,
 `tree`, `accounts`, `machines`, `projects`, `unresolved`, `meters`,
 `status`, `meter_history`, `forecast`, `resets`, `misc`, `efficiency`,
-`allocations` (`GET`/`PUT`/`DELETE`), `check`, `system`, and `GET /v1/events` (SSE,
+`allocations` (`GET`/`PUT`/`DELETE`), `check`, `system`, `pricing`, and `GET /v1/events` (SSE,
 `UpdateEvent`). Release checks and peer methods are local only (see
 [Finding and checking peers](#finding-and-checking-peers)).
 
@@ -523,11 +523,33 @@ negative when cache writes outweigh the reads.
 
 ## Pricing
 
-`pricing/*.toml` holds list prices (USD per 1M tokens, with source and
-date) for uncached input, short- and long-retention cache writes, cache
-reads and output, plus long-context tiers chosen per request. Tables are
-compiled in; a user file can override them. Cost is stored per request and
-repriced when any table's fingerprint changes. The store merges each
+`PriceBook` starts with a compiled snapshot in `pricing/*.toml` (USD per
+1M tokens, with source and date). The engine overlays exact model IDs
+from the [models.dev provider catalogs](data-sources.md#model-prices).
+The configured user file has the highest priority. Provider routing,
+prefixes and aliases stay local. `TractiApi::pricing` (`GET /v1/pricing`)
+returns the effective tables with rates, source and refresh status.
+Reading the API never starts a download.
+
+The local CLI and the existing UI and server background workers call
+`Engine::poll_pricing`. Each provider is due after 24 hours, or 15 minutes
+after failure. A one-minute lease in SQLite `meta` coordinates clients.
+The engine downloads in parallel outside the transaction, then checks the
+lease again before publishing. Missing IDs or incomplete replacements
+keep their previous rates. The local `pricing:models.dev:v2` record holds
+normalized prices, last-seen times, attempts and errors. Opening a writable
+engine selects the compiled tables and user overrides for the database.
+The parsed baseline lives separately in `pricing:base:v1` so a running
+client can apply a new override on its next write and a removed override
+reveals the underlying feed price. Both records stay out of peer sync.
+
+The engine fingerprints rates, tiers, matching and routing rules. Refresh
+times and feed errors alone leave costs untouched. A change reprices all
+requests at the current list rates in the same transaction as the catalog
+and fingerprint. Scans and pulls check the fingerprint inside the write
+transaction so long-lived clients pick up changes from other processes.
+Efficiency reads the rates and request aggregates in one SQLite snapshot.
+The store merges each
 token bucket by maximum and replaces an unknown model or numeric enum
 with a resolved name. The engine prices those merged fields once in the
 write transaction, replacing all cost columns and pricing flags together.
@@ -535,14 +557,24 @@ The `v2:` fingerprint forces a one-time repair. Repricing uses the provider
 column and leaves raw sync revisions alone. Replaying an unchanged
 request also leaves its revision alone.
 
+- To regenerate the offline tables, run
+  `cargo run --locked -p tracti-engine --example pricing_snapshot -- OUTPUT_DIR`
+  in a checkout, using an empty output directory. The example uses a
+  temporary database and the same adapter as a live refresh. It retains
+  local fallbacks and bundles entries with published cache-hit prices.
+  Review the diff against `pricing/` before replacing the files.
+  Check both standard and long-context rates
+  against the provider's pricing page. Built-in tests check for input,
+  cache-read and output rates in every listed tier. Check for missing
+  model IDs separately with [usage by model](../usage.md#price-coverage).
 - A cache rate the provider does not publish is omitted, never invented:
   those tokens are metered at the model's input rate and the cost carries
   `estimated: true`, which propagates through every sum
   (`UsageRow.estimated_requests` counts them; the CLI prefixes `~`).
-- A model id is matched exactly, then by prefix (a trailing `*`), after
-  dropping a date suffix (`-20251001`); an id with no match is tried again
-  without a reasoning-effort suffix (`-high`, as Antigravity names Claude
-  models).
+- Drop a date suffix (`-20251001`) before matching model IDs. In each
+  table, try the exact ID, then the exact ID without a reasoning-effort
+  suffix (`-high`, as Antigravity names Claude models), then the longest
+  matching prefix (a trailing `*`).
 - A provider that serves other makers' models (Antigravity: Claude and GPT)
   lists their providers in its table's `[meta] priced_from`; models it does
   not price itself are priced from those tables, at the makers' list prices.
