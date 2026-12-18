@@ -162,7 +162,8 @@ pub struct ScanOutput {
 /// re-read from double counting. A version never recorded counts as 1.
 pub fn parser_version(provider: Provider) -> u32 {
     match provider {
-        Provider::Codex => 1,
+        // 2: recover the model when usage precedes its turn context.
+        Provider::Codex => 2,
         // 2: recover model names and recorded owners from later observations.
         Provider::Claude => 2,
         // 2: generations seen at status 8 before completing were dropped.

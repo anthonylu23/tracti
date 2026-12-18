@@ -14,7 +14,9 @@ is priced at list API rates (cache reads and writes priced separately) to
 give an **API-equivalent cost** that is comparable across providers, next to
 the **plan windows** (5-hour / weekly) that actually limit you.
 Tracti refreshes list prices daily from [models.dev](https://models.dev)
-and keeps an offline copy. Run `tracti pricing` to see input, cache-hit,
+and keeps an offline copy, including retired GPT-5 Codex rates. Codex
+usage with a matching `vendor/model` ID uses OpenRouter list prices.
+Run `tracti pricing` to see input, cache-hit,
 cache-write and output rates, their sources and the last successful update.
 [Check coverage by model or configure refreshes](docs/usage.md#price-coverage).
 
@@ -37,6 +39,8 @@ Nothing runs in the background.
   reset tracking (including early resets) and a "misc" estimate of plan
   usage outside your machines. `tracti accounts --history` shows observed
   plan changes. Active limits and forecasts follow the current plan.
+  Older Codex readings without a login stay in meter history after an
+  identified reading replaces them.
 - **Allocations**: optional limits on any node, in API-equivalent dollars or
   plan percent. They warn without blocking work. Antigravity checks Gemini
   and Claude/GPT percentages independently.
@@ -56,7 +60,12 @@ Check [GitHub Releases](https://github.com/anthonylu23/tracti/releases)
 for Linux and macOS downloads. To build from source you need Rust 1.90 or
 newer and a C compiler. See [installation and upgrades](docs/install.md).
 
-The desktop app and TUI check for stable releases on launch, every six
+Install the [desktop app](docs/install.md#the-desktop-app-optional) once and
+pin the installed copy. Source and downloaded upgrades keep the macOS app
+directory and Linux launcher path. **Stable** is the default update channel.
+[Development](docs/desktop.md#updates) offers opt-in CI builds from `main`.
+
+The desktop app and TUI check for updates on launch, every six
 hours and after sleep. Choose **Update and Restart** in desktop Settings
 to update the app and a supported local CLI together. You can also enable
 automatic updates. In the TUI, press `U` and then `Enter` to update just

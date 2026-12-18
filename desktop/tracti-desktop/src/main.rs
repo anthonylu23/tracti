@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod restart;
 mod settings;
 mod state;
 mod theme;
@@ -21,6 +22,7 @@ mod updates;
 mod tests;
 
 use backend::{Args, Backend};
+use restart::Restart;
 use rune::{App, AppSpec, Key, KeyEvent, MenuItem, Tx, Waker};
 use settings::Settings;
 use state::{State, View};
@@ -35,6 +37,7 @@ struct Boot {
     backend: Option<Backend>,
     headless: bool,
     no_poll: bool,
+    restart: Option<Restart>,
     settings: Settings,
     settings_path: Option<std::path::PathBuf>,
 }
@@ -59,6 +62,9 @@ fn init() -> State {
     }
     let mut s = State::new(boot.backend);
     s.with_settings(boot.settings, boot.settings_path);
+    if let Some(restart) = boot.restart {
+        restart.restore(&mut s);
+    }
     if boot.headless {
         // Scenes load what they show, synchronously.
         s.headless = true;
@@ -66,8 +72,12 @@ fn init() -> State {
     } else if let Some(api) = s.api.clone()
         && tracti_view::updates::enabled(boot.no_poll)
     {
-        s.updates
-            .init(api, s.settings_path.is_some(), s.settings.include_cli());
+        s.updates.init(
+            api,
+            s.settings_path.is_some(),
+            s.settings.include_cli(),
+            s.settings.channel,
+        );
     }
     s
 }
@@ -137,7 +147,7 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let changed = s.poll(t);
     if !s.headless && s.updates.take_restart() {
-        match s.updates.relaunch() {
+        match Restart::relaunch(s) {
             Ok(()) => tx.quit(),
             Err(e) => s.error(format!("Couldn’t restart Tracti. {e}")),
         }
@@ -395,9 +405,39 @@ const SCENES: &[Scene] = &[
 ];
 
 fn main() {
+    use tracti_release::install::{APP_ID, development_build, install_desktop};
+    let first = std::env::args_os().nth(1);
+    if first.as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("tracti-desktop {}", tracti_release::VERSION);
+        return;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--install")) {
+        if std::env::args_os().len() != 2 {
+            eprintln!("usage: tracti-desktop --install");
+            std::process::exit(2);
+        }
+        match install_desktop() {
+            Ok(path) => println!(
+                "Installed {}. Open this copy to run Tracti.",
+                path.display()
+            ),
+            Err(e) => {
+                eprintln!("tracti-desktop: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let args = Args::parse(std::env::args());
+    let development = std::env::current_exe().is_ok_and(|exe| development_build(&exe));
+    let id = if development {
+        "io.github.anthonylu23.tracti.dev"
+    } else {
+        APP_ID
+    };
+    rune::set_app_id(id);
     // A second launch brings the running app forward instead.
-    if !args.headless && !rune::single_instance("io.github.anthonylu23.tracti") {
+    if !args.headless && !rune::single_instance(id) {
         return;
     }
     // Settings live beside tracti's config; a run with its own database
@@ -405,12 +445,20 @@ fn main() {
     let settings_path = if args.headless || args.db.is_some() {
         None
     } else {
-        Settings::default_path()
+        Settings::default_path().map(|p| {
+            if development {
+                p.with_file_name("desktop-dev.toml")
+            } else {
+                p
+            }
+        })
     };
     let settings = settings_path
         .as_deref()
         .map(Settings::load)
         .unwrap_or_default();
+    let restart = settings_path.as_deref().and_then(Restart::take);
+    let placement = restart.as_ref().and_then(Restart::placement);
     let backend = match Backend::open(&args) {
         Ok(b) => Some(b),
         Err(e) => {
@@ -422,6 +470,7 @@ fn main() {
         backend,
         headless: args.headless,
         no_poll: args.no_poll,
+        restart,
         settings: settings.clone(),
         settings_path,
     });
@@ -435,6 +484,19 @@ fn main() {
         ..AppSpec::new("tracti", (1240.0, 820.0), init, ui::view)
     });
 
+    app = app
+        .on_placement(|s, p, _| {
+            s.placement = Some(p);
+            false
+        })
+        .on_quit(|s, _| {
+            if let Err(e) = Restart::save(s) {
+                eprintln!("tracti-desktop: could not save update state: {e}");
+            }
+        });
+    if let Some(p) = placement {
+        app = app.window_placement(p);
+    }
     // The header is the titlebar: traffic lights over the sidebar's top.
     #[cfg(target_os = "macos")]
     {

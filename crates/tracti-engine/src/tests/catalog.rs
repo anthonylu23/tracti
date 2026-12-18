@@ -1,7 +1,7 @@
 //! Synthetic models.dev provider responses. No test requires network access.
 
 use super::{append, other_engine, remote_batch, usage_by};
-use crate::Engine;
+use crate::{Engine, pricing::FeedId};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,9 +19,9 @@ fn shard(name: &str, id: &str, cost: Value) -> Vec<u8> {
     .unwrap()
 }
 
-fn prices(p: Provider) -> Result<Vec<u8>, &'static str> {
+fn prices(p: FeedId) -> Result<Vec<u8>, &'static str> {
     Ok(match p {
-        Provider::Claude => shard(
+        FeedId::Anthropic => shard(
             "anthropic",
             "claude-test",
             json!({
@@ -34,7 +34,7 @@ fn prices(p: Provider) -> Result<Vec<u8>, &'static str> {
                 "multipliers":[{"when":{"batch":{"equals":true}},"factor":{"text":0.5}}]
             }),
         ),
-        Provider::Codex => shard(
+        FeedId::OpenAi => shard(
             "openai",
             "gpt-test",
             json!({
@@ -45,7 +45,12 @@ fn prices(p: Provider) -> Result<Vec<u8>, &'static str> {
                 }
             }),
         ),
-        Provider::Antigravity => shard(
+        FeedId::OpenRouter => shard(
+            "openrouter",
+            "vendor/test",
+            json!({"text":{"input":{"price":2,"cache":{"read":0.3}},"output":{"price":7}}}),
+        ),
+        FeedId::Google => shard(
             "google",
             "gemini-test",
             json!({
@@ -118,12 +123,12 @@ fn daily_refresh_backoff_and_restart_keep_good_prices_per_provider() {
     let later = now() + TimeDelta::hours(24);
     e.poll_pricing_with(false, later - TimeDelta::seconds(1), counted)
         .unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
     let report = e
         .poll_pricing_with(false, later, |p| match p {
-            Provider::Claude => Ok(b"not JSON: private details".to_vec()),
-            Provider::Codex => Err("unavailable"),
-            Provider::Antigravity => prices(p),
+            FeedId::Anthropic => Ok(b"not JSON: private details".to_vec()),
+            FeedId::OpenAi => Err("unavailable"),
+            FeedId::Google | FeedId::OpenRouter => prices(p),
         })
         .unwrap();
     assert_eq!(report.errors.len(), 2);
@@ -147,10 +152,10 @@ fn daily_refresh_backoff_and_restart_keep_good_prices_per_provider() {
     );
     e.poll_pricing_with(false, later + TimeDelta::minutes(14), counted)
         .unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
     e.poll_pricing_with(false, later + TimeDelta::minutes(15), counted)
         .unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
     assert!(
         e.pricing()
             .unwrap()
@@ -159,7 +164,7 @@ fn daily_refresh_backoff_and_restart_keep_good_prices_per_provider() {
     );
     e.poll_pricing_with(true, later + TimeDelta::minutes(16), counted)
         .unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
 }
 
 #[test]
@@ -171,15 +176,16 @@ fn invalid_or_missing_rows_never_erase_accepted_prices() {
     let report = e
         .poll_pricing_with(false, later, |p| {
             Ok(match p {
-                Provider::Claude => shard(
+                FeedId::Anthropic => shard(
                     "anthropic",
                     "claude-test",
                     json!({
                         "text":{"input":{"price":8},"output":{"price":40}}
                     }),
                 ),
-                Provider::Codex => prices(Provider::Claude)?,
-                Provider::Antigravity => shard(
+                FeedId::OpenAi => prices(FeedId::Anthropic)?,
+                FeedId::OpenRouter => prices(p)?,
+                FeedId::Google => shard(
                     "google",
                     "gemini-new",
                     json!({
@@ -343,7 +349,7 @@ fn network_io_releases_the_writer_and_a_late_refresh_cannot_overwrite_a_new_one(
         let waiting = std::sync::Mutex::new(waiting);
         updating
             .poll_pricing_with(false, now(), |p| {
-                if p == Provider::Claude {
+                if p == FeedId::Anthropic {
                     ready.send(()).unwrap();
                     waiting
                         .lock()
@@ -434,14 +440,14 @@ fn partial_tiers_and_bad_data_cannot_displace_complete_prices() {
         .poll_pricing_with(false, later, |p| {
             let mut response: Value = serde_json::from_slice(&prices(p)?).unwrap();
             match p {
-                Provider::Claude => {
+                FeedId::Anthropic => {
                     // Missing long-context cache hit and write prices.
                     response["models"]["claude-test"]["cost"]["text"]["input"]["overrides"][0]
                         .as_object_mut()
                         .unwrap()
                         .remove("cache");
                 }
-                Provider::Codex => {
+                FeedId::OpenAi => {
                     let models = response["models"].as_object_mut().unwrap();
                     let example = models.remove("gpt-test").unwrap();
                     for (id, field, value) in [
@@ -467,7 +473,8 @@ fn partial_tiers_and_bad_data_cannot_displace_complete_prices() {
                         models.insert(id.into(), row);
                     }
                 }
-                Provider::Antigravity => {
+                FeedId::OpenRouter => {}
+                FeedId::Google => {
                     response["models"]["gemini-test"]["cost"]["text"]["input"]["unit"] =
                         json!("character");
                 }
@@ -537,7 +544,7 @@ fn changing_a_bundled_price_does_not_change_its_alias_or_sync_revision() {
     };
     let before = revision();
     let fetch = |provider| {
-        if provider != Provider::Claude {
+        if provider != FeedId::Anthropic {
             return prices(provider);
         }
         Ok(shard(
@@ -558,14 +565,14 @@ fn changing_a_bundled_price_does_not_change_its_alias_or_sync_revision() {
     assert_eq!(model(&e, alias).source, PriceSource::Bundled);
     assert_eq!(revision(), before);
     let later = now() + TimeDelta::days(1);
-    let mut broken: Value = serde_json::from_slice(&fetch(Provider::Claude).unwrap()).unwrap();
+    let mut broken: Value = serde_json::from_slice(&fetch(FeedId::Anthropic).unwrap()).unwrap();
     broken["models"][id]["cost"]["text"]["input"]["cache"]
         .as_object_mut()
         .unwrap()
         .remove("read");
     let report = e
         .poll_pricing_with(false, later, |p| {
-            if p == Provider::Claude {
+            if p == FeedId::Anthropic {
                 Ok(serde_json::to_vec(&broken).unwrap())
             } else {
                 prices(p)
@@ -628,7 +635,7 @@ output = 7.0
     let offline = writer
         .poll_pricing_with(true, now(), |_| Err("unavailable"))
         .unwrap();
-    assert_eq!(offline.errors.len(), 3);
+    assert_eq!(offline.errors.len(), 4);
     assert_eq!(offline.repriced, 0);
     assert_eq!(usage_by(&reader, &[]).total.cost.cache_read, 1.2);
     writer
@@ -650,9 +657,9 @@ fn flat_writes_never_replace_timed_prices_or_imply_a_long_write_rate() {
     let report = e
         .poll_pricing_with(true, now(), |p| {
             let (name, id) = match p {
-                Provider::Claude => ("anthropic", "claude-opus-5-5"),
-                Provider::Codex => ("openai", "gpt-flat"),
-                Provider::Antigravity => return prices(p),
+                FeedId::Anthropic => ("anthropic", "claude-opus-5-5"),
+                FeedId::OpenAi => ("openai", "gpt-flat"),
+                FeedId::Google | FeedId::OpenRouter => return prices(p),
             };
             Ok(shard(
                 name,
@@ -690,7 +697,7 @@ fn latest_applicable_date_wins_independently_of_array_order() {
     let temp = tempfile::tempdir().unwrap();
     let e = other_engine(temp.path(), "");
     e.poll_pricing_with(true, now(), |p| {
-        if p != Provider::Antigravity {
+        if p != FeedId::Google {
             return prices(p);
         }
         Ok(shard(
@@ -708,4 +715,170 @@ fn latest_applicable_date_wins_independently_of_array_order() {
     })
     .unwrap();
     assert_eq!(model(&e, "gemini-dates").rates.input, 4.0);
+}
+
+#[test]
+fn retired_codex_models_stay_priced_offline_and_after_catalog_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = other_engine(temp.path(), "");
+    for online in [false, true] {
+        if online {
+            engine.poll_pricing_with(true, now(), prices).unwrap();
+        }
+        for id in [
+            "gpt-5",
+            "gpt-5-codex",
+            "gpt-5.1-codex",
+            "gpt-5.1-codex-max",
+            "gpt-5.2-codex",
+        ] {
+            let row = model(&engine, id);
+            assert_eq!(row.source, PriceSource::Bundled);
+            let expected = if id == "gpt-5.2-codex" {
+                (1.75, Some(0.175), 14.0)
+            } else {
+                (1.25, Some(0.125), 10.0)
+            };
+            assert_eq!(
+                (row.rates.input, row.rates.cache_read, row.rates.output),
+                expected
+            );
+        }
+        let glm = model(&engine, "z-ai/glm-5.3");
+        assert_eq!(glm.rates.cache_read, Some(0.0689));
+    }
+}
+
+#[test]
+fn router_prices_are_exact_isolated_and_retained_independently() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    let report = e
+        .poll_pricing_with(true, now(), |id| {
+            if id != FeedId::OpenRouter {
+                return prices(id);
+            }
+            let mut shard: Value = serde_json::from_slice(&prices(id)?).unwrap();
+            for key in [
+                "gpt-test",
+                "vendor/*",
+                "../x",
+                "vendor/",
+                "/test",
+                "a/b/c",
+                "bad id/test",
+            ] {
+                let mut row = shard["models"]["vendor/test"].clone();
+                row["id"] = json!(key);
+                shard["models"][key] = row;
+            }
+            Ok(serde_json::to_vec(&shard).unwrap())
+        })
+        .unwrap();
+    assert!(report.errors.is_empty());
+    let tables = e.pricing().unwrap();
+    let router = tables
+        .iter()
+        .find(|t| t.feed.as_ref().unwrap().url.ends_with("/openrouter.json"))
+        .unwrap();
+    assert_eq!(router.provider, Provider::Codex);
+    let downloaded: Vec<_> = router
+        .models
+        .iter()
+        .filter(|m| m.source == PriceSource::ModelsDev)
+        .flat_map(|m| m.patterns.iter().map(String::as_str))
+        .collect();
+    assert_eq!(downloaded, ["vendor/test"]);
+    assert_eq!(model(&e, "gpt-test").rates.cache_read, Some(0.1));
+    let book = e.current_prices().unwrap();
+    let cost = book
+        .cost(
+            Provider::Codex,
+            "vendor/test",
+            &TokenCounts {
+                cache_read: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cost.cache_read, 0.3);
+    assert!(!cost.estimated);
+    for id in [
+        "vendor/test-high",
+        "vendor/test-20261217",
+        "vendor/other",
+        "test",
+    ] {
+        assert!(book.lookup(Provider::Codex, id).is_none());
+    }
+
+    let later = now() + TimeDelta::days(1);
+    let report = e
+        .poll_pricing_with(false, later, |id| {
+            if id == FeedId::OpenRouter {
+                prices(FeedId::OpenAi)
+            } else {
+                prices(id)
+            }
+        })
+        .unwrap();
+    assert_eq!(report.errors, vec![(Provider::Codex, "wrong-provider")]);
+    drop(e);
+    let reopened = other_engine(temp.path(), "");
+    assert_eq!(model(&reopened, "vendor/test").last_seen, Some(now()));
+    assert_eq!(model(&reopened, "gpt-test").last_seen, Some(later));
+    reopened
+        .poll_pricing_with(false, later + TimeDelta::minutes(15), |id| {
+            assert_eq!(id, FeedId::OpenRouter);
+            prices(id)
+        })
+        .unwrap();
+    assert_eq!(
+        model(&reopened, "vendor/test").last_seen,
+        Some(later + TimeDelta::minutes(15))
+    );
+}
+
+#[test]
+fn upgrade_keeps_the_three_old_feeds_and_only_fetches_the_new_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    e.poll_pricing_with(true, now(), prices).unwrap();
+    let key = "pricing:models.dev:v2";
+    let mut raw: Value = serde_json::from_str(&e.store.meta_get(key).unwrap().unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("openrouter").unwrap();
+    e.store.meta_set(key, &raw.to_string()).unwrap();
+    let base = "pricing:base:v1";
+    let mut files: Value = serde_json::from_str(&e.store.meta_get(base).unwrap().unwrap()).unwrap();
+    let files = files.as_array_mut().unwrap();
+    files.pop();
+    // On older versions the fourth slot could hold a local override.
+    files.push(json!({"meta":{"provider":"codex"}, "model":[
+        {"match":["gpt-test"], "input":3.0, "output":12.0, "cache_read":0.2}
+    ]}));
+    e.store
+        .meta_set(base, &serde_json::to_string(files).unwrap())
+        .unwrap();
+    assert_eq!(model(&e, "gpt-test").source, PriceSource::Override);
+    drop(e);
+
+    let e = other_engine(temp.path(), "");
+    let later = now() + TimeDelta::minutes(1);
+    e.poll_pricing_with(false, later, |id| {
+        if id != FeedId::OpenRouter {
+            return Err("unexpected-refresh");
+        }
+        prices(id)
+    })
+    .unwrap();
+    for id in ["gpt-test", "claude-test", "gemini-test"] {
+        assert_eq!(model(&e, id).last_seen, Some(now()));
+    }
+    assert!(
+        e.pricing()
+            .unwrap()
+            .iter()
+            .all(|t| t.feed.as_ref().unwrap().error.is_none())
+    );
+    assert_eq!(model(&e, "vendor/test").last_seen, Some(later));
 }

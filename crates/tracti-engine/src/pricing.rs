@@ -19,19 +19,34 @@ mod catalog;
 mod models_dev;
 
 pub use catalog::PricePollReport;
+pub(crate) use models_dev::FeedId;
 pub use tracti_model::{LongContext, PriceRates as Rates};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracti_model::{Cost, Provider, TokenCounts};
 
-const BUILTIN: &[(&str, &str)] = &[
+const BUILTIN: &[(FeedId, &str, &str)] = &[
     (
+        FeedId::Anthropic,
         "anthropic.toml",
         include_str!("../../../pricing/anthropic.toml"),
     ),
-    ("openai.toml", include_str!("../../../pricing/openai.toml")),
-    ("google.toml", include_str!("../../../pricing/google.toml")),
+    (
+        FeedId::OpenAi,
+        "openai.toml",
+        include_str!("../../../pricing/openai.toml"),
+    ),
+    (
+        FeedId::Google,
+        "google.toml",
+        include_str!("../../../pricing/google.toml"),
+    ),
+    (
+        FeedId::OpenRouter,
+        "openrouter.toml",
+        include_str!("../../../pricing/openrouter.toml"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,7 +94,7 @@ impl PriceBook {
         static SNAPSHOT: std::sync::OnceLock<PriceBook> = std::sync::OnceLock::new();
         SNAPSHOT.get_or_init(|| {
             let mut book = PriceBook::default();
-            for (name, text) in BUILTIN {
+            for (_, name, text) in BUILTIN {
                 book.add_toml(text)
                     .unwrap_or_else(|e| panic!("built-in pricing/{name} is invalid: {e:#}"));
             }
@@ -140,7 +155,11 @@ impl PriceBook {
     /// `priced_from`. An id with no price of its own is tried again without
     /// a reasoning-effort suffix.
     pub fn lookup(&self, provider: Provider, model: &str) -> Option<(&Meta, &ModelPrice)> {
-        let model = strip_date_suffix(model);
+        let model = if model.contains('/') {
+            model
+        } else {
+            strip_date_suffix(model)
+        };
         let mut providers = vec![provider];
         for f in self
             .files
@@ -160,13 +179,20 @@ impl PriceBook {
     /// Search each file in priority order. A precise price for a base
     /// model wins over a legacy prefix matching its effort suffix.
     fn lookup_in(&self, provider: Provider, model: &str) -> Option<(&Meta, &ModelPrice)> {
-        let effort_base = strip_effort_suffix(model);
-        for file in self
-            .files
-            .iter()
-            .rev()
-            .filter(|f| f.meta.provider == provider)
-        {
+        let namespaced = model.contains('/');
+        let effort_base = if namespaced {
+            None
+        } else {
+            strip_effort_suffix(model)
+        };
+        for (index, file) in self.files.iter().enumerate().rev() {
+            if file.meta.provider != provider {
+                continue;
+            }
+            // Avoid scanning the entire router catalog for every native request.
+            if !namespaced && self.feed_id(index) == Some(FeedId::OpenRouter) {
+                continue;
+            }
             for id in std::iter::once(model).chain(effort_base) {
                 if let Some(m) = file
                     .models

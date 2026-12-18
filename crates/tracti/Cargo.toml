@@ -30,6 +30,7 @@ tracti-client = { version = "0.1.0", path = "../tracti-client" }
 tracti-engine = { version = "0.1.0", path = "../tracti-engine" }
 tracti-server = { version = "0.1.0", path = "../tracti-server" }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
+tracti-release = { version = "0.1.0", path = "../tracti-release" }
 tracti-tui = { version = "0.1.0", path = "../tracti-tui" }
 tracti-view = { version = "0.1.0", path = "../tracti-view" }
 

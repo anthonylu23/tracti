@@ -697,7 +697,10 @@ pub struct App {
     tz_offset_secs: i32,
 }
 
-pub fn install_command(release: &tracti_model::Release) -> String {
+pub fn install_instructions(release: &tracti_model::Release) -> String {
+    if release.github_tag() == "development" {
+        return format!("tracti-{0}-<target>.tar.gz and SHA256SUMS-{0}", release.tag);
+    }
     format!(
         "cargo install --locked --git {} --tag {} tracti",
         env!("CARGO_PKG_REPOSITORY"),

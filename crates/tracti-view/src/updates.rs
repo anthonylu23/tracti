@@ -28,12 +28,15 @@ pub fn enabled(no_poll: bool) -> bool {
 pub fn check(
     api: impl TractiApi + Send + Sync + 'static,
     current: &'static str,
+    channel: tracti_model::UpdateChannel,
     no_poll: bool,
 ) -> Option<Checks> {
     if !enabled(no_poll) {
         return None;
     }
-    Some(Checks::start(move || api.available_update(current)))
+    Some(Checks::start(move || {
+        api.available_update(current, channel)
+    }))
 }
 
 impl<T: Send + 'static> Checks<T> {

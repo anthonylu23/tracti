@@ -1,6 +1,6 @@
 [package]
 name = "tracti-release"
-description = "Stable release checks for tracti"
+description = "Release checks and local installation for tracti"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

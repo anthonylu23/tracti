@@ -769,3 +769,30 @@ fn manual_update_from_settings_or_sidebar_installs_then_requests_one_restart() {
         }
     }
 }
+
+#[test]
+fn switching_channels_requires_fresh_auto_update_consent() {
+    use tracti_model::UpdateChannel;
+    let (dir, mut s) = state();
+    let path = dir.path().join("desktop.toml");
+    s.settings_path = Some(path.clone());
+    s.settings.auto_update = true;
+    s.settings.include_cli = None;
+    s.view = View::Settings;
+    s.updates = crate::updates::Updates::fixture(dir.path());
+    let mut rt = runtime(s);
+    finish_check(&mut rt);
+    assert_eq!(rt.state.settings.channel, UpdateChannel::Stable);
+    click(&mut rt, "set-channel-1");
+    finish_check(&mut rt);
+    let saved = crate::settings::Settings::load(&path);
+    assert_eq!(saved.channel, UpdateChannel::Development);
+    assert!(!saved.auto_update);
+    assert!(!saved.include_cli());
+    click(&mut rt, "set-channel-0");
+    finish_check(&mut rt);
+    assert_eq!(
+        crate::settings::Settings::load(&path).channel,
+        UpdateChannel::Stable
+    );
+}

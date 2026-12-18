@@ -175,10 +175,12 @@ fn sidebar(s: &State, c: Ctx, height: f32) -> El {
             "Update failed · Retry".into()
         } else if s.updates.desktop_needed()
             && s.settings.include_cli()
-            && s.updates
-                .cli
-                .as_ref()
-                .is_some_and(|cli| s.updates.available.as_ref().is_some_and(|r| cli.needs(r)))
+            && s.updates.cli.as_ref().is_some_and(|cli| {
+                s.updates
+                    .available
+                    .as_ref()
+                    .is_some_and(|r| cli.needs(r, s.settings.channel))
+            })
         {
             "Desktop + CLI".into()
         } else {

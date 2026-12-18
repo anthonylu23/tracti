@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_call:
   push:
     tags: ['v*.*.*']
 
@@ -9,26 +10,34 @@ permissions:
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.TRACTI_PUBLISH_DEVELOPMENT == 'true')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     strategy:
       matrix:
         os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - name: Check stable tag against both workspace versions
+      - name: Check both workspace versions and stamp the build
+        id: version
         shell: bash
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          for manifest in Cargo.toml desktop/Cargo.toml; do
-            grep -Fxq "version = \"${GITHUB_REF_NAME#v}\"" "$manifest" || {
-              echo "$GITHUB_REF_NAME does not match $manifest" >&2
-              exit 1
-            }
-          done
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq "version = \"$base\"" desktop/Cargo.toml
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            version="$base-dev.$GITHUB_RUN_NUMBER"
+          else
+            [[ "$GITHUB_REF_NAME" == "v$base" ]]
+            version="$base"
+          fi
+          echo "TRACTI_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -38,17 +47,45 @@ jobs:
         shell: bash
         run: |
           target=$(rustc -vV | awk '/^host:/ {print $2}')
-          suffix="$GITHUB_REF_NAME-$target.tar.gz"
+          suffix="v$TRACTI_BUILD_VERSION-$target.tar.gz"
           mkdir dist
           cargo build --release --locked -p tracti
-          tar -czf "dist/tracti-$suffix" -C target/release tracti
+          test "$(target/release/tracti --version)" = "tracti $TRACTI_BUILD_VERSION"
+          COPYFILE_DISABLE=1 tar -czf "dist/tracti-$suffix" -C target/release tracti
           if [[ "$RUNNER_OS" == macOS ]]; then
-            scripts/bundle-mac.sh
-            tar -czf "dist/tracti-desktop-$suffix" -C desktop/target tracti.app
+            scripts/bundle-mac.sh --release
+            test "$(desktop/target/tracti.app/Contents/MacOS/tracti-desktop --version)" = "tracti-desktop $TRACTI_BUILD_VERSION"
+            COPYFILE_DISABLE=1 tar -czf "dist/tracti-desktop-$suffix" -C desktop/target tracti.app
           else
             (cd desktop && cargo build --release --locked)
+            test "$(desktop/target/release/tracti-desktop --version)" = "tracti-desktop $TRACTI_BUILD_VERSION"
             tar -czf "dist/tracti-desktop-$suffix" -C desktop/target/release tracti-desktop
           fi
+      - name: Install and upgrade the packaged app in a disposable home
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          tar -xzf dist/tracti-desktop-*.tar.gz -C "$scratch"
+          export HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share"
+          mkdir "$HOME"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test ! -e /Applications/tracti.app
+            installer="$scratch/tracti.app/Contents/MacOS/tracti-desktop"
+            app="$HOME/Applications/tracti.app"
+            "$installer" --install
+            inode=$(stat -f %i "$app")
+            "$installer" --install
+            test "$(stat -f %i "$app")" = "$inode"
+            codesign --verify --strict "$app"
+            installed="$app/Contents/MacOS/tracti-desktop"
+          else
+            "$scratch/tracti-desktop" --install
+            "$scratch/tracti-desktop" --install
+            desktop-file-validate "$XDG_DATA_HOME/applications/io.github.anthonylu23.tracti.desktop"
+            installed="$HOME/.local/bin/tracti-desktop"
+          fi
+          test "$("$installed" --version)" = "tracti-desktop $TRACTI_BUILD_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: archives-${{ matrix.os }}
@@ -57,6 +94,7 @@ jobs:
 
   publish:
     needs: build
+    concurrency: release-${{ github.ref }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -66,7 +104,20 @@ jobs:
           pattern: archives-*
           merge-multiple: true
           path: dist
+      - uses: actions/checkout@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          persist-credentials: false
+          path: source
+      - name: Publish the opt-in development channel
+        if: github.ref == 'refs/heads/main' && vars.TRACTI_PUBLISH_DEVELOPMENT == 'true'
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRACTI_BUILD_VERSION: ${{ needs.build.outputs.version }}
+        run: bash ../source/scripts/publish-development.sh
       - name: Publish release and checksums
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}

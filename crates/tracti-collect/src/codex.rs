@@ -20,7 +20,7 @@
 use crate::util::{fill, max_ts, min_ts, parse_ts};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use tracti_model::{
     IngestBatch, MeterReading, Provider, SessionKind, SessionObservation, TokenCounts, UsageEvent,
@@ -36,6 +36,8 @@ struct Ctx {
     /// Recent turn id → model (bounded).
     #[serde(default)]
     turn_models: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pending: VecDeque<PendingModel>,
     #[serde(default)]
     saw_records: bool,
     last_total: Option<OaiUsage>,
@@ -44,6 +46,16 @@ struct Ctx {
     last_meter: BTreeMap<u64, (f64, Option<i64>)>,
     #[serde(default)]
     last_plan: Option<String>,
+}
+
+/// Only metadata already emitted to the store. A later scan re-emits the
+/// same key with a resolved model, so the store can revise it in place.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingModel {
+    turn: String,
+    event: UsageEvent,
+    #[serde(skip)]
+    batch_index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -188,24 +200,35 @@ pub(crate) fn scan(
                 }
                 obs.first_ts = min_ts(obs.first_ts, ts);
             }
-            "turn_context" => {
+            "turn_context" if own_line => {
                 let model = line.payload.get("model").and_then(|m| m.as_str());
                 let turn = line.payload.get("turn_id").and_then(|t| t.as_str());
-                if let Some(model) = model {
+                if let Some(model) = model.filter(|m| !m.is_empty() && *m != "unknown") {
                     ctx.current_model = Some(model.to_string());
                     if let Some(turn) = turn {
+                        ctx.pending.retain(|pending| {
+                            if pending.turn != turn {
+                                return true;
+                            }
+                            if let Some(i) = pending.batch_index {
+                                batch.events[i].model = model.to_owned();
+                            } else {
+                                let mut corrected = pending.event.clone();
+                                corrected.model = model.to_owned();
+                                batch.events.push(corrected);
+                            }
+                            false
+                        });
                         if ctx.turn_models.len() >= MAX_TURN_MODELS {
                             ctx.turn_models.pop_first();
                         }
                         ctx.turn_models.insert(turn.to_string(), model.to_string());
                     }
                 }
-                if own_line {
-                    fill(
-                        &mut obs.cwd,
-                        line.payload.get("cwd").and_then(|c| c.as_str()),
-                    );
-                }
+                fill(
+                    &mut obs.cwd,
+                    line.payload.get("cwd").and_then(|c| c.as_str()),
+                );
             }
             "token_usage_record" => {
                 let Ok(rec) = serde_json::from_value::<UsageRecord>(line.payload) else {
@@ -223,16 +246,18 @@ pub(crate) fn scan(
                 // emitted for earlier turns stay: records are written *before*
                 // their turn's token_count, so no response is counted twice.
                 ctx.saw_records = true;
-                let model = rec
-                    .turn_id
-                    .as_deref()
-                    .and_then(|t| ctx.turn_models.get(t))
-                    .or(ctx.current_model.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".into());
+                // Never pin a new turn to the preceding turn's model. Older
+                // rollouts without turn IDs still use the current context.
+                let turn = rec.turn_id.filter(|id| !id.is_empty());
+                let model = match &turn {
+                    Some(id) if !ctx.turn_models.is_empty() => ctx.turn_models.get(id),
+                    _ => ctx.current_model.as_ref(),
+                }
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
                 obs.first_ts = min_ts(obs.first_ts, Some(ts));
                 obs.last_ts = max_ts(obs.last_ts, Some(ts));
-                batch.events.push(UsageEvent {
+                let event = UsageEvent {
                     key: format!("codex:{resp}"),
                     provider: Provider::Codex,
                     session_id: thread,
@@ -240,7 +265,20 @@ pub(crate) fn scan(
                     ts,
                     model,
                     tokens: usage.tokens(),
-                });
+                };
+                if event.model == "unknown"
+                    && let Some(turn) = turn
+                {
+                    if ctx.pending.len() >= MAX_TURN_MODELS {
+                        ctx.pending.pop_front();
+                    }
+                    ctx.pending.push_back(PendingModel {
+                        turn,
+                        event: event.clone(),
+                        batch_index: Some(batch.events.len()),
+                    });
+                }
+                batch.events.push(event);
             }
             "event_msg" if own_line => {
                 if line.payload.get("type").and_then(|t| t.as_str()) != Some("token_count") {
@@ -422,6 +460,33 @@ mod tests {
 
     const META: &str = r#"{"timestamp":"2026-12-01T10:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"T1","creator_account_id":"A1","cwd":"/w/repo","cli_version":"0.172.0","git":{"repository_url":"https://github.com/me/repo.git"}}}"#;
     const TURN: &str = r#"{"timestamp":"2026-12-01T10:00:01Z","ordinal":1,"type":"turn_context","payload":{"turn_id":"U1","model":"gpt-6.2-sol","cwd":"/w/repo"}}"#;
+
+    #[test]
+    fn context_after_multiple_records_resolves_only_its_own_turn_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            &[
+                META,
+                r#"{"timestamp":"2026-12-01T10:00:02Z","type":"token_usage_record","payload":{"thread_id":"T1","turn_id":"U1","response_id":"r1","usage":{"input_tokens":1}}}"#,
+                r#"{"timestamp":"2026-12-01T10:00:03Z","type":"token_usage_record","payload":{"thread_id":"T1","turn_id":"U2","response_id":"r2","usage":{"input_tokens":2}}}"#,
+                r#"{"timestamp":"2026-12-01T10:00:04Z","type":"token_usage_record","payload":{"thread_id":"T1","turn_id":"U1","response_id":"r3","usage":{"input_tokens":3}}}"#,
+                TURN,
+            ],
+        );
+        let out = scan(&p, 0, serde_json::Value::Null).unwrap();
+        let rows: Vec<_> = out
+            .batch
+            .events
+            .iter()
+            .map(|e| (e.model.as_str(), e.tokens.input))
+            .collect();
+        assert_eq!(
+            rows,
+            [("gpt-6.2-sol", 1), ("unknown", 2), ("gpt-6.2-sol", 3)]
+        );
+        assert_eq!(out.ctx["pending"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn a_new_plan_with_the_same_usage_is_emitted_once() {

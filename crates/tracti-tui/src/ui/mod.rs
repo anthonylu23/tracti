@@ -104,15 +104,19 @@ fn draw_update(f: &mut Frame, release: &tracti_model::Release, can_install: bool
     f.render_widget(block, area);
     let lines = vec![
         Line::styled(
-            format!("tracti v{} → {}", env!("CARGO_PKG_VERSION"), release.tag),
+            format!("tracti v{} → {}", tracti_release::VERSION, release.tag),
             theme::strong(),
         ),
         Line::raw(""),
         Line::raw("Downloads and release notes"),
         Line::styled(release.url(), theme::accent()),
         Line::raw(""),
-        Line::raw("To install from source, run"),
-        Line::styled(crate::app::install_command(release), theme::accent()),
+        Line::raw(if release.github_tag() == "development" {
+            "Download the matching CLI archive and checksums"
+        } else {
+            "To install from source, run"
+        }),
+        Line::styled(crate::app::install_instructions(release), theme::accent()),
         Line::raw(""),
         if can_install {
             Line::styled("enter  update and restart", theme::strong())

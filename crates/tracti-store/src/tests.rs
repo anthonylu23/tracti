@@ -466,3 +466,76 @@ fn same_display_plan_with_different_internal_tiers_is_one_period() {
     assert_eq!(h[0].since, ts(1));
     assert_eq!(h[0].tier.as_deref(), Some("20x"));
 }
+
+#[test]
+fn codex_only_retires_expired_unidentified_windows_on_the_reporting_machine() {
+    let mut store = Store::open_in_memory().unwrap();
+    let reading = |account: Option<&str>, observed, reset: Option<u32>| MeterReading {
+        provider: Provider::Codex,
+        account_id: account.map(str::to_owned),
+        window_minutes: 300,
+        scope: String::new(),
+        used_percent: 20.,
+        resets_at: reset.map(ts),
+        observed_at: ts(observed),
+        plan: Some("plus".into()),
+        source: "codex_log".into(),
+    };
+    store
+        .tx(|tx| {
+            // Import the newer data first. Early as-of reads must ignore it.
+            tx.insert_meter(&reading(Some("A"), 7, Some(10)), "mac")?;
+            tx.insert_meter(&reading(Some("B"), 5, Some(9)), "mac")?;
+            tx.insert_meter(&reading(None, 2, Some(7)), "mac")?;
+            tx.insert_meter(&reading(None, 1, Some(6)), "other")?;
+            Ok(())
+        })
+        .unwrap();
+    let anonymous = |at| {
+        store
+            .meters_at(ms(ts(at)))
+            .unwrap()
+            .into_iter()
+            .find(|m| m.account_id.is_none())
+            .unwrap()
+            .machine
+    };
+    assert_eq!(anonymous(2), "mac");
+    assert_eq!(anonymous(6), "mac", "the window is still active");
+    assert_eq!(
+        anonymous(7),
+        "other",
+        "filter before ranking across machines"
+    );
+    assert_eq!(
+        store.meters().unwrap().len(),
+        3,
+        "both identified logins remain"
+    );
+
+    store
+        .tx(|tx| {
+            tx.insert_meter(&reading(Some("C"), 9, Some(13)), "other")?;
+            tx.insert_meter(&reading(None, 8, None), "mac")?;
+            tx.insert_meter(&reading(Some("A"), 12, Some(16)), "mac")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .meters()
+            .unwrap()
+            .iter()
+            .any(|m| m.account_id.is_none())
+    );
+    store
+        .tx(|tx| tx.insert_meter(&reading(Some("A"), 13, Some(17)), "mac"))
+        .unwrap();
+    assert!(
+        store
+            .meters()
+            .unwrap()
+            .iter()
+            .all(|m| m.account_id.is_some())
+    );
+}

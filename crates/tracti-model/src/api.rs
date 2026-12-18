@@ -84,9 +84,13 @@ pub struct RangeQuery {
 }
 
 pub trait TractiApi {
-    /// Stable release newer than the running client. Always checked on this
+    /// Release newer than the running client on the selected channel. Always checked on this
     /// machine, including when usage comes from a remote server.
-    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>>;
+    fn available_update(
+        &self,
+        current: &str,
+        channel: crate::UpdateChannel,
+    ) -> ApiResult<Option<crate::Release>>;
     /// `GET /v1/usage`: grouped, filtered, optionally bucketed usage.
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable>;
     /// `GET /v1/sessions`.
@@ -147,8 +151,12 @@ pub trait TractiApi {
 }
 
 impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
-    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>> {
-        (**self).available_update(current)
+    fn available_update(
+        &self,
+        current: &str,
+        channel: crate::UpdateChannel,
+    ) -> ApiResult<Option<crate::Release>> {
+        (**self).available_update(current, channel)
     }
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         (**self).usage(q)
@@ -229,8 +237,12 @@ impl<T: TractiApi + ?Sized> TractiApi for Box<T> {
 
 /// Shared between a client's worker and its UI thread (the desktop app).
 impl<T: TractiApi + ?Sized> TractiApi for std::sync::Arc<T> {
-    fn available_update(&self, current: &str) -> ApiResult<Option<crate::Release>> {
-        (**self).available_update(current)
+    fn available_update(
+        &self,
+        current: &str,
+        channel: crate::UpdateChannel,
+    ) -> ApiResult<Option<crate::Release>> {
+        (**self).available_update(current, channel)
     }
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {
         (**self).usage(q)

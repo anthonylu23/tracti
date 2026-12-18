@@ -100,7 +100,15 @@ Each line is `{timestamp, ordinal, type, payload}`.
 - OpenAI semantics: `input_tokens` **includes** `cached_input_tokens`
   (normalized to disjoint buckets); `output_tokens` includes
   `reasoning_output_tokens`; `cache_write_input_tokens` exists (0 so far).
-- `turn_context`: `turn_id`, `model`, `cwd`.
+- `turn_context`: `turn_id`, `model`, `cwd`. On 2026-12-17 a compressed
+  rollout from Codex 0.164.0-alpha.11.1 showed a usage record **40 ms
+  before** its matching turn context. Match on the turn ID across scans.
+  The collector retains up to 256 unresolved records per file. Within a
+  scan it fills in the model in place. Across scans it emits a correction
+  with the original response key, timestamp and token counts.
+- A 0.154.0 rollout inspected on the same date had
+  `session_meta.model_provider = "openrouter"` and the full model ID
+  `z-ai/glm-5.3` in the turn context. The model ID survives sync.
 - `~/.codex/session_index.jsonl`: `{id, thread_name, updated_at}`: titles.
 
 Account and plan: `~/.codex/auth.json` → `tokens.account_id` (equals
@@ -110,13 +118,24 @@ payload is decoded without verification, only for the label.
 
 ## Model prices
 
-Checked 2026-12-12 against the [models.dev v2 schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts)
-and the public [Anthropic](https://models.dev/experimental/v2.0/providers/anthropic.json),
-[OpenAI](https://models.dev/experimental/v2.0/providers/openai.json) and
-[Google](https://models.dev/experimental/v2.0/providers/google.json)
-provider documents. The endpoint is experimental. A change in format can
+Checked the [models.dev v2 schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts)
+on 2026-12-12 and refreshed the public [Anthropic](https://models.dev/experimental/v2.0/providers/anthropic.json),
+[OpenAI](https://models.dev/experimental/v2.0/providers/openai.json),
+[Google](https://models.dev/experimental/v2.0/providers/google.json) and
+[OpenRouter](https://models.dev/experimental/v2.0/providers/openrouter.json)
+provider documents on 2026-12-17. The endpoint is experimental. A change in format can
 leave Tracti using its previously accepted prices.
 
+- Checked OpenRouter on 2026-12-17 against
+  [GLM 5.3](https://openrouter.ai/z-ai/glm-5.3). Accept only exact
+  `vendor/model` IDs from this catalog. The other catalogs accept no slash.
+- For retired models absent from OpenAI's catalog, checked standard input,
+  cache-read and output rates on 2026-12-17 against OpenAI's pages for
+  [GPT-5](https://developers.openai.com/api/docs/models/gpt-5),
+  [GPT-5-Codex](https://developers.openai.com/api/docs/models/gpt-5-codex),
+  [GPT-5.1-Codex](https://developers.openai.com/api/docs/models/gpt-5.1-codex),
+  [GPT-5.1-Codex-Max](https://developers.openai.com/api/docs/models/gpt-5.1-codex-max)
+  and [GPT-5.2-Codex](https://developers.openai.com/api/docs/models/gpt-5.2-codex).
 - Check the provider ID, model key and model ID. Read `type = "chat"`
   and standard `cost.text` prices only. `input.price`, `input.cache.read`
   and `output.price` are USD per million tokens. No regional, priority or

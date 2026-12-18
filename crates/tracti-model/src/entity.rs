@@ -6,15 +6,36 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// A stable GitHub release. Only the validated tag comes from the feed.
+/// Stable is always the default for existing installations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Development,
+}
+
+/// A validated version label. Development builds share a rolling GitHub prerelease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Release {
     pub tag: String,
 }
 
 impl Release {
+    pub fn github_tag(&self) -> &str {
+        if self.tag.contains("-dev.") {
+            "development"
+        } else {
+            &self.tag
+        }
+    }
+
     pub fn url(&self) -> String {
-        format!("{}/releases/tag/{}", env!("CARGO_PKG_REPOSITORY"), self.tag)
+        format!(
+            "{}/releases/tag/{}",
+            env!("CARGO_PKG_REPOSITORY"),
+            self.github_tag()
+        )
     }
 }
 

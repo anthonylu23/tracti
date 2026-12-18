@@ -399,6 +399,7 @@ const MIN_SPIN: std::time::Duration = std::time::Duration::from_millis(900);
 
 pub struct State {
     pub view: View,
+    pub placement: Option<rune::WindowPlacement>,
     pub range: Range,
     /// Synchronous answers for headless scenes and tests.
     pub api: Option<Arc<dyn TractiApi + Send + Sync>>,
@@ -485,6 +486,7 @@ impl State {
         };
         State {
             view: View::Overview,
+            placement: None,
             range: Range::Week,
             api,
             tx: None,
@@ -1417,6 +1419,33 @@ impl State {
         self.updates.set_auto(on);
     }
 
+    pub fn set_channel(&mut self, channel: tracti_model::UpdateChannel) {
+        if !self.updates.supported()
+            || self.updates.installed.is_some()
+            || self.settings.channel == channel
+        {
+            return;
+        }
+        // An auto-update consent applies to one channel. Preserve an old
+        // desktop-only selection even when its implicit default would change.
+        let mut next = self.settings.clone();
+        next.channel = channel;
+        next.include_cli = Some(self.settings.include_cli());
+        next.auto_update = false;
+        if let Some(path) = &self.settings_path
+            && let Err(e) = next.save(path)
+        {
+            self.error(format!("can't save settings: {e:#}"));
+            return;
+        }
+        if self.settings.auto_update {
+            self.info("Auto-update turned off. Enable it again for this channel.");
+        }
+        self.settings = next;
+        self.updates
+            .selection_changed(self.settings.include_cli(), channel);
+    }
+
     pub fn toggle_include_cli(&mut self) {
         let on = !self.settings.include_cli();
         self.settings.include_cli = Some(on);
@@ -1429,7 +1458,7 @@ impl State {
                 return;
             }
         }
-        self.updates.selection_changed(on);
+        self.updates.selection_changed(on, self.settings.channel);
     }
 
     pub fn set_refresh_secs(&mut self, secs: u64) {

@@ -114,7 +114,7 @@ fn update_rows(s: &State, p: Paint) -> Vec<El> {
     let mut rows = vec![
         two_line(
             p,
-            concat!("Tracti ", env!("CARGO_PKG_VERSION")),
+            &format!("Tracti {}", tracti_release::VERSION),
             &updates.status(),
             if updates.failure.is_some() {
                 p.warn
@@ -125,6 +125,31 @@ fn update_rows(s: &State, p: Paint) -> Vec<El> {
         ),
         two_line(p, "Auto-update", updates.auto_detail(), p.muted, auto),
     ];
+    if updates.supported() && updates.installed.is_none() {
+        use tracti_model::UpdateChannel::{Development, Stable};
+        let channels = [Stable, Development];
+        rows.insert(
+            1,
+            two_line(
+                p,
+                "Update channel",
+                if s.settings.channel == Development {
+                    "Builds from main may predate Stable."
+                } else {
+                    "Published releases."
+                },
+                p.muted,
+                segmented(
+                    p,
+                    "set-channel",
+                    &["Stable", "Development"],
+                    channels.iter().position(|c| *c == s.settings.channel),
+                    102.0,
+                    move |s, i| s.set_channel(channels[i]),
+                ),
+            ),
+        );
+    }
     if updates.supported() {
         let detail = match &updates.cli {
             Some(cli) => format!("v{} · {}", cli.version(), cli.path().display()),
@@ -457,7 +482,7 @@ fn data_rows(s: &State, p: Paint) -> Vec<El> {
     rows.push(setting(
         p,
         "Version",
-        value(p, env!("CARGO_PKG_VERSION").to_string()),
+        value(p, tracti_release::VERSION.to_string()),
     ));
     rows
 }

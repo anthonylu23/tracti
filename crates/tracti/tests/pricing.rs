@@ -17,7 +17,7 @@ fn pricing_without_polls_is_the_typed_local_api_response() {
     assert!(disabled.status.success(), "{:?}", disabled.stderr);
     let parse = |s: &[u8]| serde_json::from_slice::<Vec<PricingTable>>(s).unwrap();
     let mut expected = parse(&disabled.stdout);
-    assert_eq!(expected.len(), 3);
+    assert_eq!(expected.len(), 4);
     for t in &mut expected {
         let feed = t.feed.as_mut().unwrap();
         assert!(!feed.auto_refresh);

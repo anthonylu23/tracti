@@ -70,6 +70,7 @@ pub struct Settings {
     /// Rescan and reload this often, in seconds; 0 turns the timer off.
     pub refresh_secs: u64,
     pub auto_update: bool,
+    pub channel: tracti_model::UpdateChannel,
     // An existing desktop-only opt-in must not silently gain CLI writes.
     pub include_cli: Option<bool>,
 }
@@ -81,6 +82,7 @@ impl Default for Settings {
             range: Range::Week.label().into(),
             refresh_secs: 60,
             auto_update: false,
+            channel: tracti_model::UpdateChannel::Stable,
             include_cli: None,
         }
     }
@@ -138,6 +140,7 @@ mod tests {
             range: "30d".into(),
             refresh_secs: 300,
             auto_update: true,
+            channel: tracti_model::UpdateChannel::Development,
             include_cli: Some(true),
         };
         s.save(&path).expect("save");

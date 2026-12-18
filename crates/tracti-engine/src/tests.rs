@@ -1698,3 +1698,84 @@ fn login_history_pages_keep_original_time_and_do_not_relay() {
     assert_eq!(hub.accounts().unwrap(), initial);
     assert!(hub.export(&Default::default(), 1).unwrap().plans.is_empty());
 }
+
+#[test]
+fn late_codex_model_corrects_a_synced_request_once_across_scans_and_replay() {
+    let f = fixture();
+    let file = f.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl");
+    let mut hub = other_engine(&f.home.join("peer"), "");
+    let mut agent = engine(&f);
+    // U1 already has a model, but its price must never be applied to U2.
+    append(&file, &[r#"{"timestamp":"2026-12-01T11:05:00Z","type":"token_usage_record","payload":{"thread_id":"T1","turn_id":"U2","response_id":"late","usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10}}}"#.into()]);
+    agent.scan(false).unwrap();
+    let cursor = pull(&agent, &mut hub, Default::default(), 1);
+    let before = usage_by(&hub, &[]).total;
+    assert_eq!(before.unpriced_requests, 1);
+    drop(agent);
+
+    let mut agent = engine(&f);
+    append(
+        &file,
+        &[r#"{"type":"turn_context","payload":{"turn_id":"U3","model":"gpt-5"}}"#.into()],
+    );
+    assert_eq!(agent.scan(false).unwrap().events, 0);
+    append(
+        &file,
+        &[r#"{"type":"turn_context","payload":{"turn_id":"U2","model":"gpt-6.1-sol"}}"#.into()],
+    );
+    assert_eq!(agent.scan(false).unwrap().events, 1);
+    let cursor = pull(&agent, &mut hub, cursor, 1);
+    let after = usage_by(&hub, &[]).total;
+    assert_eq!(after.unpriced_requests, 0);
+    assert_eq!(after.requests, before.requests);
+    assert_eq!(after.tokens, before.tokens);
+    assert!((after.cost.cache_read - before.cost.cache_read - 0.005).abs() < 1e-10);
+    agent.scan(true).unwrap();
+    assert!(agent.export(&cursor, 100).unwrap().events.is_empty());
+    assert_eq!(usage_by(&agent, &[]).total, after);
+}
+
+#[test]
+fn historical_codex_logs_without_a_login_do_not_create_a_second_plan() {
+    use chrono::{Duration, Utc};
+    let temp = tempfile::tempdir().unwrap();
+    let mut hub = other_engine(temp.path(), "");
+    let mut old = hub.hello_batch();
+    old.machine.name = "mac".into();
+    let t = Utc::now() - Duration::days(60);
+    let reading = |minutes, plan: &str| tracti_model::MeterReading {
+        provider: Provider::Codex,
+        account_id: None,
+        window_minutes: minutes,
+        scope: String::new(),
+        used_percent: 0.,
+        resets_at: Some(t + Duration::minutes(minutes as i64)),
+        observed_at: t,
+        plan: Some(plan.into()),
+        source: "codex_log".into(),
+    };
+    old.meters = vec![
+        reading(0, "plus"),
+        reading(300, "plus"),
+        reading(10080, "prolite"),
+    ];
+    old.meters[2].used_percent = 1.;
+    let mut current = old.clone();
+    let mut weekly = reading(10080, "prolite");
+    weekly.account_id = Some("A".into());
+    weekly.observed_at = Utc::now() - Duration::hours(2);
+    weekly.resets_at = Some(Utc::now() + Duration::days(6));
+    weekly.used_percent = 74.;
+    current.meters = vec![weekly];
+    for batch in [&old, &current, &old] {
+        hub.ingest(batch).unwrap();
+    }
+    let meters = hub.meters().unwrap();
+    assert_eq!(meters.len(), 1);
+    assert_eq!(meters[0].account_id.as_deref(), Some("A"));
+    assert_eq!(meters[0].used_percent, 74.);
+    assert_eq!(hub.forecast(&Default::default()).unwrap().len(), 1);
+    assert_eq!(hub.resets(&Default::default()).unwrap().upcoming.len(), 1);
+    let history = hub.meter_history(&Default::default()).unwrap();
+    assert_eq!(history.iter().filter(|s| s.account_id.is_none()).count(), 3);
+}

@@ -126,9 +126,15 @@ pub fn cards(
                     .iter()
                     .find(|a| a.provider == *provider && a.account_id == id)
             });
-            let plan = account
-                .and_then(|a| a.plan.clone())
-                .or_else(|| windows.iter().find_map(|f| f.plan.clone()));
+            // Window order is for display. A shorter idle window can carry
+            // a plan label from months before the latest weekly reading.
+            let plan = account.and_then(|a| a.plan.clone()).or_else(|| {
+                windows
+                    .iter()
+                    .filter(|f| f.plan.is_some())
+                    .max_by_key(|f| f.observed_at)
+                    .and_then(|f| f.plan.clone())
+            });
             let siblings = keys.iter().filter(|(p, _)| p == provider).count();
             // Several logins of one provider without labels: tell them apart.
             let short_id = (siblings > 1 && account.is_none_or(|a| a.label.is_none()))
@@ -416,6 +422,30 @@ mod tests {
             basis: ForecastBasis::Insufficient,
             stale: false,
             readings: 0,
+        }
+    }
+
+    #[test]
+    fn unidentified_plan_uses_the_newest_label_regardless_of_window_order() {
+        let now = Utc::now();
+        let mut old = forecast(Provider::Codex, 300, "", 0.);
+        old.account_id = None;
+        old.plan = Some("plus".into());
+        old.observed_at = now - chrono::Duration::days(30);
+        let mut weekly = forecast(Provider::Codex, 10080, "", 12.);
+        weekly.account_id = None;
+        weekly.plan = Some("prolite".into());
+        let mut p = PlanData {
+            forecasts: vec![old, weekly],
+            legacy: false,
+            misc: vec![],
+            resets: Resets::default(),
+        };
+        for _ in 0..2 {
+            let result = cards(&p, &[], &[], now);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].plan.as_deref(), Some("prolite"));
+            p.forecasts.reverse();
         }
     }
 

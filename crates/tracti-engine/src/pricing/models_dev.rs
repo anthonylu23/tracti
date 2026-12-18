@@ -10,22 +10,47 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tracti_model::Provider;
 
-pub(super) fn url(provider: Provider) -> String {
+// Catalogs have independent retry clocks even when they price the same
+// tool. Keep the original cache keys for databases written by v0.1.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum FeedId {
+    #[serde(rename = "claude")]
+    Anthropic,
+    #[serde(rename = "codex")]
+    OpenAi,
+    #[serde(rename = "antigravity")]
+    Google,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+impl FeedId {
+    pub(super) fn provider(self) -> Provider {
+        match self {
+            Self::Anthropic => Provider::Claude,
+            Self::OpenAi | Self::OpenRouter => Provider::Codex,
+            Self::Google => Provider::Antigravity,
+        }
+    }
+}
+
+pub(super) fn url(provider: FeedId) -> String {
     format!(
         "https://models.dev/experimental/v2.0/providers/{}.json",
         name(provider)
     )
 }
 
-fn name(provider: Provider) -> &'static str {
+fn name(provider: FeedId) -> &'static str {
     match provider {
-        Provider::Claude => "anthropic",
-        Provider::Codex => "openai",
-        Provider::Antigravity => "google",
+        FeedId::Anthropic => "anthropic",
+        FeedId::OpenAi => "openai",
+        FeedId::Google => "google",
+        FeedId::OpenRouter => "openrouter",
     }
 }
 
-pub(super) fn fetch(provider: Provider) -> Result<Vec<u8>, &'static str> {
+pub(super) fn fetch(provider: FeedId) -> Result<Vec<u8>, &'static str> {
     let mut response = ureq::get(url(provider))
         .config()
         .max_redirects(0)
@@ -40,7 +65,11 @@ pub(super) fn fetch(provider: Provider) -> Result<Vec<u8>, &'static str> {
     response
         .body_mut()
         .with_config()
-        .limit(1024 * 1024)
+        .limit(if provider == FeedId::OpenRouter {
+            4 * 1024 * 1024
+        } else {
+            1024 * 1024
+        })
         .read_to_vec()
         .map_err(|_| "invalid-body")
 }
@@ -175,18 +204,18 @@ impl Side {
     }
 }
 
-fn rates(provider: Provider, input: &Side, output: &Side) -> Rates {
+fn rates(provider: FeedId, input: &Side, output: &Side) -> Rates {
     let (short, long) = match (&input.cache.write, provider) {
         (None, _) => (None, None),
         // A single write price gives no separate long-retention quote.
         (Some(Write::Flat(price)), _) => (Some(*price), None),
-        (Some(Write::Timed(map)), Provider::Claude) => {
+        (Some(Write::Timed(map)), FeedId::Anthropic) => {
             (map.get("5m").copied(), map.get("1h").copied())
         }
-        (Some(Write::Timed(map)), Provider::Codex) => {
+        (Some(Write::Timed(map)), FeedId::OpenAi) => {
             (map.get("30m").copied(), map.get("12h").copied())
         }
-        (Some(Write::Timed(_)), Provider::Antigravity) => (None, None),
+        (Some(Write::Timed(_)), FeedId::Google | FeedId::OpenRouter) => (None, None),
     };
     Rates {
         input: input.price,
@@ -212,7 +241,7 @@ fn valid_rates(rates: &Rates) -> bool {
         .all(valid)
 }
 
-fn quote(provider: Provider, cost: Cost, now: DateTime<Utc>) -> Option<Quote> {
+fn quote(provider: FeedId, cost: Cost, now: DateTime<Utc>) -> Option<Quote> {
     let (mut input, i) = cost.text.input.resolve(now.date_naive())?;
     let (mut output, o) = cost.text.output.resolve(now.date_naive())?;
     let standard = rates(provider, &input, &output);
@@ -238,18 +267,28 @@ fn quote(provider: Provider, cost: Cost, now: DateTime<Utc>) -> Option<Quote> {
     quote.valid().then_some(quote)
 }
 
-pub(super) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        // Date-suffixed aliases resolve through their base model in lookup.
-        && super::strip_date_suffix(id) == id
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+pub(super) fn valid_id(feed: FeedId, id: &str) -> bool {
+    let component = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if id.len() > 128 {
+        return false;
+    }
+    if feed == FeedId::OpenRouter {
+        // Only exact, namespaced IDs. Never let a router replace a native
+        // model or provide wildcard matching rules.
+        id.split_once('/')
+            .is_some_and(|(vendor, model)| component(vendor) && component(model))
+    } else {
+        component(id) && super::strip_date_suffix(id) == id
+    }
 }
 
 pub(super) fn parse(
-    provider: Provider,
+    provider: FeedId,
     data: &[u8],
     now: DateTime<Utc>,
 ) -> Result<BTreeMap<String, Quote>, &'static str> {
@@ -259,7 +298,7 @@ pub(super) fn parse(
     }
     let mut models = BTreeMap::new();
     for (id, mut model) in shard.models {
-        if model["type"] != "chat" || model["id"] != id || !valid_id(&id) {
+        if model["type"] != "chat" || model["id"] != id || !valid_id(provider, &id) {
             continue;
         }
         if let Ok(cost) = serde_json::from_value(model["cost"].take())

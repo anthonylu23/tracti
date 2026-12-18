@@ -394,13 +394,30 @@ impl Store {
     /// Latest as of an inclusive millisecond. Filter before ranking so
     /// a fast peer clock cannot hide a valid earlier reading.
     pub fn meters_at(&self, at_ms: i64) -> Result<Vec<MeterWindow>> {
+        // Older Codex rollouts did not identify the login. Once this machine
+        // reports a named plan past an anonymous window's end, that window
+        // is history. Never assign it to a guessed owner. Filter before
+        // ranking so another machine's anonymous reading can still win.
         let mut stmt = self.conn.prepare(
-            "SELECT m.provider, m.account_id, m.window_minutes, m.used_percent, m.resets_at, m.observed_at, m.plan, m.source, m.machine, m.scope
+            "WITH identified AS (
+                SELECT machine, MAX(observed_at) AS last_seen
+                FROM meter_readings
+                WHERE provider = 'codex' AND account_id IS NOT NULL AND scope = ''
+                    AND observed_at <= ?1
+                GROUP BY machine
+             )
+             SELECT m.provider, m.account_id, m.window_minutes, m.used_percent, m.resets_at, m.observed_at, m.plan, m.source, m.machine, m.scope
              FROM meter_readings m
              WHERE m.rowid IN (SELECT winner FROM (
-               SELECT rowid AS winner, row_number() OVER (
-                   PARTITION BY provider, account_id, window_minutes, scope
-                   ORDER BY observed_at DESC, source, machine) AS position FROM meter_readings WHERE observed_at <= ?1
+               SELECT r.rowid AS winner, row_number() OVER (
+                   PARTITION BY r.provider, r.account_id, r.window_minutes, r.scope
+                   ORDER BY r.observed_at DESC, r.source, r.machine) AS position
+               FROM meter_readings r
+               LEFT JOIN identified i ON r.provider = 'codex' AND r.account_id IS NULL
+                   AND r.scope = '' AND r.machine = i.machine
+                   AND i.last_seen > r.observed_at
+                   AND i.last_seen >= COALESCE(r.resets_at, r.observed_at + r.window_minutes * 60000)
+               WHERE r.observed_at <= ?1 AND i.last_seen IS NULL
              ) WHERE position=1)
              ORDER BY m.provider, m.account_id, m.window_minutes, m.scope",
         )?;

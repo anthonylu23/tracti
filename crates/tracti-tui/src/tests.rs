@@ -405,7 +405,11 @@ fn add(r: &mut UsageRow, e: &Ev) {
 }
 
 impl TractiApi for Fake {
-    fn available_update(&self, _: &str) -> ApiResult<Option<tracti_model::Release>> {
+    fn available_update(
+        &self,
+        _: &str,
+        _: tracti_model::UpdateChannel,
+    ) -> ApiResult<Option<tracti_model::Release>> {
         Ok(Some(tracti_model::Release {
             tag: "v2.0.0".into(),
         }))
@@ -3481,7 +3485,9 @@ fn update_is_non_modal_until_requested_and_can_be_dismissed() {
     let (mut app, fake) = loaded();
     ch(&mut app, &fake, 'U');
     assert!(!app.show_update);
-    app.update = fake.available_update("0.1.0").unwrap();
+    app.update = fake
+        .available_update("0.1.0", tracti_model::UpdateChannel::Stable)
+        .unwrap();
     assert_has(&render(&mut app, 80, 24), "U update v2.0.0");
     ch(&mut app, &fake, 'U');
     let screen = render(&mut app, 80, 24);
@@ -3500,7 +3506,10 @@ fn update_is_non_modal_until_requested_and_can_be_dismissed() {
     ch(&mut app, &fake, 'U');
     ch(&mut app, &fake, 'd');
     assert!(app.update.is_none());
-    app.set_update(fake.available_update("0.1.0").unwrap());
+    app.set_update(
+        fake.available_update("0.1.0", tracti_model::UpdateChannel::Stable)
+            .unwrap(),
+    );
     assert!(!render(&mut app, 80, 24).contains("U update"));
     app.set_update(Some(tracti_model::Release {
         tag: "v2.0.1".into(),
@@ -3512,15 +3521,26 @@ fn update_is_non_modal_until_requested_and_can_be_dismissed() {
 }
 
 #[test]
-fn update_can_be_skipped_or_quit_with_a_tagged_install_command() {
+fn update_can_be_skipped_or_quit_with_tagged_install_instructions() {
     let (mut app, fake) = loaded();
-    assert!(tracti_view::updates::check(Fake::new(), "0.1.0", true).is_none());
-    app.update = fake.available_update("0.1.0").unwrap();
+    assert!(
+        tracti_view::updates::check(
+            Fake::new(),
+            "0.1.0",
+            tracti_model::UpdateChannel::Stable,
+            true
+        )
+        .is_none()
+    );
+    app.update = fake
+        .available_update("0.1.0", tracti_model::UpdateChannel::Stable)
+        .unwrap();
     ch(&mut app, &fake, 'U');
     ch(&mut app, &fake, 'q');
     assert!(app.quit && app.show_update);
     assert!(
-        crate::app::install_command(app.update.as_ref().unwrap()).ends_with("--tag v2.0.0 tracti")
+        crate::app::install_instructions(app.update.as_ref().unwrap())
+            .ends_with("--tag v2.0.0 tracti")
     );
 }
 
@@ -3528,7 +3548,9 @@ fn update_can_be_skipped_or_quit_with_a_tagged_install_command() {
 #[test]
 fn enter_in_update_panel_requests_install_instead_of_printing_instructions() {
     let (mut app, fake) = loaded();
-    app.update = fake.available_update("0.1.0").unwrap();
+    app.update = fake
+        .available_update("0.1.0", tracti_model::UpdateChannel::Stable)
+        .unwrap();
     ch(&mut app, &fake, 'U');
     key(&mut app, &fake, KeyCode::Enter);
     assert!(!app.quit, "unsupported installs keep the panel open");
@@ -3536,4 +3558,15 @@ fn enter_in_update_panel_requests_install_instead_of_printing_instructions() {
     assert_has(&render(&mut app, 80, 24), "enter  update and restart");
     key(&mut app, &fake, KeyCode::Enter);
     assert!(app.quit && app.install_update);
+}
+
+#[test]
+fn development_instructions_point_to_the_stamped_build() {
+    let release = tracti_model::Release {
+        tag: "v0.1.5-dev.42".into(),
+    };
+    let text = crate::app::install_instructions(&release);
+    assert!(text.contains("tracti-v0.1.5-dev.42-"));
+    assert!(text.contains("SHA256SUMS-v0.1.5-dev.42"));
+    assert!(!text.contains("cargo install"));
 }

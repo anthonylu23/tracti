@@ -77,6 +77,7 @@ Ids appear in `--json` output (`tracti projects --json`, `tracti accounts --json
 | Is the data fresh? Which machines report? | `tracti status`, `tracti machines` |
 | Which machine is free / busy? CPU, memory, GPU, temperatures, disk | `tracti compute [--machine NAME] [--history]` (peers as of their last pull: check `seen`) |
 | Rates, sources and refresh errors | `tracti pricing --json` (add `--no-poll` to inspect offline) |
+| Check pricing by catalog, including both Codex feeds | `tracti pricing --json` (identify OpenAI and OpenRouter by `feed.url`) |
 | Refresh local prices from models.dev now | `tracti pricing --refresh` (incompatible with `--remote` or `--no-poll`) |
 | Which machines could this one pull from? Why can't it pull one? | `tracti peers` (tailnet nodes and `~/.ssh/config` hosts, each tried over SSH; a few seconds) or `tracti peers probe HOST` |
 | Add or remove a machine (ask first) | `tracti peers add HOST` (refuses one that does not check out) / `tracti peers rm HOST` |

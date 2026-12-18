@@ -103,6 +103,8 @@ uses spare rows there. The full history is in `tracti accounts --history`.
 **Account card.** Title (config label, else provider) in strong, plan in
 muted, a short account id only when a provider has several unlabeled
 logins, the account's API-equivalent cost in range right-aligned (muted).
+When account metadata lacks a plan, use the most recently observed
+forecast with a plan label. The order of windows is for display only.
 Then one meter per window: `5h`, `weekly`, then model-scoped limits named
 by model (`Fable`). Label, pace and tail columns share widths across all
 cards so every meter lines up. Under the meters, when the account had

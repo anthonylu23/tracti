@@ -16,17 +16,26 @@ The app [checks GitHub](privacy.md#update-checks) on launch, every six
 hours and after waking. **Settings → Updates → Check for Updates** runs
 the same check on demand. **Refresh** still syncs usage only.
 
+- **Update channel** defaults to **Stable**. Choose **Development** for
+  preview builds from `main` when enabled by the publisher. The most recent
+  successful preview may predate Stable. Check the linked commit before
+  switching channels. The same choice applies to an included CLI. Switching
+  cancels any pending download and turns off auto-update. Re-enable it separately for the new channel.
+  If the update is already installed, restart before switching.
 - Choose **Update and Restart** in the sidebar or Settings to download,
   verify and install the update, then reopen the app with the same arguments.
+  After an update, the next launch restores the view, range, Explore
+  filters and grouping, Sessions mode, Efficiency grouping and window
+  placement where supported. Unsaved edits are excluded.
   Release notes are available separately in Settings.
 - **Include CLI and TUI** pairs the app with the local `tracti` binary shown
   in Settings. If only that binary is behind, **Update CLI and TUI** brings
   it up to date without restarting the desktop. Running terminal sessions
   pick up the change the next time they start.
 - **Auto-update** is off by default. When enabled, it installs updates in
-  the background. Choose **Restart Now** when convenient. Turning it off
-  cancels a pending automatic install. Changing the CLI selection cancels
-  the current download and checks again.
+  the background. Choose **Restart Now** when convenient or quit and
+  reopen normally. Turning it off cancels a pending automatic install.
+  Changing the CLI selection cancels the current download and checks again.
 
 New setups include a detected CLI by default. If you had already enabled
 desktop auto-update in 0.1.3, turn on **Include CLI and TUI** to extend
@@ -36,10 +45,9 @@ See [supported installations](install.md#upgrade).
 ## Running it
 
 ```sh
-cd desktop
-cargo run --release                         # this machine's database
-cargo run --release -- --remote desktop     # another machine's `tracti serve`
-scripts/bundle-mac.sh --install             # from the repo root, on macOS: tracti.app
+open ~/Applications/tracti.app              # macOS, default location
+~/.local/bin/tracti-desktop                 # Linux
+~/.local/bin/tracti-desktop --remote desktop
 ```
 
 Locally the app does what `tracti tui` does: it reads this machine's
@@ -51,7 +59,8 @@ host means `http://HOST:7878`).
 
 Other flags: `--db PATH`, `--config PATH`, `--no-scan`, `--no-pull` and
 `--no-poll`, as for the CLI. Only one copy runs at a time; a second launch
-brings the first forward. Closing the window quits the app.
+brings the first forward. A local Cargo build has a separate application
+identity and preferences. Closing the window quits the app.
 
 ## Refresh
 

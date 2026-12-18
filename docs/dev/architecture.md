@@ -175,26 +175,28 @@ a suspended process). A desktop manual check shares an in-flight request.
 Usage refreshes never trigger a check. Failures leave existing notices
 intact. The TUI remembers which tag was dismissed for the session.
 
-The desktop check worker compares the older of the app and supported local
-CLI versions with the feed, then filters each package separately. This
-allows CLI catch-up and avoids downgrades. The UI stores the CLI selection
-in `desktop.toml`. A missing selection preserves a previous desktop-only
-auto-update opt-in.
+The desktop requests the selected channel through `TractiApi`. For a
+paired check it asks for the feed relative to `0.0.0`, then compares each
+installation independently. The UI stores the channel and CLI selection
+in `desktop.toml`. A missing CLI selection preserves a previous desktop-only
+auto-update opt-in. The TUI follows its compiled channel.
 
-`tracti-release::install` uses the compiled repository URL, a stable tag
-and fixed platform names. It verifies the release SHA-256 manifest entries,
-stages only expected files beside each destination and checks the macOS
-bundle signature. The manifest and packages come from the same release,
-so verification relies on GitHub and the release publisher.
+`tracti-release::install` uses the compiled repository URL, validated tag
+and fixed platform names. It verifies SHA-256 manifest entries, stages
+only expected files beside each destination and checks the macOS bundle
+identifier and signature. Verification relies on GitHub and the publisher.
+A local `--install` stages files from the running package. First install
+uses a no-replace rename. Both upgrade paths exchange the signed
+`Contents` directory in the existing Mac bundle, preserving the directory
+referenced by Dock bookmarks. Linux and CLI upgrades exchange executables.
 
-Both files must finish staging before a paired commit. The updater checks
-file identities and uses atomic exchanges, CLI first. It exchanges the CLI
-back on desktop failure. This is not a single filesystem transaction across
-both paths. The TUI can replace its own binary after restoring the terminal.
-Only a manual desktop install requests an immediate restart. A background
-install waits for the user. Restart uses the saved installation path because
-Linux can report a deleted executable after exchange. The new process waits
-for the previous one using Rune's single-instance handoff.
+Both packages finish staging before a paired commit. The updater locks
+and checks the original installations, exchanges the CLI first and rolls
+it back on desktop failure. The two paths are separate transactions.
+Only a manual desktop install requests an immediate restart. Linux uses
+the saved path and Rune's parent handoff because the previous executable
+has been unlinked. On macOS a helper waits for the parent to exit before
+asking Launch Services to open the installed bundle normally.
 
 To cut a stable release, set the workspace versions in `Cargo.toml` and
 `desktop/Cargo.toml` together, adjust incompatible path dependency versions,
@@ -203,6 +205,20 @@ regenerate both lockfiles and run CI on the commit. Push a matching
 checks both versions, builds native Linux and macOS archives for the CLI
 and desktop, and publishes them together with SHA-256 checksums and
 generated notes. The macOS bundle uses the existing ad hoc signature.
+
+Development publication is disabled unless the repository Actions
+variable `TRACTI_PUBLISH_DEVELOPMENT` is `true`. A push to `main` must
+pass both CI matrices. The reusable release workflow stamps
+`TRACTI_BUILD_VERSION=MAJOR.MINOR.PATCH-dev.RUN_NUMBER` into both builds.
+The rolling `development` prerelease title is the version prefixed by `v`.
+Versioned archives and `SHA256SUMS-v…` are uploaded before changing the title.
+The listed source commit in the release notes identifies the build.
+Publishing is serialized. GitHub can replace a pending publish job with a
+newer one. Older run numbers cannot supersede newer releases. The previous package
+set remains available for in-flight downloads. Run
+`scripts/test-development.sh` to check publication offline. Stable ignores
+all prereleases. An explicit channel change allows moving between Stable
+and Development at the same base version, never to an earlier base.
 
 Every sync batch, probes included, carries `MachineInfo.version`.
 `machines()` and probes report it. Only the sync protocol number determines
@@ -408,6 +424,14 @@ before grouping by reset time. Forecasts, reset detection, calibration
 and plan-based allocations respect these boundaries. Token and cost
 queries continue to cover the requested time range.
 
+Codex logs can predate account IDs. For current plan-wide meters,
+`Store::meters_at` excludes an anonymous window when a later identified
+Codex reading on the same machine reaches or passes its reset. If the reset
+is absent, use one window length from observation. Apply the query time
+cutoff to both sides and filter before ranking across machines. This keeps
+current anonymous windows visible and leaves the raw meter history,
+unscheduled resets and peer exports intact.
+
 ## Plan meters
 
 A meter is one (provider, account, window length, scope). The scope is
@@ -532,7 +556,12 @@ returns the effective tables with rates, source and refresh status.
 Reading the API never starts a download.
 
 The local CLI and the existing UI and server background workers call
-`Engine::poll_pricing`. Each provider is due after 24 hours, or 15 minutes
+`Engine::poll_pricing`. Codex uses two independently refreshed catalogs.
+OpenAI prices native IDs. OpenRouter prices exact `vendor/model` IDs,
+without date or effort suffix removal. Use `feed.url` to distinguish
+the two Codex tables. The cached keys for the original three catalogs
+stay unchanged, with `openrouter` added as a fourth key.
+Each catalog is due after 24 hours, or 15 minutes
 after failure. A one-minute lease in SQLite `meta` coordinates clients.
 The engine downloads in parallel outside the transaction, then checks the
 lease again before publishing. Missing IDs or incomplete replacements

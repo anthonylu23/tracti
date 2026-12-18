@@ -2,6 +2,9 @@
 # See https://developers.openai.com/api/docs/pricing.md for tier rates.
 # Cache writes cover 30 minutes (short) or 12 hours (long).
 # Reasoning tokens count as output.
+# Retired GPT-5, GPT-5-Codex, GPT-5.1-Codex, GPT-5.1-Codex-Max and
+# GPT-5.2-Codex rates verified 2026-12-17 at
+# https://developers.openai.com/api/docs/models/<model-id>.
 # Refresh the offline snapshot with the pricing_snapshot example.
 
 [meta]
@@ -51,6 +54,18 @@ input = 0.15
 cache_read = 0.075
 output = 0.6
 web_search_per_1k = 10.0
+
+[[model]]
+match = ["gpt-5", "gpt-5-codex", "gpt-5.1-codex", "gpt-5.1-codex-max"]
+input = 1.25
+cache_read = 0.125
+output = 10.0
+
+[[model]]
+match = ["gpt-5.2-codex"]
+input = 1.75
+cache_read = 0.175
+output = 14.0
 
 [[model]]
 match = ["gpt-5-search-api"]

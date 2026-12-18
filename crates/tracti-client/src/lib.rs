@@ -287,8 +287,12 @@ fn read_events(mut reader: impl BufRead, tx: &Sender<UpdateEvent>) {
 }
 
 impl TractiApi for HttpClient {
-    fn available_update(&self, current: &str) -> ApiResult<Option<tracti_model::Release>> {
-        tracti_release::available_update(current)
+    fn available_update(
+        &self,
+        current: &str,
+        channel: tracti_model::UpdateChannel,
+    ) -> ApiResult<Option<tracti_model::Release>> {
+        tracti_release::available_update(current, channel)
     }
 
     fn usage(&self, q: &UsageQuery) -> ApiResult<UsageTable> {

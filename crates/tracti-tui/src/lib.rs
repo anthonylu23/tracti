@@ -139,14 +139,16 @@ pub fn run(
         if install && let Some(target) = installation {
             use std::os::unix::process::CommandExt;
             eprintln!("Installing {}…", release.tag);
-            target.prepare(&release)?.install()?;
+            target
+                .prepare(&release, tracti_release::build_channel())?
+                .install()?;
             return Err(std::process::Command::new(target.path())
                 .args(std::env::args_os().skip(1))
                 .exec()
                 .into());
         }
-        // Leave a selectable URL and command in the normal shell buffer.
-        println!("{}\n{}", release.url(), app::install_command(&release));
+        // Leave a selectable URL and instructions in the normal shell buffer.
+        println!("{}\n{}", release.url(), app::install_instructions(&release));
     }
     // The worker exits once it sees the closed channels; it is not joined
     // so quitting never waits on a slow scan.

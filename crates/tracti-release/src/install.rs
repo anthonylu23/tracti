@@ -12,7 +12,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
-use tracti_model::Release;
+use tracti_model::{Release, UpdateChannel};
+
+mod local;
+pub use local::install_desktop;
+
+pub const APP_ID: &str = "io.github.anthonylu23.tracti";
 
 const CLI: &str = "tracti";
 const BINARY: &str = "tracti-desktop";
@@ -69,6 +74,23 @@ fn identity(path: &Path) -> Result<(u64, u64, i64, i64)> {
     Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
+/// A Cargo run must not steal the installed app's single-instance claim or preferences.
+pub fn development_build(exe: &Path) -> bool {
+    if cfg!(debug_assertions)
+        || exe
+            .ancestors()
+            .any(|p| p.join(".rustc_info.json").is_file())
+    {
+        return true;
+    }
+    // A developer bundle copied out of target/ keeps its separate identity.
+    #[cfg(target_os = "macos")]
+    if exe.ends_with(MAC_EXE) {
+        return check_identifier(exe.ancestors().nth(3).unwrap()).is_err();
+    }
+    false
+}
+
 impl Installation {
     pub fn current_desktop() -> Result<Self> {
         let package = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -78,10 +100,7 @@ impl Installation {
         };
         let exe = std::env::current_exe()?.canonicalize()?;
         ensure!(
-            !cfg!(debug_assertions)
-                && !exe
-                    .ancestors()
-                    .any(|p| p.join(".rustc_info.json").is_file()),
+            !development_build(&exe),
             "Install a release outside the Cargo build directory"
         );
         Self::at(package, exe)
@@ -95,14 +114,9 @@ impl Installation {
         &self.version
     }
 
-    pub fn needs(&self, release: &Release) -> bool {
-        release
-            .tag
-            .strip_prefix('v')
-            .and_then(|tag| Version::parse(tag).ok())
-            .is_some_and(|v| {
-                v.pre.is_empty() && v.build.is_empty() && v.cmp_precedence(&self.version).is_gt()
-            })
+    pub fn needs(&self, release: &Release, channel: UpdateChannel) -> bool {
+        release.tag.starts_with('v')
+            && crate::is_newer(&release.tag, &self.version.to_string(), channel)
     }
 
     /// The terminal can replace only its own supported installation.
@@ -140,27 +154,41 @@ impl Installation {
             Package::Linux | Package::Cli => executable.clone(),
             Package::Mac => executable.ancestors().nth(3).unwrap().to_owned(),
         };
+        if matches!(package, Package::Mac) {
+            check_bundle_dirs(&path)?;
+        }
         let identity = identity(&executable)?;
         Ok(Self {
             package,
-            version: Version::parse(env!("CARGO_PKG_VERSION"))?,
+            version: Version::parse(crate::VERSION)?,
             path,
             executable,
             identity,
         })
     }
 
-    pub fn prepare(&self, release: &Release) -> Result<Prepared> {
+    pub fn prepare(&self, release: &Release, channel: UpdateChannel) -> Result<Prepared> {
         let tag = &release.tag;
-        ensure!(self.needs(release), "expected a newer stable release");
+        ensure!(
+            self.needs(release, channel),
+            "expected a newer release on this channel"
+        );
         let component = if matches!(self.package, Package::Cli) {
             CLI
         } else {
             BINARY
         };
-        let base = format!("{}/releases/download/{tag}", env!("CARGO_PKG_REPOSITORY"));
+        let base = format!(
+            "{}/releases/download/{}",
+            env!("CARGO_PKG_REPOSITORY"),
+            release.github_tag()
+        );
         let name = format!("{component}-{tag}-{}.tar.gz", self.package.target());
-        let sums = download(&format!("{base}/SHA256SUMS"), 64 * 1024)?;
+        let manifest = match channel {
+            UpdateChannel::Stable => "SHA256SUMS".to_owned(),
+            UpdateChannel::Development => format!("SHA256SUMS-{tag}"),
+        };
+        let sums = download(&format!("{base}/{manifest}"), 64 * 1024)?;
         let digest = checksum(std::str::from_utf8(&sums)?, &name)?;
         let archive = download(&format!("{base}/{name}"), ARCHIVE_LIMIT)?;
         self.stage(&archive, digest)
@@ -171,24 +199,65 @@ impl Installation {
             format!("{:x}", Sha256::digest(bytes)) == expected,
             "archive checksum mismatch"
         );
-        let dir = tempfile::Builder::new()
-            .prefix(".tracti-update-")
-            .tempdir_in(self.path.parent().context("missing install directory")?)
-            .context("cannot write to the install directory")?;
+        let dir = staging_dir(&self.path)?;
         unpack(self.package, bytes, dir.path())?;
-        #[cfg(target_os = "macos")]
         if matches!(self.package, Package::Mac) {
-            let status = std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict"])
-                .arg(dir.path().join(BUNDLE))
-                .status()?;
-            ensure!(status.success(), "invalid app signature");
+            verify_bundle(&dir.path().join(BUNDLE))?;
         }
         Ok(Prepared {
             dir,
             original: self.clone(),
         })
     }
+}
+
+fn staging_dir(path: &Path) -> Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(".tracti-update-")
+        .tempdir_in(path.parent().context("missing install directory")?)
+        .context("cannot write to the install directory")
+}
+
+fn check_bundle_dirs(bundle: &Path) -> Result<()> {
+    for dir in [
+        bundle.to_owned(),
+        bundle.join("Contents"),
+        bundle.join("Contents/MacOS"),
+    ] {
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "expected a real app directory"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_identifier(bundle: &Path) -> Result<()> {
+    let id = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()?;
+    ensure!(
+        id.status.success() && std::str::from_utf8(&id.stdout)?.trim() == APP_ID,
+        "unexpected app identifier"
+    );
+    Ok(())
+}
+
+fn verify_bundle(bundle: &Path) -> Result<()> {
+    check_bundle_dirs(bundle)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        check_identifier(bundle)?;
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(bundle)
+            .status()?;
+        ensure!(status.success(), "invalid app signature");
+    }
+    Ok(())
 }
 
 /// Cargo and the per-user binary directory are the install locations
@@ -374,18 +443,22 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn install(self) -> Result<()> {
-        self.check()?;
+        let _lock = self.lock()?;
         self.exchange()
     }
 
     /// Commit a staged CLI first. Its previous binary stays in the staging
     /// directory until the desktop exchange succeeds, so we can undo it.
     pub fn install_with_cli(self, cli: Prepared) -> Result<()> {
-        self.check()?;
-        cli.check()?;
+        let _app = self.lock()?;
+        let _cli = cli.lock()?;
+        // The lock on the old CLI follows it into staging. Also hold the
+        // replacement through rollback so a second updater can't take it.
+        let replacement = File::open(cli.dir.path().join(CLI))?;
+        replacement.try_lock()?;
         cli.exchange()?;
-        if let Err(e) = self.install() {
-            if cli.exchange().is_err() {
+        if let Err(e) = self.check().and_then(|()| self.exchange()) {
+            if cli.rollback_cli(&replacement).is_err() {
                 let backup = cli.dir.keep();
                 anyhow::bail!(
                     "desktop install failed and CLI rollback failed. Backup in {}",
@@ -395,6 +468,30 @@ impl Prepared {
             return Err(e);
         }
         Ok(())
+    }
+
+    fn rollback_cli(&self, replacement: &File) -> Result<()> {
+        let current = fs::symlink_metadata(&self.original.path)?;
+        let expected = replacement.metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (expected.dev(), expected.ino()),
+            "CLI replaced separately"
+        );
+        self.exchange()
+    }
+
+    fn lock(&self) -> Result<File> {
+        let old = &self.original;
+        // The Mac bundle directory survives each upgrade. Serialize source
+        // installs with background commits, then recheck the executable.
+        if matches!(old.package, Package::Mac) {
+            check_bundle_dirs(&old.path)?;
+        }
+        let file = File::open(&old.path)?;
+        file.try_lock()
+            .context("another installation is in progress")?;
+        self.check()?;
+        Ok(file)
     }
 
     fn check(&self) -> Result<()> {
@@ -408,14 +505,15 @@ impl Prepared {
 
     fn exchange(&self) -> Result<()> {
         let old = &self.original;
-        renameat_with(
-            CWD,
-            self.dir.path().join(old.package.name()),
-            CWD,
-            &old.path,
-            RenameFlags::EXCHANGE,
-        )
-        .context("cannot replace the installed package")?;
+        let staged = self.dir.path().join(old.package.name());
+        // Keep the directory referenced by Finder aliases and Dock bookmarks.
+        // Contents is the complete signed unit, including resources and plist.
+        let (from, to) = match old.package {
+            Package::Mac => (staged.join("Contents"), old.path.join("Contents")),
+            _ => (staged, old.path.clone()),
+        };
+        renameat_with(CWD, from, CWD, to, RenameFlags::EXCHANGE)
+            .context("cannot replace the installed package")?;
         Ok(())
     }
 }
@@ -477,7 +575,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = Installation::fixture(dir.path());
         for tag in ["v0.1.0", "v1.2.0-beta", "v9.9.9/invalid", "v1.2.3+test"] {
-            assert!(old.prepare(&Release { tag: tag.into() }).is_err());
+            assert!(
+                old.prepare(&Release { tag: tag.into() }, UpdateChannel::Stable)
+                    .is_err()
+            );
         }
         assert!(
             old.stage(&archive(BINARY, tar::EntryType::Regular), "bad")
@@ -498,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn exchanges_the_whole_mac_bundle_including_resources() {
+    fn mac_upgrade_keeps_bundle_identity_and_exchanges_all_signed_contents() {
         let root = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir_in(root.path()).unwrap();
         for (base, content) in [(root.path(), b"old"), (dir.path(), b"new")] {
@@ -509,10 +610,35 @@ mod tests {
             }
         }
         let original = Installation::at(Package::Mac, root.path().join(MAC_EXE)).unwrap();
+        let bundle = root.path().join(BUNDLE);
+        let id = fs::metadata(&bundle).unwrap().ino();
+        let contents = fs::metadata(bundle.join("Contents")).unwrap().ino();
+        fs::write(bundle.join("Contents/obsolete"), b"old").unwrap();
         Prepared { dir, original }.install().unwrap();
+        assert_eq!(fs::metadata(&bundle).unwrap().ino(), id);
+        assert_ne!(
+            fs::metadata(bundle.join("Contents")).unwrap().ino(),
+            contents
+        );
+        assert!(!bundle.join("Contents/obsolete").exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         for file in MAC_FILES {
             assert_eq!(fs::read(root.path().join(file)).unwrap(), b"new");
         }
+    }
+
+    #[test]
+    fn a_competing_commit_cannot_install_a_stale_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Installation::fixture(dir.path());
+        let one = original.fixture_update();
+        let second = original.fixture_update();
+        let lock = one.lock().unwrap();
+        assert!(second.lock().is_err());
+        drop(lock);
+        one.install().unwrap();
+        assert!(second.install().is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -560,12 +686,26 @@ mod pair_tests {
     }
 
     #[test]
+    fn rollback_leaves_an_independent_cli_replacement_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Installation::fixture_cli(dir.path(), "0.1.0");
+        let update = cli.fixture_update();
+        let replacement = File::open(update.dir.path().join(CLI)).unwrap();
+        update.exchange().unwrap();
+        fs::rename(dir.path().join(CLI), dir.path().join("other")).unwrap();
+        fs::write(cli.path(), b"installed elsewhere").unwrap();
+        assert!(update.rollback_cli(&replacement).is_err());
+        assert_eq!(fs::read(cli.path()).unwrap(), b"installed elsewhere");
+        assert_eq!(fs::read(update.dir.path().join(CLI)).unwrap(), b"old");
+    }
+
+    #[test]
     fn stale_cli_blocks_both_installations_and_never_downgrades() {
         let dir = tempfile::tempdir().unwrap();
         let app = Installation::fixture(dir.path());
         let cli = Installation::fixture_cli(dir.path(), "2.0.0");
         for tag in ["v1.9.9", "v2.0.0", "v3.0.0-beta", "v3.0.0+build"] {
-            assert!(!cli.needs(&Release { tag: tag.into() }));
+            assert!(!cli.needs(&Release { tag: tag.into() }, UpdateChannel::Stable));
         }
         let terminal = cli.fixture_update();
         fs::write(cli.path(), b"upgraded separately").unwrap();

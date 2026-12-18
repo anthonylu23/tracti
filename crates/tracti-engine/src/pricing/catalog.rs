@@ -3,7 +3,7 @@
 //! snapshot under their write lock, even in a long-lived second engine.
 
 use super::models_dev::{self, Quote};
-use super::{BUILTIN, ModelPrice, PriceBook, Rates};
+use super::{BUILTIN, FeedId, ModelPrice, PriceBook, Rates};
 use crate::{Engine, PRICING_FP_KEY};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -25,7 +25,7 @@ struct Feed {
     prices: Prices,
 }
 
-type Catalog = BTreeMap<Provider, Feed>;
+type Catalog = BTreeMap<FeedId, Feed>;
 type Prices = BTreeMap<String, Quote>;
 type Download = Result<Prices, &'static str>;
 
@@ -84,7 +84,7 @@ impl Feed {
         Ok(())
     }
 
-    fn status(&self, provider: Provider, auto_refresh: bool) -> PricingFeed {
+    fn status(&self, provider: FeedId, auto_refresh: bool) -> PricingFeed {
         PricingFeed {
             url: models_dev::url(provider),
             auto_refresh,
@@ -129,12 +129,24 @@ impl Quote {
 }
 
 impl PriceBook {
+    pub(super) fn feed_id(&self, index: usize) -> Option<FeedId> {
+        let &(id, _, _) = BUILTIN.get(index)?;
+        // A read-only connection may see a v0.1.6 baseline with an override
+        // in the slot now occupied by the OpenRouter table.
+        if id == FeedId::OpenRouter
+            && self.files[index].meta.source != Self::snapshot().files[index].meta.source
+        {
+            return None;
+        }
+        Some(id)
+    }
+
     /// Replace matching IDs in the bundled tables only. In particular a
     /// change to Fable must not change its separately published Mythos alias.
     fn overlay(&self, catalog: &Catalog) -> Self {
         let mut book = self.clone();
-        for file in book.files.iter_mut().take(BUILTIN.len()) {
-            let Some(feed) = catalog.get(&file.meta.provider) else {
+        for (index, file) in book.files.iter_mut().enumerate().take(BUILTIN.len()) {
+            let Some(feed) = self.feed_id(index).and_then(|id| catalog.get(&id)) else {
                 continue;
             };
             for model in &mut file.models {
@@ -154,8 +166,9 @@ impl PriceBook {
             .enumerate()
             .map(|(index, file)| {
                 let meta = &file.meta;
-                let user = index >= BUILTIN.len();
-                let feed = catalog.get(&meta.provider).unwrap_or(&empty);
+                let id = self.feed_id(index);
+                let user = id.is_none();
+                let feed = id.and_then(|id| catalog.get(&id)).unwrap_or(&empty);
                 let models = file
                     .models
                     .iter()
@@ -193,7 +206,7 @@ impl PriceBook {
                     source: meta.source.clone(),
                     priced_from: meta.priced_from.clone(),
                     models,
-                    feed: (!user).then(|| feed.status(meta.provider, auto_refresh)),
+                    feed: id.map(|id| feed.status(id, auto_refresh)),
                 }
             })
             .collect()
@@ -225,7 +238,7 @@ impl Engine {
         let mut catalog = Catalog::new();
         for (key, value) in feeds {
             let (Ok(provider), Ok(mut feed)) = (
-                key.parse::<Provider>(),
+                serde_json::from_value::<FeedId>(serde_json::Value::String(key)),
                 serde_json::from_value::<Feed>(value),
             ) else {
                 continue;
@@ -234,7 +247,7 @@ impl Engine {
                 continue;
             }
             feed.prices
-                .retain(|id, quote| models_dev::valid_id(id) && quote.valid());
+                .retain(|id, quote| models_dev::valid_id(provider, id) && quote.valid());
             if !feed.prices.is_empty() || feed.error.is_some() {
                 catalog.insert(provider, feed);
             }
@@ -287,10 +300,10 @@ impl Engine {
             if self.store.meta_get(BASE)?.as_deref() != Some(&base) {
                 // An upgraded snapshot can have more complete coverage than
                 // entries accepted by an older build.
-                for (&provider, feed) in &mut catalog {
+                for (&feed_id, feed) in &mut catalog {
                     feed.prices.retain(|id, quote| {
                         PriceBook::snapshot()
-                            .lookup_in(provider, id)
+                            .lookup_in(feed_id.provider(), id)
                             .is_none_or(|(_, bundled)| quote.covers(bundled))
                     });
                 }
@@ -309,7 +322,7 @@ impl Engine {
         })
     }
 
-    /// Check all three public provider catalogs when due. Never called by
+    /// Check all public provider catalogs when due. Never called by
     /// opening an engine, a hook, an export or a remote read.
     pub fn poll_pricing(&self, force: bool) -> Result<PricePollReport> {
         self.poll_pricing_with(force, Utc::now(), models_dev::fetch)
@@ -319,7 +332,7 @@ impl Engine {
         &self,
         force: bool,
         now: DateTime<Utc>,
-        fetch: impl Fn(Provider) -> Result<Vec<u8>, &'static str> + Sync,
+        fetch: impl Fn(FeedId) -> Result<Vec<u8>, &'static str> + Sync,
     ) -> Result<PricePollReport> {
         if !force && !self.config.pricing.auto_refresh {
             return Ok(PricePollReport::default());
@@ -344,7 +357,7 @@ impl Engine {
         report
     }
 
-    fn claim_refresh(&self, force: bool, now: DateTime<Utc>, stamp: &str) -> Result<Vec<Provider>> {
+    fn claim_refresh(&self, force: bool, now: DateTime<Utc>, stamp: &str) -> Result<Vec<FeedId>> {
         self.store.tx_shared(|tx| {
             if let Some(start) = self
                 .store
@@ -356,8 +369,9 @@ impl Engine {
                 return Ok(Vec::new());
             }
             let catalog = self.catalog()?;
-            let due: Vec<_> = Provider::ALL
-                .into_iter()
+            let due: Vec<_> = BUILTIN
+                .iter()
+                .map(|&(id, _, _)| id)
                 .filter(|p| force || catalog.get(p).is_none_or(|feed| feed.due(now)))
                 .collect();
             if !due.is_empty() {
@@ -369,7 +383,7 @@ impl Engine {
 
     fn publish_prices(
         &self,
-        results: Vec<(Provider, Download)>,
+        results: Vec<(FeedId, Download)>,
         now: DateTime<Utc>,
         stamp: &str,
     ) -> Result<PricePollReport> {
@@ -383,17 +397,17 @@ impl Engine {
             let base = self.active_base()?;
             let mut previous = base.overlay(&catalog);
             previous.files.truncate(BUILTIN.len());
-            for (provider, result) in results {
-                let feed = catalog.entry(provider).or_default();
+            for (feed_id, result) in results {
+                let feed = catalog.entry(feed_id).or_default();
                 feed.last_attempt = Some(now);
-                match result.and_then(|prices| feed.merge(provider, prices, &previous)) {
+                match result.and_then(|prices| feed.merge(feed_id.provider(), prices, &previous)) {
                     Ok(()) => {
                         feed.last_success = Some(now);
                         feed.error = None;
                     }
                     Err(error) => {
                         feed.error = Some(error.to_owned());
-                        report.errors.push((provider, error));
+                        report.errors.push((feed_id.provider(), error));
                     }
                 }
             }
@@ -407,10 +421,10 @@ impl Engine {
 
 /// No database locks are held during network access or response parsing.
 fn download(
-    due: Vec<Provider>,
+    due: Vec<FeedId>,
     now: DateTime<Utc>,
-    fetch: &(impl Fn(Provider) -> Result<Vec<u8>, &'static str> + Sync),
-) -> Vec<(Provider, Download)> {
+    fetch: &(impl Fn(FeedId) -> Result<Vec<u8>, &'static str> + Sync),
+) -> Vec<(FeedId, Download)> {
     std::thread::scope(|scope| {
         let workers: Vec<_> = due
             .into_iter()

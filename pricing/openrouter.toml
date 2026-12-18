@@ -1,0 +1,15 @@
+# OpenRouter standard text prices in USD per 1M tokens.
+# Cross-checked against https://openrouter.ai/z-ai/glm-5.3 on 2026-12-17.
+
+[meta]
+provider = "codex"
+as_of = "2026-12-17"
+source = "https://models.dev/experimental/v2.0/providers/openrouter.json"
+web_search_per_1k = 0.0
+priced_from = []
+
+[[model]]
+match = ["z-ai/glm-5.3"]
+input = 0.0697
+cache_read = 0.0689
+output = 1.4

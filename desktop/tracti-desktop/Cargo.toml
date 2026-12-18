@@ -12,6 +12,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tempfile = "3.27.0"
 tracti-release = { path = "../../crates/tracti-release" }
 anyhow = "1.0.105"
 chrono = "0.4.45"
@@ -29,6 +30,5 @@ tracti-view = { path = "../../crates/tracti-view" }
 tooling = ["rune/tooling"]
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tracti-release = { path = "../../crates/tracti-release", features = ["test-fixtures"] }
 tracti-collect = { path = "../../crates/tracti-collect" }

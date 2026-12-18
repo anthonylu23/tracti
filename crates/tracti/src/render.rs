@@ -789,7 +789,16 @@ pub fn pricing(tables: &[tracti_model::PricingTable]) {
             let success = feed
                 .last_success
                 .map_or_else(|| "never".into(), |t| t.to_rfc3339());
-            let mut status = format!("{} models.dev last success {success}", file.provider);
+            let catalog = feed
+                .url
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(".json");
+            let mut status = format!(
+                "{} models.dev ({catalog}) last success {success}",
+                file.provider
+            );
             if let Some(error) = &feed.error {
                 status.push_str(&format!(" (last attempt failed, {error})"));
             }

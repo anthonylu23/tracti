@@ -13,7 +13,7 @@ use tracti_model::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "tracti", version, about = "Usage tracker and allocator for agentic coding tools", long_about = None)]
+#[command(name = "tracti", version = tracti_release::VERSION, about = "Usage tracker and allocator for agentic coding tools", long_about = None)]
 pub struct Cli {
     /// Print the raw API response as JSON.
     #[arg(long, global = true)]
@@ -1063,7 +1063,8 @@ fn run_tui(cli: &Cli) -> Result<()> {
         let opts = tracti_tui::TuiOptions {
             update_check: tracti_view::updates::check(
                 client.clone(),
-                env!("CARGO_PKG_VERSION"),
+                tracti_release::VERSION,
+                tracti_release::build_channel(),
                 cli.no_poll,
             ),
             ..Default::default()
@@ -1090,8 +1091,12 @@ fn run_tui(cli: &Cli) -> Result<()> {
         background.spawn(open(cli)?)?
     };
     let (events, sync) = running.map(|r| (r.events, r.sync)).unzip();
-    let update_check =
-        tracti_view::updates::check(shared.clone(), env!("CARGO_PKG_VERSION"), cli.no_poll);
+    let update_check = tracti_view::updates::check(
+        shared.clone(),
+        tracti_release::VERSION,
+        tracti_release::build_channel(),
+        cli.no_poll,
+    );
     tracti_tui::run(
         Box::new(shared),
         events,

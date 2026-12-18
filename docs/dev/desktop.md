@@ -38,15 +38,29 @@ cd desktop
 cargo run --release                         # this machine's database
 cargo run --release -- --remote desktop     # another machine's `tracti serve`
 cargo run --release -- --db /tmp/copy.db --no-pull --no-poll
-scripts/bundle-mac.sh [--install]           # from the repo root: tracti.app
+cargo run --locked --release -- --install  # Linux
+cd ..
+scripts/bundle-mac.sh                      # macOS, Tracti Dev
+scripts/bundle-mac.sh --install            # macOS, install production app
 ```
+
+Use `tracti-desktop --version` to check a package without opening the UI.
+Both `--version` and `--install` run before the single-instance check.
 
 Flags: `--remote HOST`, `--db PATH`, `--config PATH`, `--no-scan`,
 `--no-pull`, `--no-poll`. Locally the app does what `tracti tui` does: scans
 before each refresh, pulls peers and polls plan meters in the background
-(`tracti_sync::background`), on a database connection of its own. Only one
-copy runs at a time; a second launch brings the first forward. Closing the
+(`tracti_sync::background`), on a database connection of its own. A
+second launch with the same identity brings the first forward. Closing the
 window quits the app.
+
+Cargo runs use `io.github.anthonylu23.tracti.dev` and `desktop-dev.toml`.
+They share the normal usage database unless given `--db`. For CI,
+`scripts/bundle-mac.sh --release` produces the production app in the build
+tree. The `--install` script builds in a temporary directory and runs that
+bundle's installer before cleaning up. Installed apps use
+`io.github.anthonylu23.tracti` for the Mac bundle, Linux launcher and
+Rune single-instance ID.
 
 ## Loading and refresh
 
@@ -65,7 +79,7 @@ minutes (pace and "ago" move with the clock). Refresh also pulls every peer
 and polls plan meters at once (`tracti_sync::background::SyncNow`) and reads
 `Syncing…` until that pass is done. The TUI follows the same model.
 
-Preferences live in `desktop.toml` beside `config.toml`; data settings
+Installed app preferences live in `desktop.toml` beside `config.toml`; data settings
 (peers, meters) stay in `config.toml`. `--db` and headless runs never read
 or write `desktop.toml`.
 
@@ -100,7 +114,16 @@ Interactive runs poll the [shared release checker](architecture.md#versions-and-
 on the regular UI tick. Settings persists `auto_update` in `desktop.toml`.
 The desktop download worker stages the selected packages. The UI commits
 them on a manual request or while auto-update is still enabled. A change
-to `include_cli` discards the pending result and triggers a new check.
+to `include_cli` or `channel` discards the pending result and triggers a
+new check. Switching channels clears auto-update consent. Tracti saves
+window placement and navigation before starting the new app, or in Rune's
+quit hook for a background update followed by a normal quit.
+`restart.rs` consumes that private file only for the expected version.
+The macOS test in `tracti-release` signs disposable bundles and resolves a
+Foundation bookmark across a source rebuild and a staged archive upgrade.
+For a Dock smoke test, pin a test installation, exercise both paths, quit
+and reopen from the original pin. Check that the app directory's inode and
+the pinned path stayed put, the version changed, and only one icon appears.
 Headless runs never fetch release metadata.
 
 ## Updating Rune

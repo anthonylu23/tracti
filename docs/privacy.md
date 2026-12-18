@@ -41,20 +41,25 @@ reach the database.
 
 ## Update checks
 
-The TUI and desktop app request
+By default the TUI and desktop app request
 `https://api.github.com/repos/anthonylu23/tracti/releases/latest` at launch,
-every six hours and after sleep, including in remote mode. Desktop Settings
-also offers an on-demand check. GitHub sees the requesting IP address and
+every six hours and after sleep, including in remote mode. Development
+uses `https://api.github.com/repos/anthonylu23/tracti/releases/tags/development`.
+Desktop Settings also offers an on-demand check. GitHub sees the requesting IP address and
 a `tracti` user agent. The request includes no credentials, installed
 version, machine name or usage data. Version comparison happens locally.
 Other commands and headless desktop runs skip checks.
 
 For a manual or automatic in-app install, Tracti requests the selected
-release's checksum file and the relevant desktop or CLI archives from
-GitHub and its download service. With CLI updates selected, the desktop runs
+release's checksum file (`SHA256SUMS-v…` on Development) and the relevant
+desktop or CLI archives from GitHub and its download service. With CLI updates selected, the desktop runs
 the supported local CLI with `--version`. The CLI path and version stay
 on the machine. The archive name identifies the release, OS and CPU architecture.
 Auto-update defaults to off and is stored locally in `desktop.toml`.
+Before restarting or quitting after a desktop update, Tracti writes window placement,
+navigation preferences and Explore filter IDs to `desktop.restart.toml`
+beside the settings file. The next regular launch consumes it once.
+This file excludes unsaved editor contents and is never sent to GitHub.
 
 Set `TRACTI_NO_UPDATE_CHECK=1` to disable release checks and downloads,
 including manual checks. Passing `--no-poll` also disables automatic
@@ -63,8 +68,8 @@ model-price and plan-usage polls.
 ## Model prices
 
 Local usage reads and `tracti pricing` can fetch the public Anthropic,
-OpenAI and Google catalogs from
-`https://models.dev/experimental/v2.0/providers/{anthropic,openai,google}.json`.
+OpenAI, Google and OpenRouter catalogs from
+`https://models.dev/experimental/v2.0/providers/{anthropic,openai,google,openrouter}.json`.
 The TUI, desktop app and server check in the background. Each provider
 is due once a day, or after 15 minutes following a failure. The requests
 are independent of which providers or models you use. The service sees

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 use tracti_engine::pricing::{ModelPrice, PriceFile};
 use tracti_engine::{Engine, EngineOptions, PriceBook};
-use tracti_model::{Provider, TractiApi};
+use tracti_model::TractiApi;
 
 fn main() -> Result<()> {
     let out = PathBuf::from(
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
         let mut meta = base
             .files()
             .iter()
-            .find(|f| f.meta.provider == table.provider)
+            .find(|f| f.meta.source.as_deref() == Some(&feed.url))
             .context("missing provider")?
             .meta
             .clone();
@@ -77,10 +77,16 @@ fn main() -> Result<()> {
             m.patterns.sort();
         }
         models.sort_by(|a, b| a.patterns.cmp(&b.patterns));
-        let file = match table.provider {
-            Provider::Claude => "anthropic.toml",
-            Provider::Codex => "openai.toml",
-            Provider::Antigravity => "google.toml",
+        let file = match meta
+            .source
+            .as_deref()
+            .and_then(|url| url.rsplit('/').next())
+        {
+            Some("anthropic.json") => "anthropic.toml",
+            Some("openai.json") => "openai.toml",
+            Some("google.json") => "google.toml",
+            Some("openrouter.json") => "openrouter.toml",
+            _ => anyhow::bail!("unrecognized pricing feed"),
         };
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../pricing");
         let existing = std::fs::read_to_string(root.join(file))?;

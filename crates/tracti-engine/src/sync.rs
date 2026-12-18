@@ -8,7 +8,7 @@ use chrono::Utc;
 use tracti_model::{DetectedAccount, Provider, SYNC_PROTOCOL, SyncAccount, SyncBatch, SyncCursor};
 
 /// `tracti` version, reported to peers and by `status`.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = tracti_release::VERSION;
 
 pub use tracti_model::DEFAULT_PAGE;
 

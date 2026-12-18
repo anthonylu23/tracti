@@ -1,10 +1,9 @@
 //! Desktop update policy. Only a user action requests a restart.
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     mpsc::{self, Receiver, TryRecvError},
 };
-use tracti_model::{Release, TractiApi};
+use tracti_model::{Release, TractiApi, UpdateChannel};
 use tracti_release::install::{Installation, Prepared};
 use tracti_view::updates::Checks;
 
@@ -41,7 +40,7 @@ pub struct Updates {
     download: Option<Download>,
     restart: bool,
     cli_updated: bool,
-    probe_cli: Arc<AtomicBool>,
+    selection: Arc<Mutex<(bool, UpdateChannel)>>,
 }
 
 impl Updates {
@@ -50,29 +49,34 @@ impl Updates {
         api: Arc<dyn TractiApi + Send + Sync>,
         persistent: bool,
         include_cli: bool,
+        channel: UpdateChannel,
     ) {
         if persistent {
             self.target = Some(Installation::current_desktop().map_err(|e| e.to_string()));
         }
         let supported = self.supported();
-        self.probe_cli.store(include_cli, Ordering::Relaxed);
-        let probe = self.probe_cli.clone();
+        self.selection = Arc::new(Mutex::new((include_cli, channel)));
+        let selection = self.selection.clone();
         self.checks = Some(Checks::start(move || {
-            let cli = if supported && probe.load(Ordering::Relaxed) {
+            let (include, channel) = *selection.lock().unwrap();
+            let cli = if supported && include {
                 Installation::find_cli()
             } else {
                 None
             };
-            // Ask once, using the older component, then compare each component
-            // independently. An up-to-date desktop can catch up an older CLI.
-            let current = env!("CARGO_PKG_VERSION");
-            let baseline = cli
-                .as_ref()
-                .map(|c| c.version().to_string())
-                .filter(|v| tracti_release::is_newer(current, v))
-                .unwrap_or_else(|| current.into());
-            Ok((api.available_update(&baseline)?, cli))
+            // A pair can span channels. Fetch once and filter both components
+            // independently, even when only the CLI needs to catch up.
+            let baseline = if cli.is_some() {
+                "0.0.0"
+            } else {
+                tracti_release::VERSION
+            };
+            Ok((api.available_update(baseline, channel)?, cli))
         }));
+    }
+
+    fn channel(&self) -> UpdateChannel {
+        self.selection.lock().unwrap().1
     }
 
     pub fn busy(&self) -> bool {
@@ -97,14 +101,14 @@ impl Updates {
         }
     }
 
-    pub fn selection_changed(&mut self, include_cli: bool) {
+    pub fn selection_changed(&mut self, include_cli: bool, channel: UpdateChannel) {
         // A worker only stages files. Dropping the receiver cancels commit.
         self.download = None;
         self.available = None;
         self.cli = None;
         self.cli_updated = false;
         self.failure = None;
-        self.probe_cli.store(include_cli, Ordering::Relaxed);
+        *self.selection.lock().unwrap() = (include_cli, channel);
         if let Some(checks) = &mut self.checks {
             checks.invalidate();
         }
@@ -149,9 +153,9 @@ impl Updates {
     }
 
     pub fn desktop_needed(&self) -> bool {
-        self.available
-            .as_ref()
-            .is_some_and(|r| tracti_release::is_newer(&r.tag, env!("CARGO_PKG_VERSION")))
+        self.available.as_ref().is_some_and(|r| {
+            tracti_release::is_newer(&r.tag, tracti_release::VERSION, self.channel())
+        })
     }
 
     pub fn action(&self) -> Option<&'static str> {
@@ -184,18 +188,19 @@ impl Updates {
         let (Some(Ok(target)), Some(release)) = (&self.target, self.available.clone()) else {
             return;
         };
-        let desktop = target.needs(&release).then(|| target.clone());
+        let channel = self.channel();
+        let desktop = target.needs(&release, channel).then(|| target.clone());
         let cli = self
             .cli
             .clone()
-            .filter(|c| include_cli && c.needs(&release));
+            .filter(|c| include_cli && c.needs(&release, channel));
         let (tx, result) = mpsc::channel();
         self.failure = None;
         let _ = std::thread::Builder::new()
             .name("tracti-download".into())
             .spawn(move || {
                 #[cfg(not(test))]
-                let prepare = |target: Installation| target.prepare(&release);
+                let prepare = |target: Installation| target.prepare(&release, channel);
                 #[cfg(test)]
                 let prepare = |target: Installation| anyhow::Ok(target.fixture_update());
                 let _ = tx.send((|| {
@@ -214,7 +219,7 @@ impl Updates {
 
     // Rune's normal relaunch looks up current_exe after quitting. On Linux
     // that path names the old, deleted inode after the package exchange.
-    // Use the original install path and Rune's single-instance handshake.
+    // Use the original install path on both platforms.
     pub fn relaunch(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.installed.is_some(), "no installed update");
         let Some(Ok(target)) = &self.target else {
@@ -224,22 +229,42 @@ impl Updates {
         let args = std::env::args_os().skip(1);
         #[cfg(target_os = "macos")]
         {
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg("-n")
+            use std::os::unix::process::CommandExt;
+            anyhow::ensure!(
+                target
+                    .path()
+                    .join("Contents/MacOS/tracti-desktop")
+                    .is_file(),
+                "missing installed app"
+            );
+            mac_reopen(&pid)
+                .arg("/usr/bin/open")
                 .arg(target.path())
-                .arg("--env")
-                .arg(format!("RUNE_RELAUNCH_AFTER={pid}"))
                 .arg("--args")
                 .args(args)
-                .status()?;
-            anyhow::ensure!(status.success(), "macOS could not open the app");
+                .process_group(0)
+                .spawn()?;
         }
         #[cfg(not(target_os = "macos"))]
-        std::process::Command::new(target.path())
-            .args(args)
-            .env_remove("RUNE_INSTANCE_HANDED")
-            .env("RUNE_RELAUNCH_AFTER", pid)
-            .spawn()?;
+        {
+            let mut cmd = std::process::Command::new(target.path());
+            cmd.args(args)
+                .env_remove("RUNE_INSTANCE_HANDED")
+                .env("RUNE_RELAUNCH_AFTER", pid);
+            // A concurrent fork can briefly retain a writer for the new
+            // executable. Retry ETXTBSY only, never a successful launch.
+            let mut retries = 10;
+            loop {
+                match cmd.spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && retries > 0 => {
+                        retries -= 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => break,
+                }
+            }
+        }
         Ok(())
     }
 
@@ -281,12 +306,26 @@ impl Updates {
             return !running && checks.running();
         };
         match answer {
-            Err(_) => self.failure = Some("Couldn’t check for updates. Try again later.".into()),
+            Err(_) => {
+                self.failure = Some(
+                    match self.channel() {
+                        UpdateChannel::Stable => "Couldn’t check for updates. Try again later.",
+                        UpdateChannel::Development => {
+                            "Development feed unavailable. Try again later."
+                        }
+                    }
+                    .into(),
+                )
+            }
             Ok((release, cli)) => {
                 self.cli = cli;
                 self.available = release.filter(|r| {
-                    tracti_release::is_newer(&r.tag, env!("CARGO_PKG_VERSION"))
-                        || include_cli && self.cli.as_ref().is_some_and(|c| c.needs(r))
+                    tracti_release::is_newer(&r.tag, tracti_release::VERSION, self.channel())
+                        || include_cli
+                            && self
+                                .cli
+                                .as_ref()
+                                .is_some_and(|c| c.needs(r, self.channel()))
                 });
                 self.failure = None;
                 if auto {
@@ -296,6 +335,59 @@ impl Updates {
         }
         true
     }
+}
+
+// Launch Services normally activates the old app while it is quitting.
+// Wait outside the bundle, then open the installed app normally. Forcing
+// another instance with open -n can leave a second icon in the Dock.
+// All paths and launch arguments are positional parameters, never shell code.
+#[cfg(any(target_os = "macos", test))]
+fn mac_reopen(pid: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"
+        parent=$1
+        shift
+        tries=600
+        while kill -0 "$parent" 2>/dev/null; do
+            [ "$tries" -gt 0 ] || { echo "Tracti restart timed out" >&2; exit 1; }
+            tries=$((tries - 1))
+            /bin/sleep 0.1
+        done
+        exec "$@"
+    "#,
+        "tracti-restart",
+        pid,
+    ]);
+    cmd
+}
+
+#[cfg(test)]
+#[test]
+fn mac_reopen_waits_before_forwarding_arguments_verbatim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("launch arguments");
+    let mut parent = std::process::Command::new("/bin/sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let mut helper = mac_reopen(&parent.id().to_string())
+        .args(["/bin/sh", "-c", r#"printf '%s' "$2" > "$1""#, "launch"])
+        .arg(&out)
+        .arg("App $HOME 'with spaces'")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let early = out.exists();
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    assert!(helper.wait().unwrap().success());
+    assert!(!early);
+    assert_eq!(
+        std::fs::read_to_string(out).unwrap(),
+        "App $HOME 'with spaces'"
+    );
 }
 
 #[cfg(test)]
@@ -354,9 +446,10 @@ mod tests {
     fn cli_catchup_has_no_desktop_restart() {
         let dir = tempfile::tempdir().unwrap();
         let mut u = Updates::fixture(dir.path());
+        u.selection_changed(true, tracti_release::build_channel());
         finish(&mut u, false, true);
         u.available = Some(Release {
-            tag: format!("v{}", env!("CARGO_PKG_VERSION")),
+            tag: format!("v{}", tracti_release::VERSION),
         });
         assert_eq!(u.action(), Some("Update CLI and TUI"));
         u.manual(true);
@@ -428,19 +521,27 @@ mod tests {
 fn relaunch_uses_the_installed_path_and_waits_for_the_parent() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let mut u = Updates::fixture(dir.path());
+    let mut state = crate::State::new(None);
+    state.updates = Updates::fixture(dir.path());
+    state.settings_path = Some(dir.path().join("desktop.toml"));
     let exe = dir.path().join("tracti-desktop");
-    assert!(u.relaunch().is_err());
-    u.installed = Some(Release {
-        tag: "v2.0.0".into(),
+    assert!(state.updates.relaunch().is_err());
+    state.updates.installed = Some(Release {
+        tag: format!("v{}", tracti_release::VERSION),
     });
     std::fs::write(
         &exe,
-        b"#!/bin/sh\necho \"$RUNE_RELAUNCH_AFTER\" > \"$0.pid\"\n",
+        b"#!/bin/sh\ntest -s \"${0%/*}/desktop.restart.toml\" || exit 1\necho \"$RUNE_RELAUNCH_AFTER\" > \"$0.pid\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    u.relaunch().unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(writer);
+    });
+    crate::Restart::relaunch(&mut state).unwrap();
+    closer.join().unwrap();
     let start = std::time::Instant::now();
     let pid = format!("{}\n", std::process::id());
     while std::fs::read_to_string(exe.with_extension("pid"))
@@ -454,4 +555,43 @@ fn relaunch_uses_the_installed_path_and_waits_for_the_parent() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let path = state.settings_path.as_deref().unwrap();
+    assert!(crate::Restart::take(path).is_some());
+    crate::Restart::save(&state).unwrap();
+    assert!(crate::Restart::take(path).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn changing_channel_discards_an_already_staged_manual_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut u = Updates::fixture(dir.path());
+    let staged = u
+        .target
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .fixture_update();
+    let (tx, result) = mpsc::channel();
+    tx.send(Ok(Packages {
+        desktop: Some(staged),
+        cli: None,
+    }))
+    .unwrap();
+    u.available = Some(Release {
+        tag: "v2.0.0".into(),
+    });
+    u.download = Some(Download {
+        manual: true,
+        result,
+    });
+    u.selection_changed(false, UpdateChannel::Development);
+    assert!(u.download.is_none() && u.available.is_none());
+    u.poll(true, false);
+    assert_eq!(
+        std::fs::read(dir.path().join("tracti-desktop")).unwrap(),
+        b"old"
+    );
+    assert!(!u.take_restart());
 }

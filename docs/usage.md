@@ -76,7 +76,20 @@ in your [pricing file](configuration.md#pricing) takes priority.
 When rates change, **all stored usage is recalculated at current rates**.
 Past totals can change. A subscription bill can differ from this estimate.
 
-`tracti pricing --json` shows each provider's `feed.last_success` and
+Codex has separate OpenAI and OpenRouter tables. An exact match for a
+`vendor/model` ID such as `z-ai/glm-5.3` uses OpenRouter's list price.
+The OpenRouter catalog on models.dev can lag behind rates on the routing
+service. If the rate differs or another service uses the same ID, set a
+local override.
+The offline tables include GLM 5.3 and retired GPT-5 and Codex models
+whose published rates are absent from the current OpenAI feed.
+
+The first scan after this update rereads local Codex logs. If usage
+arrived before the model for that turn, Tracti updates the original
+request when it finds the matching turn. For usage from a peer, the
+correction arrives after the updated peer scans and you pull again.
+
+`tracti pricing --json` shows each catalog's `feed.url`, `feed.last_success` and
 `feed.error`, each model's `source` and `last_seen`, and the full
 `long_context` rates where applicable. A partial update lists the older
 quotes it kept in `feed.retained_models`. If a provider permanently removes
@@ -174,6 +187,11 @@ end (`~/…/RDS/HW3`); `--json` has it whole.
   token counts and costs are preserved. Percentage estimates need new
   calibration samples. A range spanning plans can show measured use with
   an unknown misc estimate.
+- **Older Codex logs** can contain plan readings without a login ID.
+  Once the same machine reports an identified plan after one of those
+  windows ends, the old window drops out of current meters, forecasts
+  and plan cards. Its readings and early resets remain in history without
+  being assigned to a login.
 
 - **Plan meters.** Claude's and Codex's usage endpoints are polled with the
   login each tool already has (read-only: `tracti` never refreshes, logs or
