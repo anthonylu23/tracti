@@ -147,6 +147,13 @@ pub enum AgentCommand {
         digest: String,
         grace_period: u32,
     },
+    /// Stop or confirm absence, including disappearance after a start.
+    /// Acknowledging this command permanently fences the attempt.
+    Fence {
+        attempt: AttemptId,
+        digest: String,
+        grace_period: u32,
+    },
     Logs {
         attempt: AttemptId,
         offset: u64,
@@ -246,6 +253,12 @@ pub enum AgentReply {
     Observed(Container),
     Stopped {
         attempt: AttemptId,
+        exit: Option<ExitStatus>,
+    },
+    Fenced {
+        attempt: AttemptId,
+        digest: String,
+        /// None confirms absence. Some confirms a stopped container.
         exit: Option<ExitStatus>,
     },
     Logs(LogChunk),

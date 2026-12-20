@@ -167,6 +167,7 @@ impl Orchestrator {
             self.stop(record)?;
         }
         let mut fleet = self.inspect()?;
+        self.recover_forced(&mut fleet)?;
         let now = (self.clock)();
         let launches = self.store.tx(|db| {
             let mut nodes = db.nodes()?;
@@ -206,7 +207,7 @@ impl Orchestrator {
                 db.put_node(node)?;
                 // Derive uncertainty from reservations so a successful stop or
                 // manual resolution clears this block in the same transaction.
-                if schedule::uncertain(&node.name, &records) && sample.usable().is_ok() {
+                if schedule::blocked_by_attempt(&node.name, &records) && sample.usable().is_ok() {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
             }
@@ -258,7 +259,7 @@ impl Orchestrator {
                 if !dispatching(&record, attempt) {
                     return Ok(false);
                 }
-                if blocked.contains(&node) || schedule::uncertain(&node, &db.records()?) {
+                if blocked.contains(&node) || schedule::blocked_by_attempt(&node, &db.records()?) {
                     blocked.insert(node.clone());
                     record.not_sent(PendingReason::InventoryConflict)?;
                     db.save(&record, (self.clock)(), record.job.pending)?;
@@ -275,7 +276,7 @@ impl Orchestrator {
                 let mut record = db.get(id)?;
                 // A cancellation or an inventory observation may have won.
                 if !dispatching(&record, attempt) {
-                    if schedule::uncertain(&node, std::slice::from_ref(&record)) {
+                    if schedule::blocked_by_attempt(&node, std::slice::from_ref(&record)) {
                         blocked.insert(node);
                     }
                     return Ok(());
@@ -376,6 +377,129 @@ impl Orchestrator {
         })
     }
 
+    fn fence(&self, attempt: &Attempt, grace_period: u32) -> ApiResult<Option<ExitStatus>> {
+        let response = self.call(
+            &attempt.node,
+            AgentCommand::Fence {
+                attempt: attempt.id,
+                digest: attempt.digest.clone(),
+                grace_period,
+            },
+        );
+        match response {
+            Ok(AgentReply::Fenced {
+                attempt: id,
+                digest,
+                exit,
+            }) if id == attempt.id && digest == attempt.digest => Ok(exit),
+            _ => Err(ApiError::unavailable(
+                "worker did not confirm the attempt fence",
+            )),
+        }
+    }
+
+    fn resolve_attempt(&self, id: AttemptId, force: bool) -> ApiResult<Job> {
+        let snapshot = self.store.read(|db| db.get(id.job))?;
+        let attempt = current_uncertain(&snapshot, id)?;
+        let exit = if force {
+            // Only a transport report of unreachability counts. A lost
+            // reply, invalid frame, unknown route or refusal proves nothing.
+            let worker = self
+                .workers
+                .get(&attempt.node)
+                .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
+            let hello = self
+                .prepare(AgentCommand::Hello)
+                .map_err(|_| ApiError::unavailable("invalid worker probe"))?;
+            if !matches!(worker.call(hello), Err(TransportError::Unreachable)) {
+                return Err(ApiError::invalid(
+                    "forced resolution requires an unreachable worker",
+                ));
+            }
+            None
+        } else {
+            self.fence(attempt, snapshot.job.resolved.spec.grace_period)?
+        };
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            let mut record = db.get(id.job)?;
+            current_uncertain(&record, id)?;
+            if force {
+                record.change(JobState::ForcedLost, AttemptState::ForcedLost)?;
+            } else {
+                record.change(JobState::ManuallyLost, AttemptState::ManuallyLost)?;
+            }
+            let a = record.attempts.last_mut().unwrap();
+            a.exit = exit;
+            a.fence_pending = force;
+            db.save(&record, now, None)?;
+            Ok(record.job)
+        })
+    }
+
+    // A forced loss releases the submitter's slot but leaves a durable
+    // fence obligation. Even an empty inventory cannot rule out late delivery.
+    fn recover_forced(&self, fleet: &mut Fleet) -> ApiResult<()> {
+        let forced = self.store.read(|db| {
+            Ok(db
+                .records()?
+                .into_iter()
+                .filter(|r| r.job.state == JobState::ForcedLost)
+                .collect::<Vec<_>>())
+        })?;
+        let mut refresh = BTreeSet::new();
+        for record in forced {
+            let a = record.attempts.last().unwrap();
+            let Some(sample) = fleet.get(&a.node) else {
+                continue;
+            };
+            let Ok(inv) = &sample.inventory else { continue };
+            if !a.fence_pending {
+                if !inv
+                    .containers
+                    .iter()
+                    .any(|c| matches(a, c) && c.exit.is_none())
+                {
+                    continue;
+                }
+                // A previously cleared fence was contradicted. Re-arm
+                // before contacting the worker in case the reply is lost.
+                self.update_forced(a.id, true, None)?;
+            }
+            if let Ok(exit) = self.fence(a, record.job.resolved.spec.grace_period) {
+                self.update_forced(a.id, false, exit)?;
+                refresh.insert(a.node.clone());
+            }
+        }
+        for node in refresh {
+            let sample = self.inspect_node(&node)?;
+            fleet.insert(node, sample);
+        }
+        Ok(())
+    }
+
+    fn update_forced(
+        &self,
+        id: AttemptId,
+        pending: bool,
+        exit: Option<ExitStatus>,
+    ) -> ApiResult<()> {
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            let mut record = db.get(id.job)?;
+            let a = record
+                .attempts
+                .last_mut()
+                .filter(|a| a.id == id && a.state == AttemptState::ForcedLost)
+                .ok_or_else(|| ApiError::internal("forced attempt changed"))?;
+            a.fence_pending = pending;
+            if exit.is_some() {
+                a.exit = exit;
+            }
+            db.save(&record, now, None)
+        })
+    }
+
     fn set_drain(&self, name: &str, draining: bool) -> ApiResult<JobNode> {
         self.store.tx(|db| {
             let mut node = db
@@ -388,6 +512,13 @@ impl Orchestrator {
             Ok(node_status(node, &db.records()?))
         })
     }
+}
+
+fn current_uncertain(record: &Record, id: AttemptId) -> ApiResult<&Attempt> {
+    record
+        .active()
+        .filter(|a| a.id == id && a.state == AttemptState::Uncertain)
+        .ok_or_else(|| ApiError::invalid("only the current uncertain attempt can be resolved lost"))
 }
 
 fn existing_node(
@@ -408,7 +539,7 @@ fn existing_node(
 // Keep the reservation-derived block out of the persisted inspection result.
 // It clears as soon as the last uncertain attempt is resolved.
 fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
-    if node.blocked.is_none() && schedule::uncertain(&node.name, records) {
+    if node.blocked.is_none() && schedule::blocked_by_attempt(&node.name, records) {
         node.blocked = Some(PendingReason::InventoryConflict);
     }
     node
@@ -498,7 +629,7 @@ impl JobsApi for Orchestrator {
                                 .any(|c| matches(a, c) && c.started_at.is_some())
                         });
                     if missing
-                        || schedule::uncertain(name, &records)
+                        || schedule::blocked_by_attempt(name, &records)
                         || schedule::check_inventory(name, inv, &records, &stopped).is_err()
                     {
                         sample.blocked = Some(PendingReason::InventoryConflict);
@@ -553,22 +684,11 @@ impl JobsApi for Orchestrator {
     }
 
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
-        let now = (self.clock)();
-        self.store.tx(|db| {
-            let mut record = db.get(attempt.job)?;
-            if !record
-                .active()
-                .is_some_and(|a| a.id == attempt && a.state == AttemptState::Uncertain)
-            {
-                return Err(ApiError::invalid(
-                    "only the current uncertain attempt can be resolved lost",
-                )
-                .into());
-            }
-            record.change(JobState::ManuallyLost, AttemptState::ManuallyLost)?;
-            db.save(&record, now, None)?;
-            Ok(record.job)
-        })
+        self.resolve_attempt(attempt, false)
+    }
+
+    fn force_resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
+        self.resolve_attempt(attempt, true)
     }
 
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {
@@ -658,7 +778,7 @@ impl JobsApi for Orchestrator {
                 blocked: None,
             };
             db.put_node(&node)?;
-            Ok(node)
+            Ok(node_status(node, &db.records()?))
         })
     }
 

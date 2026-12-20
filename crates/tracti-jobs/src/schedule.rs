@@ -42,11 +42,14 @@ pub(crate) fn check_inventory(
         let Some(record) = records.iter().find(|r| r.job.id == c.attempt.job) else {
             return Err(PendingReason::InventoryConflict);
         };
+        let Some(a) = record.attempts.last() else {
+            return Err(PendingReason::InventoryConflict);
+        };
         if !seen.insert(c.attempt)
-            || !record
-                .attempts
-                .last()
-                .is_some_and(|a| a.refusal.is_none() && a.state != AttemptState::NotSent && a.node == name && matches(a, c))
+            || a.refusal.is_some()
+            || a.state == AttemptState::NotSent
+            || a.node != name
+            || !matches(a, c)
             // Only a matching stop acknowledged after the snapshot
             // boundary can explain an otherwise-live terminal container.
             || (record.active().is_none() && c.exit.is_none()
@@ -58,11 +61,11 @@ pub(crate) fn check_inventory(
     Ok(())
 }
 
-pub(crate) fn uncertain(name: &str, records: &[Record]) -> bool {
+pub(crate) fn blocked_by_attempt(name: &str, records: &[Record]) -> bool {
     records
         .iter()
-        .filter_map(Record::active)
-        .any(|a| a.node == name && a.state == AttemptState::Uncertain)
+        .filter_map(|r| r.attempts.last())
+        .any(|a| a.node == name && (a.state == AttemptState::Uncertain || a.fence_pending))
 }
 
 pub(crate) struct Options {
@@ -245,6 +248,11 @@ pub(crate) fn schedule(
     let mut waiting = BTreeMap::<String, Vec<usize>>::new();
     for i in order(records, cursors, settings.bypass_limit) {
         let job = &records[i].job;
+        let candidates = options(&job.resolved.spec, nodes, fleet, records);
+        if candidates.pending() == Some(PendingReason::NoEligibleNode) {
+            records[i].job.pending = candidates.pending();
+            continue;
+        }
         let running = records
             .iter()
             .filter(|r| r.active().is_some() && r.job.context.submitter == job.context.submitter)
@@ -253,7 +261,6 @@ pub(crate) fn schedule(
             records[i].job.pending = Some(PendingReason::SubmitterLimit);
             continue;
         }
-        let candidates = options(&job.resolved.spec, nodes, fleet, records);
         let Some((node, reservation)) = candidates.fits.iter().find(|(name, _)| {
             !waiting.get(name).is_some_and(|queue| {
                 queue
@@ -290,6 +297,7 @@ pub(crate) fn schedule(
             reservation: reservation.clone(),
             state: AttemptState::Dispatching,
             refusal: None,
+            fence_pending: false,
             dispatched_at: now,
             started_at: None,
             exit: None,

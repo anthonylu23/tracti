@@ -87,6 +87,7 @@ pub enum JobState {
     Succeeded,
     Failed,
     ManuallyLost,
+    ForcedLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -101,6 +102,7 @@ pub enum AttemptState {
     Succeeded,
     Failed,
     ManuallyLost,
+    ForcedLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +147,8 @@ pub struct Attempt {
     pub reservation: Reservation,
     pub state: AttemptState,
     pub refusal: Option<PendingReason>,
+    /// A forced loss blocks the node until the worker confirms its fence.
+    pub fence_pending: bool,
     pub dispatched_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub exit: Option<ExitStatus>,
@@ -207,8 +211,10 @@ pub trait JobsApi {
     fn list(&self) -> ApiResult<Vec<Job>>;
     fn get(&self, id: JobId) -> ApiResult<JobDetail>;
     fn cancel(&self, id: JobId) -> ApiResult<Job>;
-    /// Owner acknowledgement of loss. Never inferred from missing inventory.
+    /// Owner resolution after a matching worker fence acknowledgement.
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
+    /// Owner override requiring an unreachable worker at the time of the call.
+    fn force_resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk>;
     fn nodes(&self) -> ApiResult<Vec<JobNode>>;
     fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode>;
@@ -226,6 +232,8 @@ pub mod routes {
     pub const CANCEL: &str = "/v1/jobs/{id}/cancel";
     /// POST, owner only.
     pub const RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/resolve-lost";
+    /// POST, owner only.
+    pub const FORCE_RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/force-resolve-lost";
     pub const LOGS: &str = "/v1/jobs/{id}/logs";
     pub const NODES: &str = "/v1/jobs/nodes";
     /// PUT add, DELETE remove.

@@ -55,7 +55,7 @@ struct Local {
     containers: BTreeMap<AttemptId, Container>,
     // Survives disappearance/collection of a container. Never recreate an
     // accepted attempt. Stop also fences launches that have not arrived yet.
-    accepted: BTreeSet<AttemptId>,
+    accepted: BTreeMap<AttemptId, String>,
     fenced: BTreeSet<AttemptId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
     outputs: BTreeMap<AttemptId, BTreeMap<OutputPath, Vec<u8>>>,
@@ -89,7 +89,7 @@ impl FakeWorker {
                 faults: VecDeque::new(),
                 delayed: VecDeque::new(),
                 containers: BTreeMap::new(),
-                accepted: BTreeSet::new(),
+                accepted: BTreeMap::new(),
                 fenced: BTreeSet::new(),
                 logs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
@@ -280,13 +280,12 @@ impl Local {
                 attempt,
                 digest,
                 grace_period,
-            } if grace_period <= MAX_GRACE_SECONDS => {
-                let reply = self.stop(attempt, digest, now);
-                if std::mem::take(&mut self.lose_stop) {
-                    return Err(TransportError::Lost);
-                }
-                reply
-            }
+            } if grace_period <= MAX_GRACE_SECONDS => self.stop(attempt, digest, now, false)?,
+            Fence {
+                attempt,
+                digest,
+                grace_period,
+            } if grace_period <= MAX_GRACE_SECONDS => self.stop(attempt, digest, now, true)?,
             Logs {
                 attempt,
                 offset,
@@ -388,7 +387,13 @@ impl Local {
         })
     }
 
-    fn stop(&mut self, attempt: AttemptId, digest: String, now: DateTime<Utc>) -> AgentReply {
+    fn stop(
+        &mut self,
+        attempt: AttemptId,
+        digest: String,
+        now: DateTime<Utc>,
+        resolve: bool,
+    ) -> Result<AgentReply, TransportError> {
         let exit = match self.containers.get_mut(&attempt) {
             Some(c) if c.digest == digest && c.started_at.is_none() => {
                 self.containers.remove(&attempt);
@@ -402,11 +407,29 @@ impl Local {
                 });
                 c.exit.clone()
             }
-            None if !self.accepted.contains(&attempt) && valid_digest(&digest) => None,
-            _ => return AgentReply::Refused(PendingReason::InventoryConflict),
+            None if valid_digest(&digest)
+                && self
+                    .accepted
+                    .get(&attempt)
+                    .is_none_or(|known| resolve && known == &digest) =>
+            {
+                None
+            }
+            _ => return Ok(AgentReply::Refused(PendingReason::InventoryConflict)),
         };
         self.fenced.insert(attempt);
-        AgentReply::Stopped { attempt, exit }
+        if std::mem::take(&mut self.lose_stop) {
+            return Err(TransportError::Lost);
+        }
+        if resolve {
+            Ok(AgentReply::Fenced {
+                attempt,
+                digest,
+                exit,
+            })
+        } else {
+            Ok(AgentReply::Stopped { attempt, exit })
+        }
     }
 
     fn launch(&mut self, launch: Launch, started_at: Option<DateTime<Utc>>) -> AgentReply {
@@ -425,7 +448,7 @@ impl Local {
                 evidence,
             };
         }
-        if self.accepted.contains(&attempt) || !self.fenced.insert(attempt) {
+        if self.accepted.contains_key(&attempt) || !self.fenced.insert(attempt) {
             return AgentReply::Refused(PendingReason::InventoryConflict);
         }
         if !self.caps.enabled {
@@ -468,7 +491,7 @@ impl Local {
             exit: None,
         };
         if started_at.is_some() {
-            self.accepted.insert(attempt);
+            self.accepted.insert(attempt, container.digest.clone());
         }
         self.containers.insert(attempt, container.clone());
         AgentReply::Launched {

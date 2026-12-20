@@ -1218,6 +1218,20 @@ fn opaque_credential_variables_never_reach_submission_storage() {
     }
     assert!(accepted.is_empty(), "{accepted:?}");
     assert!(q.list().unwrap().is_empty());
+    let mut public = request("compute");
+    public.spec = parse_yaml("name: compute\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 4GiB}\nenv: {PAD_TOKEN_ID: '0', TOKEN_BUDGET: '4096', KEY_DIM: '64', CACHE_KEY: v1}").unwrap();
+    let saved = q.submit(&public).unwrap();
+    assert_eq!(
+        q.get(saved.id)
+            .unwrap()
+            .job
+            .resolved
+            .spec
+            .env
+            .values()
+            .len(),
+        4
+    );
     drop(q);
     let bytes = std::fs::read(dir.path().join("jobs.db")).unwrap();
     assert!(
@@ -1552,4 +1566,226 @@ fn bounded_controller_and_resolved_inputs_fit_normal_launches() {
     assert!(q.plan(&req).is_err());
     assert!(q.submit(&req).is_err());
     assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn forced_loss_is_durable_and_requires_a_fence_when_the_node_returns() {
+    for fault in [LaunchFault::Delay, LaunchFault::LoseAfter] {
+        let dir = tempdir().unwrap();
+        let w = worker();
+        let config = OrchestratorSettings {
+            max_running_per_submitter: 1,
+            ..settings()
+        };
+        let q = open(&dir, w.clone(), config.clone());
+        q.add_node(&node("node")).unwrap();
+        w.next_launch(fault);
+        let id = q.submit(&request("lost")).unwrap().id;
+        let a = attempt(id);
+        q.tick().unwrap();
+        assert!(q.force_resolve_lost(a).is_err());
+        assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
+        w.set_online(false);
+        assert!(
+            q.force_resolve_lost(AttemptId { job: id, number: 2 })
+                .is_err()
+        );
+        assert_eq!(q.force_resolve_lost(a).unwrap().state, JobState::ForcedLost);
+        assert!(q.force_resolve_lost(a).is_err());
+        let next = q.submit(&request("next")).unwrap().id;
+        q.tick().unwrap();
+        assert_eq!(
+            q.get(next).unwrap().job.pending,
+            Some(PendingReason::Unreachable)
+        );
+        drop(q);
+
+        let q = open(&dir, w.clone(), config.clone());
+        let detail = q.get(id).unwrap();
+        assert_eq!(detail.events.last().unwrap().state, JobState::ForcedLost);
+        assert_eq!(detail.attempts[0].state, AttemptState::ForcedLost);
+        assert!(detail.attempts[0].fence_pending);
+        w.set_online(true);
+        assert!(q.plan(&request("another")).unwrap().candidates.is_empty());
+        w.lose_next_stop_reply();
+        q.tick().unwrap();
+        assert!(q.get(id).unwrap().attempts[0].fence_pending);
+        assert!(q.get(next).unwrap().attempts.is_empty());
+        assert_eq!(
+            q.nodes().unwrap()[0].blocked,
+            Some(PendingReason::InventoryConflict)
+        );
+        drop(q);
+
+        let q = open(&dir, w.clone(), config);
+        q.tick().unwrap();
+        let detail = q.get(id).unwrap();
+        assert!(!detail.attempts[0].fence_pending);
+        assert_eq!(detail.job.state, JobState::ForcedLost);
+        assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+        assert_eq!(q.nodes().unwrap()[0].blocked, None);
+        match fault {
+            LaunchFault::Delay => {
+                assert!(matches!(w.deliver_delayed(), Some(AgentReply::Refused(_))));
+                assert_eq!(w.starts(), 1);
+            }
+            _ => {
+                assert!(detail.attempts[0].exit.is_some());
+                assert_eq!(w.starts(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn forced_loss_refuses_lost_or_malformed_probe_replies() {
+    struct Probe(Arc<FakeWorker>, TransportError);
+    impl Worker for Probe {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            if matches!(req.command, AgentCommand::Hello) {
+                return Err(self.1);
+            }
+            self.0.call(req)
+        }
+    }
+    for error in [TransportError::Lost, TransportError::InvalidFrame] {
+        let dir = tempdir().unwrap();
+        let w = worker();
+        let q = open(&dir, Arc::new(Probe(w.clone(), error)), settings());
+        q.add_node(&node("node")).unwrap();
+        w.next_launch(LaunchFault::Delay);
+        let id = q.submit(&request("probe")).unwrap().id;
+        q.tick().unwrap();
+        assert!(q.force_resolve_lost(attempt(id)).is_err());
+        assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
+    }
+}
+
+#[test]
+fn fencing_rechecks_uncertainty_before_committing() {
+    struct Gate(Arc<FakeWorker>, Barrier, Barrier);
+    impl Worker for Gate {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            if matches!(req.command, AgentCommand::Fence { .. }) {
+                self.1.wait();
+                self.2.wait();
+            }
+            self.0.call(req)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Gate(worker(), Barrier::new(2), Barrier::new(2)));
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node(&node("node")).unwrap();
+    gate.0.next_launch(LaunchFault::LoseAfter);
+    let id = q.submit(&request("live")).unwrap().id;
+    q.tick().unwrap();
+    let owner = q.clone();
+    let task = thread::spawn(move || owner.resolve_lost(attempt(id)));
+    gate.1.wait();
+    q.tick().unwrap();
+    gate.2.wait();
+    assert!(task.join().unwrap().is_err());
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Failed);
+}
+
+#[test]
+fn stale_snapshot_after_manual_fence_does_not_harm_other_jobs() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Snapshot {
+        w: worker(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node(&node("node")).unwrap();
+    let healthy = q.submit(&request("healthy")).unwrap().id;
+    q.tick().unwrap();
+    gate.w.next_launch(LaunchFault::LoseAfter);
+    let lost = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ticking = q.clone();
+    let task = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    q.resolve_lost(attempt(lost)).unwrap();
+    gate.resume.wait();
+    task.join().unwrap();
+    assert_eq!(q.get(healthy).unwrap().job.state, JobState::Running);
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
+}
+
+#[test]
+fn wrong_fence_acknowledgement_cannot_release_capacity() {
+    struct Wrong(Arc<FakeWorker>);
+    impl Worker for Wrong {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(req)?;
+            if let AgentReply::Fenced { digest, .. } = &mut response.reply {
+                digest.clear();
+            }
+            Ok(response)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(Wrong(w.clone())), settings());
+    q.add_node(&node("node")).unwrap();
+    w.next_launch(LaunchFault::Delay);
+    let id = q.submit(&request("wrong")).unwrap().id;
+    q.tick().unwrap();
+    assert!(q.resolve_lost(attempt(id)).is_err());
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
+    assert!(q.remove_node("node").is_err());
+}
+
+#[test]
+fn a_forced_fence_acknowledgement_can_supersede_a_plan_snapshot() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Snapshot {
+        w: worker(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node(&node("node")).unwrap();
+    gate.w.next_launch(LaunchFault::LoseAfter);
+    let lost = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    gate.w.set_online(false);
+    q.force_resolve_lost(attempt(lost)).unwrap();
+    gate.w.set_online(true);
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let planner = q.clone();
+    let task = thread::spawn(move || planner.plan(&request("next")).unwrap());
+    gate.ready.wait();
+    q.tick().unwrap();
+    gate.resume.wait();
+    let plan = task.join().unwrap();
+    assert_eq!(plan.candidates, ["node"]);
+}
+
+#[test]
+fn a_submitter_limit_cannot_make_an_impossible_request_eligible() {
+    let dir = tempdir().unwrap();
+    let q = open(
+        &dir,
+        worker(),
+        OrchestratorSettings {
+            max_running_per_submitter: 1,
+            ..settings()
+        },
+    );
+    q.add_node(&node("node")).unwrap();
+    q.submit(&request("running")).unwrap();
+    let impossible = q.submit(&gpu_request("gpu", 1)).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(
+        q.get(impossible).unwrap().job.pending,
+        Some(PendingReason::NoEligibleNode)
+    );
 }

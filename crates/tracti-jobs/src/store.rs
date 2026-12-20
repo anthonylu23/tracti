@@ -25,7 +25,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     CREATE TABLE attempts (
         job INTEGER NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, node TEXT NOT NULL,
         reservation TEXT NOT NULL, state TEXT NOT NULL, dispatched INTEGER NOT NULL,
-        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER, refusal TEXT NOT NULL,
+        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER, refusal TEXT NOT NULL, fence_pending INTEGER NOT NULL,
         PRIMARY KEY(job,number)
     );
     CREATE TABLE events (
@@ -112,12 +112,17 @@ impl Db<'_> {
 
     pub fn stopped_since(&self, sequence: i64) -> Result<BTreeSet<AttemptId>> {
         let mut stmt = self.0.prepare(
-            "SELECT job,attempt FROM events WHERE seq>? AND state IN (?,?) AND attempt IS NOT NULL",
+            // A forced loss alone is not a stop. Its later fence
+            // acknowledgement clears the flag and appends another event.
+            "SELECT e.job,e.attempt FROM events e JOIN attempts a
+             ON (a.job,a.number)=(e.job,e.attempt)
+             WHERE e.seq>? AND e.state IN (?,?,?) AND a.fence_pending=0",
         )?;
         let mut rows = stmt.query(params![
             sequence,
             json(&JobState::Cancelled)?,
-            json(&JobState::ManuallyLost)?
+            json(&JobState::ManuallyLost)?,
+            json(&JobState::ForcedLost)?
         ])?;
         let mut stopped = BTreeSet::new();
         while let Some(row) = rows.next()? {
@@ -217,7 +222,7 @@ impl Db<'_> {
             pending: field(row, 5)?,
             bypasses: row.get(6)?,
         };
-        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal FROM attempts WHERE job=? ORDER BY number")?;
+        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
         let mut attempts = Vec::new();
         while let Some(r) = rows.next()? {
@@ -239,6 +244,7 @@ impl Db<'_> {
                 reservation: field(r, 1)?,
                 state: field(r, 2)?,
                 refusal: field(r, 9)?,
+                fence_pending: r.get(10)?,
                 dispatched_at: time(r.get(3)?)?,
                 started_at: r.get::<_, Option<i64>>(4)?.map(time).transpose()?,
                 exit,
@@ -288,12 +294,12 @@ impl Db<'_> {
             ],
         )?;
         if let Some(a) = record.attempts.last() {
-            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal,
+            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal, fence_pending=excluded.fence_pending,
                     code=excluded.code,oom=excluded.oom,finished=excluded.finished",
                 params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
                     a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
-                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?])?;
+                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending])?;
         }
         self.event(record, now, reason)
     }
