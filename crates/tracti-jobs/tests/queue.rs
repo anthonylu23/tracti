@@ -1083,3 +1083,439 @@ fn a_node_added_during_inspection_awaits_the_next_tick() {
     q.tick().unwrap();
     assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
 }
+
+#[test]
+fn resolution_fences_late_and_live_launches_before_release() {
+    for fault in [LaunchFault::Delay, LaunchFault::LoseAfter] {
+        let (_dir, w, q) = setup();
+        w.next_launch(fault);
+        let id = q.submit(&request("lost")).unwrap().id;
+        q.tick().unwrap();
+        let a = attempt(id);
+        q.resolve_lost(a).unwrap();
+        if matches!(fault, LaunchFault::Delay) {
+            assert!(matches!(w.deliver_delayed(), Some(AgentReply::Refused(_))));
+            assert_eq!(w.starts(), 0);
+        } else {
+            assert!(q.get(id).unwrap().attempts[0].exit.is_some());
+        }
+        q.tick().unwrap();
+        assert_eq!(q.nodes().unwrap()[0].blocked, None);
+    }
+}
+
+#[test]
+fn resolution_requires_an_acknowledgement() {
+    let (_dir, w, q) = setup();
+    w.next_launch(LaunchFault::LoseAfter);
+    let id = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    w.set_online(false);
+    assert!(q.resolve_lost(attempt(id)).is_err());
+    w.set_online(true);
+    w.lose_next_stop_reply();
+    assert!(q.resolve_lost(attempt(id)).is_err());
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
+    assert!(q.remove_node("node").is_err());
+    q.resolve_lost(attempt(id)).unwrap();
+}
+
+#[test]
+fn uncertainty_skips_the_rest_of_this_node_only() {
+    let dir = tempdir().unwrap();
+    let a = worker();
+    let b = worker();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), a.clone() as Arc<dyn Worker>),
+            ("b".into(), b.clone() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    for n in ["a", "b"] {
+        q.add_node(&node(n)).unwrap();
+    }
+    a.next_launch(LaunchFault::Delay);
+    let id = q.submit(&request("one")).unwrap().id;
+    let skipped = q.submit(&request("two")).unwrap().id;
+    let mut other = request("other");
+    other.spec.placement.nodes = vec!["b".into()];
+    q.submit(&other).unwrap();
+    q.tick().unwrap();
+    assert_eq!(a.starts(), 0);
+    assert_eq!(b.starts(), 1);
+    let detail = q.get(skipped).unwrap();
+    assert_eq!(detail.job.state, JobState::Queued);
+    assert_eq!(
+        serde_json::to_value(detail.attempts[0].state).unwrap(),
+        "not_sent"
+    );
+    assert_eq!(detail.attempts[0].refusal, None);
+    q.resolve_lost(attempt(id)).unwrap();
+    drop(q);
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), Arc::new(Pressure(a.clone())) as Arc<dyn Worker>),
+            ("b".into(), b as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    q.tick().unwrap();
+    let detail = q.get(skipped).unwrap();
+    assert_eq!(detail.job.state, JobState::Queued);
+    assert_eq!(detail.attempts[1].refusal, Some(PendingReason::Pressured));
+}
+
+#[test]
+fn opaque_credential_variables_never_reach_submission_storage() {
+    let (dir, _w, q) = setup();
+    let sentinel = "opaque-variable-sentinel";
+    let mut accepted = vec![];
+    for key in [
+        "TOKEN",
+        "CI_JOB_TOKEN",
+        "CLOUDFLARE_API_TOKEN",
+        "DOCKER_AUTH_CONFIG",
+        "SERVICE_CREDENTIALS",
+        "APP_SECRET",
+        "KEY_PRIVATE_KEY",
+        "APP_API_KEY",
+        "APP_ACCESS_KEY",
+        "APP_SECRET_KEY",
+        "APP_PASSWORD",
+    ] {
+        let mut input = serde_json::to_value(request(key)).unwrap();
+        input["spec"]["env"] = serde_json::json!({(key):sentinel});
+        match serde_json::from_value::<SubmitJob>(input) {
+            Ok(req) => {
+                if q.submit(&req).is_ok() {
+                    accepted.push(key);
+                }
+            }
+            Err(e) => {
+                assert!(e.to_string().contains(key));
+                assert!(!e.to_string().contains(sentinel));
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+    assert!(q.list().unwrap().is_empty());
+    drop(q);
+    let bytes = std::fs::read(dir.path().join("jobs.db")).unwrap();
+    assert!(
+        !bytes
+            .windows(sentinel.len())
+            .any(|part| part == sentinel.as_bytes())
+    );
+}
+
+#[test]
+fn dispatch_holds_queue_slot_until_fenced_refusal() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Paused {
+        w: worker(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+        after: false,
+    });
+    let q = Arc::new(open(
+        &dir,
+        gate.clone(),
+        OrchestratorSettings {
+            max_queued_per_submitter: 1,
+            ..settings()
+        },
+    ));
+    q.add_node(&node("node")).unwrap();
+    let first = q.submit(&request("a")).unwrap().id;
+    let ticking = q.clone();
+    let task = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    let second = q.submit(&request("b"));
+    gate.w.set_evidence(AdmissionEvidence {
+        free_memory: 0,
+        pressured: true,
+        devices: vec![],
+    });
+    gate.resume.wait();
+    task.join().unwrap();
+    assert!(second.is_err());
+    assert_eq!(q.get(first).unwrap().job.state, JobState::Queued);
+    assert_eq!(q.list().unwrap().len(), 1);
+}
+
+#[test]
+fn impossible_pool_and_device_requests_have_no_candidate() {
+    let (_dir, _w, q) = setup();
+    for (cpus, memory, gpus) in [(5, 4, 0), (1, 17, 0), (1, 4, 1)] {
+        let mut req = gpu_request(&format!("need-{cpus}-{memory}-{gpus}"), gpus);
+        req.spec.resources.cpus = cpus;
+        req.spec.resources.memory = memory << 30;
+        assert_eq!(
+            q.plan(&req).unwrap().pending,
+            Some(PendingReason::NoEligibleNode)
+        );
+        let id = q.submit(&req).unwrap().id;
+        q.tick().unwrap();
+        let job = q.get(id).unwrap().job;
+        assert_eq!(job.bypasses, 0);
+        assert_eq!(job.pending, Some(PendingReason::NoEligibleNode));
+    }
+}
+
+#[test]
+fn impossible_vram_floor_never_blocks_cpu_work() {
+    let dir = tempdir().unwrap();
+    let w = gpu_worker();
+    let q = open(&dir, w.clone(), settings());
+    q.add_node(&node("node")).unwrap();
+    q.submit(&gpu_request("holder", 2)).unwrap();
+    q.tick().unwrap();
+    let mut data = serde_json::to_value(gpu_evidence(4 << 30)).unwrap();
+    for device in data["devices"].as_array_mut().unwrap() {
+        device["total_vram"] = serde_json::json!(8u64 << 30);
+    }
+    w.set_evidence(serde_json::from_value(data).unwrap());
+    let mut impossible = gpu_request("large", 1);
+    impossible.spec.resources.min_free_vram = 16 << 30;
+    let id = q.submit(&impossible).unwrap().id;
+    q.submit(&request("one")).unwrap();
+    let other = q.submit(&request("two")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.bypasses, 0);
+    assert_eq!(
+        q.get(id).unwrap().job.pending,
+        Some(PendingReason::NoEligibleNode)
+    );
+    assert_eq!(q.get(other).unwrap().job.state, JobState::Running);
+}
+
+#[test]
+fn cpu_only_pressure_does_not_hide_missing_gpu_evidence() {
+    let dir = tempdir().unwrap();
+    let cpu = worker();
+    cpu.set_evidence(AdmissionEvidence {
+        free_memory: 0,
+        pressured: true,
+        devices: vec![],
+    });
+    let gpu = gpu_worker();
+    gpu.set_evidence(AdmissionEvidence {
+        free_memory: 18 << 30,
+        pressured: false,
+        devices: vec![],
+    });
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), cpu as Arc<dyn Worker>),
+            ("b".into(), gpu as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    for n in ["a", "b"] {
+        q.add_node(&node(n)).unwrap();
+    }
+    let req = gpu_request("gpu", 1);
+    assert_eq!(
+        q.plan(&req).unwrap().pending,
+        Some(PendingReason::GpuEvidence)
+    );
+    let id = q.submit(&req).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(
+        q.get(id).unwrap().job.pending,
+        Some(PendingReason::GpuEvidence)
+    );
+}
+
+#[test]
+fn scheduler_ownership_lasts_until_handle_drop() {
+    let (dir, w, q) = setup();
+    q.tick().unwrap();
+    let other = open(&dir, w, settings());
+    assert!(other.tick().unwrap_err().message.contains("scheduler"));
+    drop(q);
+    other.tick().unwrap();
+}
+
+#[test]
+fn poisoned_tick_requires_reopening() {
+    let (dir, w, q) = setup();
+    q.submit(&request("crash")).unwrap();
+    drop(q);
+    let q = open(&dir, Arc::new(Crash { w, after: false }), settings());
+    assert!(catch_unwind(AssertUnwindSafe(|| q.tick())).is_err());
+    assert!(q.tick().unwrap_err().message.contains("reopen"));
+}
+
+#[test]
+fn bound_controller_before_combining_with_large_specs() {
+    let dir = tempdir().unwrap();
+    let result = Orchestrator::open(
+        dir.path(),
+        OrchestratorSettings {
+            controller_id: "x".repeat(700 << 10),
+            ..settings()
+        },
+        Default::default(),
+        clock(),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn repeating_an_enrollment_is_local() {
+    let (_dir, w, q) = setup();
+    let expected = q.nodes().unwrap().remove(0);
+    w.set_enabled(false);
+    assert_eq!(q.add_node(&node("node")).unwrap(), expected);
+    w.set_online(false);
+    assert_eq!(q.add_node(&node("node")).unwrap(), expected);
+}
+
+#[test]
+fn logs_at_or_beyond_the_end_are_empty() {
+    let (_dir, w, q) = setup();
+    let id = q.submit(&request("log")).unwrap().id;
+    q.tick().unwrap();
+    w.set_logs(attempt(id), b"abc".to_vec());
+    for offset in [3, 4, u64::MAX] {
+        let c = q
+            .logs(
+                id,
+                &LogQuery {
+                    attempt: 1,
+                    offset,
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert!(c.eof && c.bytes.is_empty());
+        assert_eq!(c.next_offset, offset);
+    }
+}
+
+// An earlier node is still being inspected when the stop on z commits.
+// z's own post-stop inventory must not get the earlier node's exemption.
+#[test]
+fn cancellation_before_this_nodes_inspection_is_a_real_conflict() {
+    struct Contradiction(Arc<FakeWorker>);
+    impl Worker for Contradiction {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(req)?;
+            if let AgentReply::Inventory(i) = &mut response.reply {
+                for c in &mut i.containers {
+                    c.exit = None;
+                }
+            }
+            Ok(response)
+        }
+    }
+    for plan in [true, false] {
+        let dir = tempdir().unwrap();
+        let gate = Arc::new(Snapshot {
+            w: worker(),
+            armed: false.into(),
+            ready: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        let q = Arc::new(
+            Orchestrator::open(
+                dir.path(),
+                settings(),
+                [
+                    ("a".into(), gate.clone() as Arc<dyn Worker>),
+                    (
+                        "z".into(),
+                        Arc::new(Contradiction(worker())) as Arc<dyn Worker>,
+                    ),
+                ]
+                .into(),
+                clock(),
+            )
+            .unwrap(),
+        );
+        for n in ["a", "z"] {
+            q.add_node(&node(n)).unwrap();
+        }
+        let mut req = request("run");
+        req.spec.placement.nodes = vec!["z".into()];
+        let id = q.submit(&req).unwrap().id;
+        q.tick().unwrap();
+        gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reading = q.clone();
+        let task = thread::spawn(move || {
+            if plan {
+                reading.plan(&req).unwrap().pending
+            } else {
+                reading.tick().unwrap();
+                reading.nodes().unwrap()[1].blocked
+            }
+        });
+        gate.ready.wait();
+        q.cancel(id).unwrap();
+        gate.resume.wait();
+        assert_eq!(task.join().unwrap(), Some(PendingReason::InventoryConflict));
+    }
+}
+
+// Even if a worker advertises an absurdly long UUID in an otherwise
+// legal inventory, the controller must distinguish local rejection from loss.
+#[test]
+fn oversized_launch_is_not_sent_and_does_not_hold_capacity() {
+    let dir = tempdir().unwrap();
+    let uuid = "a".repeat(MAX_FRAME_BYTES / 2 - 1024);
+    let mut evidence = gpu_evidence(1 << 30);
+    evidence.devices.truncate(1);
+    evidence.devices[0].uuid = uuid.clone();
+    let w = Arc::new(FakeWorker::new(
+        WorkerPolicy {
+            enabled: true,
+            pool: ResourcePool {
+                cpus: 1,
+                memory: 8 << 30,
+            },
+            allowed_images: ["img".into()].into(),
+            gpu_devices: [uuid].into(),
+            ..Default::default()
+        },
+        evidence,
+        clock(),
+    ));
+    let q = open(
+        &dir,
+        w.clone(),
+        OrchestratorSettings {
+            controller_id: "\u{1}".repeat(1024),
+            ..settings()
+        },
+    );
+    q.add_node(&node("node")).unwrap();
+    let mut req = gpu_request("huge", 1);
+    req.spec
+        .command
+        .push("x".repeat(MAX_FRAME_BYTES / 2 - 1024));
+    let id = q.submit(&req).unwrap().id;
+    q.tick().unwrap();
+    let detail = q.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Queued);
+    assert_eq!(
+        serde_json::to_value(detail.attempts[0].state).unwrap(),
+        "not_sent"
+    );
+    assert_eq!(detail.job.pending, Some(PendingReason::ProtocolMismatch));
+    assert_eq!(w.starts(), 0);
+    q.remove_node("node").unwrap();
+}

@@ -242,6 +242,9 @@ fn public_compute_variables_are_allowed() {
 fn credential_errors_name_the_variable_and_never_its_value() {
     for (key, value) in [
         ("HF_TOKEN", "test-sentinel"),
+        ("CI_JOB_TOKEN", "test-sentinel"),
+        ("CLOUDFLARE_API_TOKEN", "test-sentinel"),
+        ("DOCKER_AUTH_CONFIG", "test-sentinel"),
         ("WANDB_API_KEY", "test-sentinel"),
         ("SERVICE_AUTH_TOKEN", "test-sentinel"),
         ("AWS_SECRET_ACCESS_KEY", "test-sentinel"),

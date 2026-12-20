@@ -396,3 +396,29 @@ fn frame_limit_is_encoded_and_chunk_limit_is_decoded() {
         AgentReply::Refused(PendingReason::ProtocolMismatch)
     );
 }
+
+#[test]
+fn both_output_decoders_require_relative_paths() {
+    for path in [
+        "",
+        "/etc/data",
+        "..",
+        "run/../file",
+        "./file",
+        "a//b",
+        "a/",
+        "a\\b",
+        "a\0b",
+    ] {
+        let manifest = serde_json::json!({"attempt":{"job":1,"number":1},"files":[{"path":path,"size":0,"sha256":"a".repeat(64)}]});
+        let read = serde_json::json!({"read_output":{"attempt":{"job":1,"number":1},"path":path,"offset":0,"limit":1}});
+        assert!(
+            serde_json::from_value::<OutputManifest>(manifest).is_err(),
+            "{path:?}"
+        );
+        assert!(
+            serde_json::from_value::<AgentCommand>(read).is_err(),
+            "{path:?}"
+        );
+    }
+}
