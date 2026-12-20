@@ -293,9 +293,18 @@ impl Orchestrator {
                 .ok_or_else(|| ApiError::not_found("unknown node"))?;
             node.draining = draining;
             db.put_node(&node)?;
-            Ok(node)
+            Ok(node_status(node, &db.records()?))
         })
     }
+}
+
+// Keep the reservation-derived block out of the persisted inspection result.
+// It clears as soon as the last uncertain attempt is resolved.
+fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
+    if node.blocked.is_none() && schedule::uncertain(&node.name, records) {
+        node.blocked = Some(PendingReason::InventoryConflict);
+    }
+    node
 }
 
 // Only a fenced capacity refusal proves the script never ran and can
@@ -474,21 +483,21 @@ impl JobsApi for Orchestrator {
                 Ok(chunk)
             }
             Ok(AgentReply::NotFound) => Err(ApiError::not_found("worker has no such attempt")),
-            Err(PendingReason::Unreachable) => Err(ApiError::unavailable("log chunk unavailable")),
-            _ => Err(ApiError::unavailable("invalid worker log response")),
+            Err(PendingReason::ProtocolMismatch) | Ok(_) => {
+                Err(ApiError::unavailable("worker log protocol error"))
+            }
+            Err(_) => Err(ApiError::unavailable("log chunk unavailable")),
         }
     }
 
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
         self.store.read(|db| {
-            let mut nodes = db.nodes()?;
             let records = db.records()?;
-            for node in &mut nodes {
-                if node.blocked.is_none() && schedule::uncertain(&node.name, &records) {
-                    node.blocked = Some(PendingReason::InventoryConflict);
-                }
-            }
-            Ok(nodes)
+            Ok(db
+                .nodes()?
+                .into_iter()
+                .map(|node| node_status(node, &records))
+                .collect())
         })
     }
 
@@ -513,6 +522,9 @@ impl JobsApi for Orchestrator {
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
             }
+            Err(PendingReason::ProtocolMismatch) | Ok(_) => {
+                return Err(ApiError::unavailable("worker enrollment protocol error"));
+            }
             _ => return Err(ApiError::unavailable("worker unavailable")),
         }
         let now = (self.clock)();
@@ -524,7 +536,7 @@ impl JobsApi for Orchestrator {
                     )
                     .into());
                 }
-                return Ok(existing);
+                return Ok(node_status(existing, &db.records()?));
             }
             let node = JobNode {
                 name: name.into(),

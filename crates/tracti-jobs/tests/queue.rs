@@ -608,6 +608,11 @@ fn failed_cancel_of_vanished_container_blocks_plan_and_tick() {
     q.tick().unwrap();
     assert_eq!(q.get(b).unwrap().job.pending, blocked);
     assert_eq!(q.nodes().unwrap()[0].blocked, blocked);
+    assert_eq!(q.drain("node").unwrap().blocked, blocked);
+    assert_eq!(q.resume("node").unwrap().blocked, blocked);
+    assert_eq!(q.add_node(&node("node")).unwrap().blocked, blocked);
+    q.resolve_lost(attempt(a)).unwrap();
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
     assert_eq!(w.starts(), 1);
 }
 
@@ -665,11 +670,13 @@ fn no_zero_bypass_limit() {
 
 #[test]
 fn invalid_worker_frames_are_protocol_errors() {
-    struct Bad;
+    struct Bad {
+        enroll: bool,
+    }
     impl Worker for Bad {
         fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
             match req.command {
-                AgentCommand::Enroll => Ok(AgentResponse {
+                AgentCommand::Enroll if self.enroll => Ok(AgentResponse {
                     protocol: JOBS_AGENT_PROTOCOL,
                     request_id: req.request_id,
                     reply: AgentReply::Enrolled,
@@ -679,7 +686,15 @@ fn invalid_worker_frames_are_protocol_errors() {
         }
     }
     let dir = tempdir().unwrap();
-    let q = open(&dir, Arc::new(Bad), settings());
+    let q = open(&dir, Arc::new(Bad { enroll: false }), settings());
+    assert!(
+        q.add_node(&node("node"))
+            .unwrap_err()
+            .message
+            .contains("protocol")
+    );
+    drop(q);
+    let q = open(&dir, Arc::new(Bad { enroll: true }), settings());
     q.add_node(&node("node")).unwrap();
     q.tick().unwrap();
     assert_eq!(
