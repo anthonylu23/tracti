@@ -5,7 +5,6 @@ use crate::{
     store::{Record, Store},
     worker::check_frame,
 };
-
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -214,16 +213,32 @@ impl Orchestrator {
         let now = (self.clock)();
         self.store.tx(|db| {
             let mut current = db.get(record.job.id)?;
-            if current.job.state == JobState::CancelRequested
-                && let Ok(AgentReply::Stopped {
-                    attempt: stopped,
-                    exit,
-                }) = response
+            if current.job.state != JobState::CancelRequested {
+                return Ok(current.job);
+            }
+            let failure = response
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or(PendingReason::InventoryConflict);
+            let a = current.attempt.as_mut().unwrap();
+            if let Ok(AgentReply::Stopped {
+                attempt: stopped,
+                exit,
+            }) = response
                 && stopped == attempt.id
             {
+                // A previous lost stop reply may have left the observation
+                // uncertain. The job retains the durable cancellation intent.
+                if a.state == AttemptState::Uncertain {
+                    a.state = crate::attempt_transition(a.state, AttemptState::CancelRequested)?;
+                }
+                a.exit = exit;
                 current.change(JobState::Cancelled, AttemptState::Cancelled)?;
-                current.attempt.as_mut().unwrap().exit = exit;
                 db.save(&current, now, None)?;
+            } else if a.state != AttemptState::Uncertain {
+                a.state = crate::attempt_transition(a.state, AttemptState::Uncertain)?;
+                db.save(&current, now, Some(failure))?;
             }
             Ok(current.job)
         })
@@ -265,10 +280,17 @@ fn observe(
     record: &mut Record,
     observation: Result<&Container, PendingReason>,
 ) -> ApiResult<Option<Option<PendingReason>>> {
+    let observation = observation.and_then(|c| {
+        if c.started_at.is_some() {
+            Ok(c)
+        } else {
+            Err(PendingReason::InventoryConflict)
+        }
+    });
     let (job, attempt) = match observation {
         Ok(c) => {
             let a = record.attempt.as_mut().unwrap();
-            a.started_at = Some(c.started_at);
+            a.started_at = c.started_at;
             a.exit = c.exit.clone();
             match &c.exit {
                 None => (JobState::Running, AttemptState::Running),
@@ -309,10 +331,19 @@ impl JobsApi for Orchestrator {
         let (nodes, records) = self.store.tx(|db| Ok((db.nodes()?, db.records()?)))?;
         let mut fleet = self.inspect(&nodes);
         for (name, sample) in &mut fleet {
-            if let Ok(inv) = sample
-                && let Err(reason) = schedule::check_inventory(name, inv, &records)
-            {
-                *sample = Err(reason);
+            if let Ok(inv) = sample {
+                let missing = records
+                    .iter()
+                    .filter_map(Record::active)
+                    .filter(|a| &a.node == name && a.state != AttemptState::CancelRequested)
+                    .any(|a| {
+                        !inv.containers
+                            .iter()
+                            .any(|c| matches(a, c) && c.started_at.is_some())
+                    });
+                if missing || schedule::check_inventory(name, inv, &records).is_err() {
+                    *sample = Err(PendingReason::InventoryConflict);
+                }
             }
         }
         let options = schedule::options(&resolved.spec, &nodes, &fleet, &records);

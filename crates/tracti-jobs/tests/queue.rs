@@ -156,6 +156,10 @@ fn cancel_retries_after_restart_and_keeps_capacity_until_confirmed() {
     q.tick().unwrap();
     w.lose_next_stop_reply();
     assert_eq!(q.cancel(id).unwrap().state, JobState::CancelRequested);
+    assert_eq!(
+        q.get(id).unwrap().attempts[0].state,
+        AttemptState::Uncertain
+    );
     assert!(q.remove_node("node").is_err());
     assert_eq!(
         q.plan(&request("next")).unwrap().pending,
@@ -503,4 +507,26 @@ fn policy_visibility_and_worker_authority() {
         Some(PendingReason::Pressured)
     );
     assert_eq!(w.starts(), 0);
+}
+
+#[test]
+fn created_is_not_proof_of_start_after_restart() {
+    let (dir, w, q) = setup();
+    w.next_launch(LaunchFault::LoseAfterCreate);
+    let id = q.submit(&request("created")).unwrap().id;
+    q.tick().unwrap();
+    drop(q);
+    let q = open(&dir, w.clone(), settings());
+    q.tick().unwrap();
+    let detail = q.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Uncertain);
+    assert_eq!(detail.attempts[0].started_at, None);
+    assert_eq!(
+        q.plan(&request("next")).unwrap().pending,
+        Some(PendingReason::InventoryConflict)
+    );
+    assert_eq!(w.starts(), 0);
+    assert_eq!(q.cancel(id).unwrap().state, JobState::Cancelled);
+    q.tick().unwrap();
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
 }

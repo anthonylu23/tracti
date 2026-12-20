@@ -8,7 +8,7 @@ pub fn attempt_transition(from: AttemptState, to: AttemptState) -> ApiResult<Att
     use AttemptState::*;
     match (from, to) {
         (Dispatching | Uncertain, Running)
-        | (Dispatching | Running, Uncertain)
+        | (Dispatching | Running | CancelRequested, Uncertain)
         | (Dispatching | Running | Uncertain, Succeeded | Failed | CancelRequested)
         | (CancelRequested, Cancelled) => Ok(to),
         _ => Err(ApiError::invalid(format!(

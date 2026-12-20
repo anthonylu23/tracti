@@ -96,7 +96,8 @@ pub struct Container {
     pub digest: String,
     pub reservation: Reservation,
     pub resident: Option<u64>,
-    pub started_at: DateTime<Utc>,
+    /// None for a container created but never confirmed started.
+    pub started_at: Option<DateTime<Utc>>,
     pub exit: Option<ExitStatus>,
 }
 

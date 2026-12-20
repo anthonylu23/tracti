@@ -33,6 +33,7 @@ pub(crate) fn check_frame(value: &impl serde::Serialize) -> Result<(), Transport
 #[derive(Debug, Clone, Copy)]
 pub enum LaunchFault {
     LoseBefore,
+    LoseAfterCreate,
     LoseAfter,
     Delay,
     FastExit(i32),
@@ -103,7 +104,7 @@ impl FakeWorker {
     pub fn deliver_delayed(&self) -> Option<AgentReply> {
         let mut state = self.state.lock().unwrap();
         let launch = state.delayed.pop_front()?;
-        Some(state.launch(launch, (self.now)()))
+        Some(state.launch(launch, Some((self.now)())))
     }
 
     pub fn set_online(&self, online: bool) {
@@ -221,8 +222,9 @@ impl Local {
                     }
                     _ => {}
                 }
-                let mut reply = self.launch(*launch, now);
-                if matches!(fault, Some(LaunchFault::LoseAfter)) {
+                let start = !matches!(fault, Some(LaunchFault::LoseAfterCreate));
+                let mut reply = self.launch(*launch, start.then_some(now));
+                if !start || matches!(fault, Some(LaunchFault::LoseAfter)) {
                     return Err(TransportError::Lost);
                 }
                 if let (Some(LaunchFault::FastExit(code)), AgentReply::Launched { container, .. }) =
@@ -315,6 +317,10 @@ impl Local {
 
     fn stop(&mut self, attempt: AttemptId, digest: String, now: DateTime<Utc>) -> AgentReply {
         let exit = match self.containers.get_mut(&attempt) {
+            Some(c) if c.digest == digest && c.started_at.is_none() => {
+                self.containers.remove(&attempt);
+                None
+            }
             Some(c) if c.digest == digest => {
                 c.exit.get_or_insert(ExitStatus {
                     code: 143,
@@ -330,7 +336,7 @@ impl Local {
         AgentReply::Stopped { attempt, exit }
     }
 
-    fn launch(&mut self, launch: Launch, now: DateTime<Utc>) -> AgentReply {
+    fn launch(&mut self, launch: Launch, started_at: Option<DateTime<Utc>>) -> AgentReply {
         let Launch {
             attempt,
             resolved,
@@ -385,10 +391,12 @@ impl Local {
             digest: resolved.digest,
             reservation,
             resident: None,
-            started_at: now,
+            started_at,
             exit: None,
         };
-        self.accepted.insert(attempt);
+        if started_at.is_some() {
+            self.accepted.insert(attempt);
+        }
         self.containers.insert(attempt, container.clone());
         AgentReply::Launched {
             container,
