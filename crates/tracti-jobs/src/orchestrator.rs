@@ -6,7 +6,7 @@ use crate::{
     worker::{TransportError, check_frame},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     path::Path,
     sync::{
@@ -41,6 +41,9 @@ impl Orchestrator {
         if settings.controller_id.trim().is_empty() {
             return Err(ApiError::invalid("controller_id required"));
         }
+        if settings.controller_id.len() > 1024 {
+            return Err(ApiError::invalid("controller_id exceeds 1024 bytes"));
+        }
         let store = Store::open(directory, &settings.controller_id).map_err(ApiError::internal)?;
         // Keep an independent descriptor for the lifetime of the handle.
         // Never take a file lock on SQLite's own database or WAL files.
@@ -71,14 +74,22 @@ impl Orchestrator {
 
     fn call(&self, node: &str, command: AgentCommand) -> Result<AgentReply, PendingReason> {
         let worker = self.workers.get(node).ok_or(PendingReason::Unreachable)?;
-        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        Self::exchange(worker.as_ref(), self.prepare(command)?)
+    }
+
+    fn prepare(&self, command: AgentCommand) -> Result<AgentRequest, PendingReason> {
         let request = AgentRequest {
             protocol: JOBS_AGENT_PROTOCOL,
-            request_id,
+            request_id: self.next_request.fetch_add(1, Ordering::Relaxed),
             controller_id: self.settings.controller_id.clone(),
             command,
         };
         check_frame(&request).map_err(|_| PendingReason::ProtocolMismatch)?;
+        Ok(request)
+    }
+
+    fn exchange(worker: &dyn Worker, request: AgentRequest) -> Result<AgentReply, PendingReason> {
+        let request_id = request.request_id;
         let response = worker.call(request).map_err(|e| match e {
             TransportError::InvalidFrame => PendingReason::ProtocolMismatch,
             TransportError::Lost | TransportError::Unreachable => PendingReason::Unreachable,
@@ -204,25 +215,64 @@ impl Orchestrator {
                 &self.settings,
                 now,
             )?;
+            // Preflight the exact envelope, including controller, request id
+            // and worker-supplied device names, before committing dispatch.
+            let mut prepared = Vec::new();
+            for (node, launch) in launches {
+                let attempt = launch.attempt;
+                let request = self.prepare(AgentCommand::Launch(Box::new(launch)));
+                let worker = self.workers.get(&node).ok_or(PendingReason::Unreachable);
+                match request.and_then(|req| worker.map(|w| (req, w))) {
+                    Ok((request, worker)) => {
+                        prepared.push((node, attempt, worker.as_ref(), request))
+                    }
+                    Err(reason) => {
+                        let record = records
+                            .iter_mut()
+                            .find(|r| r.job.id == attempt.job)
+                            .unwrap();
+                        record.not_sent(reason)?;
+                    }
+                }
+            }
             db.set_cursors(&cursors)?;
             for (old, new) in before.iter().zip(&records) {
                 if new != old {
                     db.save(new, now, new.job.pending)?;
                 }
             }
-            Ok(launches)
+            Ok(prepared)
         })?;
-        for (node, launch) in launches {
-            let attempt = launch.attempt;
+        let mut blocked = BTreeSet::new();
+        for (node, attempt, worker, request) in launches {
             let id = attempt.job;
-            let reply = self.call(&node, AgentCommand::Launch(Box::new(launch)));
+            // Block the remainder of a node's batch even if the owner
+            // resolves uncertainty before this loop reaches the next send.
+            let send = self.store.tx(|db| {
+                let mut record = db.get(id)?;
+                if !dispatching(&record, attempt) {
+                    return Ok(false);
+                }
+                if blocked.contains(&node) || schedule::uncertain(&node, &db.records()?) {
+                    blocked.insert(node.clone());
+                    record.not_sent(PendingReason::InventoryConflict)?;
+                    db.save(&record, (self.clock)(), record.job.pending)?;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if !send {
+                continue;
+            }
+            let reply = Self::exchange(worker, request);
             let at = (self.clock)();
             self.store.tx(|db| {
                 let mut record = db.get(id)?;
                 // A cancellation or an inventory observation may have won.
-                if record.job.state != JobState::Dispatching
-                    || record.active().map(|a| a.id) != Some(attempt)
-                {
+                if !dispatching(&record, attempt) {
+                    if schedule::uncertain(&node, std::slice::from_ref(&record)) {
+                        blocked.insert(node);
+                    }
                     return Ok(());
                 }
                 let result = match &reply {
@@ -240,8 +290,13 @@ impl Orchestrator {
                                     | PendingReason::Disabled
                             ) =>
                     {
+                        let refusals = record
+                            .attempts
+                            .iter()
+                            .filter(|a| a.refusal.is_some())
+                            .count();
                         let requeue = capacity_refusal(*reason)
-                            && attempt.number <= self.settings.max_launch_refusals
+                            && refusals < self.settings.max_launch_refusals as usize
                             && attempt.number < u32::MAX;
                         let state = if requeue {
                             JobState::Queued
@@ -257,6 +312,9 @@ impl Orchestrator {
                     _ => Err(PendingReason::InventoryConflict),
                 };
                 if let Some(reason) = observe(&mut record, result)? {
+                    if record.job.state == JobState::Uncertain {
+                        blocked.insert(node);
+                    }
                     db.save(&record, at, reason)?;
                 }
                 Ok(())
@@ -349,6 +407,10 @@ fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
         node.blocked = Some(PendingReason::InventoryConflict);
     }
     node
+}
+
+fn dispatching(record: &Record, attempt: AttemptId) -> bool {
+    record.job.state == JobState::Dispatching && record.active().is_some_and(|a| a.id == attempt)
 }
 
 // Only a fenced capacity refusal proves the script never ran and can

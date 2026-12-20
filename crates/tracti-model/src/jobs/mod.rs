@@ -93,6 +93,7 @@ pub enum JobState {
 #[serde(rename_all = "snake_case")]
 pub enum AttemptState {
     Dispatching,
+    NotSent,
     Running,
     Uncertain,
     CancelRequested,

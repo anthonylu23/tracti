@@ -7,7 +7,8 @@ use tracti_model::{
 pub fn attempt_transition(from: AttemptState, to: AttemptState) -> ApiResult<AttemptState> {
     use AttemptState::*;
     match (from, to) {
-        (Dispatching | Uncertain, Running)
+        (Dispatching, NotSent)
+        | (Dispatching | Uncertain, Running)
         | (Dispatching | Running | CancelRequested, Uncertain)
         | (Dispatching | Running | Uncertain, Succeeded | Failed | CancelRequested)
         | (Uncertain, ManuallyLost)

@@ -400,6 +400,12 @@ impl Record {
             .filter(|_| self.job.state != JobState::Queued && !terminal(self.job.state))
     }
 
+    pub fn not_sent(&mut self, reason: PendingReason) -> ApiResult<()> {
+        self.change(JobState::Queued, AttemptState::NotSent)?;
+        self.job.pending = Some(reason);
+        Ok(())
+    }
+
     pub fn change(&mut self, job: JobState, attempt: AttemptState) -> ApiResult<()> {
         let a = self
             .attempts

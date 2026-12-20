@@ -487,12 +487,14 @@ fn queued_and_running_caps_span_projects_and_uncertainty() {
     let c = q.submit(&third).unwrap().id;
     w.next_launch(LaunchFault::LoseAfter);
     q.tick().unwrap();
-    assert_eq!(w.starts(), 2);
+    assert_eq!(w.starts(), 1);
     assert_eq!(q.get(a).unwrap().job.state, JobState::Uncertain);
     assert_eq!(
         q.get(b).unwrap().job.pending,
         Some(PendingReason::SubmitterLimit)
     );
+    assert_eq!(q.get(c).unwrap().attempts[0].state, AttemptState::NotSent);
+    q.tick().unwrap();
     assert_eq!(q.get(c).unwrap().job.state, JobState::Running);
     assert_eq!(q.cancel(b).unwrap().state, JobState::Cancelled);
     assert!(q.get(b).unwrap().attempts.is_empty());
@@ -1526,4 +1528,28 @@ fn oversized_launch_is_not_sent_and_does_not_hold_capacity() {
     assert_eq!(detail.job.pending, Some(PendingReason::ProtocolMismatch));
     assert_eq!(w.starts(), 0);
     q.remove_node("node").unwrap();
+}
+
+#[test]
+fn bounded_controller_and_resolved_inputs_fit_normal_launches() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(
+        &dir,
+        w.clone(),
+        OrchestratorSettings {
+            controller_id: "x".repeat(1024),
+            ..settings()
+        },
+    );
+    q.add_node(&node("node")).unwrap();
+    let mut req = request("large");
+    req.spec.command.push("y".repeat(400 << 10));
+    let id = q.submit(&req).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+    req.spec.command.push("z".repeat(112 << 10));
+    assert!(q.plan(&req).is_err());
+    assert!(q.submit(&req).is_err());
+    assert_eq!(w.starts(), 1);
 }
