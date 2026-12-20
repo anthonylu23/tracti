@@ -1,0 +1,238 @@
+//! Deterministic placement over one inventory snapshot plus durable reservations.
+use crate::{
+    Held, admit,
+    store::{Cursors, Record},
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use tracti_model::jobs::*;
+
+pub(crate) type Fleet = BTreeMap<String, Result<Inventory, PendingReason>>;
+
+pub(crate) fn matches(a: &Attempt, c: &Container) -> bool {
+    a.id == c.attempt
+        && a.id.container_name() == c.name
+        && a.digest == c.digest
+        && a.reservation == c.reservation
+}
+
+pub(crate) fn check_inventory(
+    name: &str,
+    inventory: &Inventory,
+    records: &[Record],
+) -> Result<(), PendingReason> {
+    let mut seen = BTreeSet::new();
+    for c in &inventory.containers {
+        let Some(record) = records.iter().find(|r| r.job.id == c.attempt.job) else {
+            return Err(PendingReason::InventoryConflict);
+        };
+        if !seen.insert(c.attempt)
+            || !record
+                .attempt
+                .as_ref()
+                .is_some_and(|a| a.node == name && matches(a, c))
+            || (record.active().is_none() && c.exit.is_none())
+        {
+            return Err(PendingReason::InventoryConflict);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Options {
+    pub fits: Vec<(String, Reservation)>,
+    reason: PendingReason,
+    /// Nodes on which draining current reservations would suffice.
+    can_drain: Vec<String>,
+}
+
+impl Options {
+    pub fn pending(&self) -> Option<PendingReason> {
+        self.fits.is_empty().then_some(self.reason)
+    }
+}
+
+pub(crate) fn options(
+    spec: &JobSpec,
+    nodes: &[JobNode],
+    fleet: &Fleet,
+    records: &[Record],
+) -> Options {
+    let mut out = Options {
+        fits: vec![],
+        reason: PendingReason::NoEligibleNode,
+        can_drain: vec![],
+    };
+    for node in nodes {
+        let name = &node.name;
+        if !spec.placement.nodes.is_empty() && !spec.placement.nodes.contains(name) {
+            continue;
+        }
+        if node.draining {
+            out.reason = PendingReason::Draining;
+            continue;
+        }
+        let Some(sample) = fleet.get(name) else {
+            continue;
+        };
+        let inv = match sample {
+            Ok(i) => i,
+            Err(reason) => {
+                out.reason = *reason;
+                continue;
+            }
+        };
+        let held = records
+            .iter()
+            .filter_map(Record::active)
+            .filter(|a| &a.node == name)
+            .map(|a| {
+                let resident = inv
+                    .containers
+                    .iter()
+                    .find(|c| matches(a, c))
+                    .and_then(|c| c.resident);
+                Held {
+                    reservation: &a.reservation,
+                    resident,
+                }
+            })
+            .collect::<Vec<_>>();
+        match admit(spec, &inv.capabilities, &inv.evidence, &held) {
+            Ok(reservation) => out.fits.push((name.clone(), reservation)),
+            Err(reason) => {
+                out.reason = reason;
+                let mut drained = inv.evidence.clone();
+                for h in &held {
+                    drained.free_memory = drained
+                        .free_memory
+                        .saturating_add(h.resident.unwrap_or(0).min(h.reservation.memory));
+                }
+                if admit(spec, &inv.capabilities, &drained, &[]).is_ok() {
+                    out.can_drain.push(name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn project(job: &Job) -> &str {
+    job.resolved
+        .spec
+        .project
+        .as_deref()
+        .unwrap_or(&job.context.project)
+}
+
+fn order(records: &[Record], cursors: &Cursors, limit: u32) -> Vec<usize> {
+    let mut classes = BTreeMap::<Priority, BTreeMap<&str, VecDeque<usize>>>::new();
+    for (i, r) in records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.job.state == JobState::Queued)
+    {
+        classes
+            .entry(r.job.resolved.spec.priority)
+            .or_default()
+            .entry(project(&r.job))
+            .or_default()
+            .push_back(i);
+    }
+    let mut order = vec![];
+    for (priority, projects) in classes {
+        let mut projects = projects.into_iter().collect::<VecDeque<_>>();
+        if let Some(cursor) = cursors.get(&priority) {
+            let n = projects.partition_point(|(key, _)| *key <= cursor.as_str());
+            projects.rotate_left(n);
+        }
+        let mut class = vec![];
+        while let Some((p, mut queue)) = projects.pop_front() {
+            class.push(queue.pop_front().unwrap());
+            if !queue.is_empty() {
+                projects.push_back((p, queue));
+            }
+        }
+        // A protected job keeps its turn across ticks, even as the project
+        // cursor advances. Break ties between protected jobs by submission id.
+        class.sort_by_key(|&i| {
+            let job = &records[i].job;
+            if job.bypasses >= limit && job.bypasses > 0 {
+                (false, job.id)
+            } else {
+                (true, JobId(0))
+            }
+        });
+        order.extend(class);
+    }
+    order
+}
+
+/// Each decision immediately charges subsequent candidates for its full
+/// reservation. The caller persists the whole batch before sending any launch.
+pub(crate) fn schedule(
+    records: &mut [Record],
+    nodes: &[JobNode],
+    fleet: &Fleet,
+    cursors: &mut Cursors,
+    settings: &OrchestratorSettings,
+    now: chrono::DateTime<chrono::Utc>,
+) -> tracti_model::api::ApiResult<Vec<(String, Launch)>> {
+    let mut dispatches = vec![];
+    let mut waiting = BTreeMap::<String, Vec<usize>>::new();
+    for i in order(records, cursors, settings.bypass_limit) {
+        let job = &records[i].job;
+        let running = records
+            .iter()
+            .filter(|r| r.active().is_some() && r.job.context.submitter == job.context.submitter)
+            .count();
+        if running >= settings.max_running_per_submitter as usize {
+            records[i].job.pending = Some(PendingReason::SubmitterLimit);
+            continue;
+        }
+        let candidates = options(&job.resolved.spec, nodes, fleet, records);
+        let Some((node, reservation)) = candidates.fits.iter().find(|(name, _)| {
+            !waiting.get(name).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|&j| records[j].job.bypasses >= settings.bypass_limit)
+            })
+        }) else {
+            records[i].job.pending = candidates.pending().or(Some(PendingReason::BypassLimit));
+            for name in candidates.can_drain {
+                waiting.entry(name).or_default().push(i);
+            }
+            continue;
+        };
+        for &j in waiting.get(node).into_iter().flatten() {
+            records[j].job.bypasses = records[j].job.bypasses.saturating_add(1);
+        }
+        let record = &mut records[i];
+        let job = &mut record.job;
+        cursors.insert(job.resolved.spec.priority, project(job).to_owned());
+        let id = AttemptId {
+            job: job.id,
+            number: 1,
+        };
+        job.state = crate::job_transition(job.state, JobState::Dispatching)?;
+        job.pending = None;
+        record.attempt = Some(Attempt {
+            id,
+            node: node.clone(),
+            digest: job.resolved.digest.clone(),
+            reservation: reservation.clone(),
+            state: AttemptState::Dispatching,
+            dispatched_at: now,
+            started_at: None,
+            exit: None,
+        });
+        dispatches.push((
+            node.clone(),
+            Launch {
+                attempt: id,
+                resolved: job.resolved.clone(),
+                reservation: reservation.clone(),
+            },
+        ));
+    }
+    Ok(dispatches)
+}

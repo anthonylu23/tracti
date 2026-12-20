@@ -1,0 +1,359 @@
+//! The queue never joins or syncs with the usage store.
+use crate::{attempt_transition, job_transition, state::terminal};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use tracti_model::{ApiError, api::ApiResult, jobs::*};
+
+const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        controller TEXT NOT NULL, cursors TEXT NOT NULL DEFAULT '{}',
+        generation INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY, submitter TEXT NOT NULL, idem TEXT NOT NULL,
+        resolved TEXT NOT NULL, context TEXT NOT NULL, submitted INTEGER NOT NULL,
+        state TEXT NOT NULL, pending TEXT NOT NULL, bypasses INTEGER NOT NULL,
+        UNIQUE(submitter, idem)
+    );
+    CREATE TABLE attempts (
+        job INTEGER PRIMARY KEY REFERENCES jobs(id), node TEXT NOT NULL,
+        reservation TEXT NOT NULL, state TEXT NOT NULL, dispatched INTEGER NOT NULL,
+        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER
+    );
+    CREATE TABLE events (
+        seq INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
+        at INTEGER NOT NULL, state TEXT NOT NULL, attempt INTEGER, reason TEXT NOT NULL
+    );
+    CREATE INDEX history ON events(job, seq);
+    CREATE TABLE nodes (
+        name TEXT PRIMARY KEY, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
+    );"];
+
+pub(crate) struct Store(Mutex<Connection>);
+pub(crate) struct Db<'a>(&'a Connection);
+pub(crate) type Cursors = BTreeMap<Priority, String>;
+
+fn json(data: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(data)?)
+}
+fn field<T: DeserializeOwned>(row: &Row<'_>, i: usize) -> Result<T> {
+    Ok(serde_json::from_str(&row.get::<_, String>(i)?)?)
+}
+fn time(ms: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(ms).ok_or_else(|| anyhow::anyhow!("invalid queue timestamp"))
+}
+
+impl Store {
+    pub fn open(directory: &Path, controller: &str) -> Result<Self> {
+        let mut db = Connection::open(directory.join("jobs.db"))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
+        ensure!(version <= MIGRATIONS.len(), "newer jobs database");
+        for sql in &MIGRATIONS[version..] {
+            tx.execute_batch(sql)?;
+        }
+        tx.pragma_update(None, "user_version", u32::try_from(MIGRATIONS.len())?)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO queue(singleton,controller) VALUES(1,?)",
+            [controller],
+        )?;
+        let owner: String = tx.query_one("SELECT controller FROM queue", [], |r| r.get(0))?;
+        ensure!(owner == controller, "controller mismatch");
+        tx.commit()?;
+        Ok(Self(Mutex::new(db)))
+    }
+
+    pub fn tx<T>(&self, f: impl FnOnce(Db<'_>) -> Result<T>) -> ApiResult<T> {
+        let mut conn = self
+            .0
+            .lock()
+            .map_err(|_| ApiError::internal("queue unavailable"))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(ApiError::internal)?;
+        let result = f(Db(&tx)).map_err(|err| {
+            err.downcast::<ApiError>()
+                .unwrap_or_else(ApiError::internal)
+        })?;
+        tx.commit().map_err(ApiError::internal)?;
+        Ok(result)
+    }
+}
+
+impl Db<'_> {
+    pub fn submit(
+        &self,
+        request: &SubmitJob,
+        resolved: ResolvedJob,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Job> {
+        let user = &request.context.submitter;
+        let key = &request.idempotency_key;
+        if let Some(id) = self
+            .0
+            .query_row(
+                "SELECT id FROM jobs WHERE submitter=? AND idem=?",
+                params![user, key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            let job = self.get(JobId(id.try_into()?))?.job;
+            if job.resolved.digest != resolved.digest {
+                return Err(ApiError::invalid("idempotency_key: different resolved job").into());
+            }
+            return Ok(job);
+        }
+        let queued: i64 = self.0.query_one(
+            "SELECT count(*) FROM jobs WHERE submitter=? AND state=?",
+            params![user, json(&JobState::Queued)?],
+            |r| r.get(0),
+        )?;
+        if queued >= i64::from(limit) {
+            return Err(ApiError::invalid("submitter queue limit reached").into());
+        }
+        let id = JobId(self.0.query_one(
+            "INSERT INTO jobs(submitter,idem,resolved,context,submitted,state,pending,bypasses)
+            VALUES(?,?,?,?,?,?,?,0) RETURNING id",
+            params![
+                user,
+                key,
+                json(&resolved)?,
+                json(&request.context)?,
+                now.timestamp_millis(),
+                json(&JobState::Queued)?,
+                json(&PendingReason::AwaitingTick)?
+            ],
+            |r| r.get::<_,i64>(0),
+        )?.try_into()?);
+        let record = self.get(id)?;
+        self.event(&record, now, record.job.pending)?;
+        Ok(record.job)
+    }
+
+    pub fn records(&self) -> Result<Vec<Record>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(self.record(row)?);
+        }
+        Ok(records)
+    }
+
+    pub fn get(&self, id: JobId) -> Result<Record> {
+        let mut stmt = self.0.prepare(
+            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE id=?",
+        )?;
+        let mut rows = stmt.query([i64::try_from(id.0)?])?;
+        self.record(
+            rows.next()?
+                .ok_or_else(|| ApiError::not_found("unknown job"))?,
+        )
+    }
+
+    fn record(&self, row: &Row<'_>) -> Result<Record> {
+        let job = Job {
+            id: JobId(row.get::<_, i64>(0)?.try_into()?),
+            resolved: field(row, 1)?,
+            context: field(row, 2)?,
+            submitted_at: time(row.get(3)?)?,
+            state: field(row, 4)?,
+            pending: field(row, 5)?,
+            bypasses: row.get(6)?,
+        };
+        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished FROM attempts WHERE job=?")?;
+        let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
+        let attempt = if let Some(r) = rows.next()? {
+            let exit = match r.get::<_, Option<i64>>(7)? {
+                None => None,
+                Some(ms) => Some(ExitStatus {
+                    code: r.get(5)?,
+                    oom: r.get(6)?,
+                    finished_at: time(ms)?,
+                }),
+            };
+            Some(Attempt {
+                id: AttemptId {
+                    job: job.id,
+                    number: 1,
+                },
+                digest: job.resolved.digest.clone(),
+                node: r.get(0)?,
+                reservation: field(r, 1)?,
+                state: field(r, 2)?,
+                dispatched_at: time(r.get(3)?)?,
+                started_at: r.get::<_, Option<i64>>(4)?.map(time).transpose()?,
+                exit,
+            })
+        } else {
+            None
+        };
+        Ok(Record { job, attempt })
+    }
+
+    pub fn detail(&self, id: JobId) -> Result<JobDetail> {
+        let record = self.get(id)?;
+        let mut stmt = self
+            .0
+            .prepare("SELECT at,state,attempt,reason FROM events WHERE job=? ORDER BY seq")?;
+        let mut rows = stmt.query([i64::try_from(id.0)?])?;
+        let mut events = Vec::new();
+        while let Some(r) = rows.next()? {
+            events.push(JobEvent {
+                at: time(r.get(0)?)?,
+                state: field(r, 1)?,
+                attempt: r
+                    .get::<_, Option<u32>>(2)?
+                    .map(|number| AttemptId { job: id, number }),
+                reason: field(r, 3)?,
+            });
+        }
+        Ok(JobDetail {
+            job: record.job,
+            attempts: record.attempt.into_iter().collect(),
+            events,
+        })
+    }
+
+    pub fn save(
+        &self,
+        record: &Record,
+        now: DateTime<Utc>,
+        reason: Option<PendingReason>,
+    ) -> Result<()> {
+        let job = &record.job;
+        self.0.execute(
+            "UPDATE jobs SET state=?,pending=?,bypasses=? WHERE id=?",
+            params![
+                json(&job.state)?,
+                json(&job.pending)?,
+                job.bypasses,
+                i64::try_from(job.id.0)?
+            ],
+        )?;
+        if let Some(a) = &record.attempt {
+            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job) DO UPDATE SET state=excluded.state,started=excluded.started,
+                    code=excluded.code,oom=excluded.oom,finished=excluded.finished",
+                params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
+                    a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
+                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis())])?;
+        }
+        self.event(record, now, reason)
+    }
+
+    fn event(
+        &self,
+        record: &Record,
+        now: DateTime<Utc>,
+        reason: Option<PendingReason>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO events(job,at,state,attempt,reason) VALUES(?,?,?,?,?)",
+            params![
+                i64::try_from(record.job.id.0)?,
+                now.timestamp_millis(),
+                json(&record.job.state)?,
+                record.attempt.as_ref().map(|a| a.id.number),
+                json(&reason)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn nodes(&self) -> Result<Vec<JobNode>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT name,draining,contact,blocked FROM nodes ORDER BY name")?;
+        let mut rows = stmt.query([])?;
+        let mut nodes = Vec::new();
+        while let Some(r) = rows.next()? {
+            nodes.push(JobNode {
+                name: r.get(0)?,
+                draining: r.get(1)?,
+                last_contact: r.get::<_, Option<i64>>(2)?.map(time).transpose()?,
+                blocked: field(r, 3)?,
+            });
+        }
+        Ok(nodes)
+    }
+
+    pub fn put_node(&self, node: &JobNode) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO nodes(name,draining,contact,blocked) VALUES(?,?,?,?)",
+            params![
+                node.name,
+                node.draining,
+                node.last_contact.map(|t| t.timestamp_millis()),
+                json(&node.blocked)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_node(&self, name: &str) -> Result<()> {
+        if self
+            .records()?
+            .iter()
+            .any(|r| r.active().is_some_and(|a| a.node == name))
+        {
+            return Err(ApiError::invalid("node has outstanding reservations").into());
+        }
+        if self.0.execute("DELETE FROM nodes WHERE name=?", [name])? == 0 {
+            return Err(ApiError::not_found("unknown node").into());
+        }
+        Ok(())
+    }
+
+    pub fn cursors(&self) -> Result<Cursors> {
+        let text: String = self
+            .0
+            .query_one("SELECT cursors FROM queue", [], |r| r.get(0))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn set_cursors(&self, cursors: &Cursors) -> Result<()> {
+        self.0
+            .execute("UPDATE queue SET cursors=?", [json(cursors)?])?;
+        Ok(())
+    }
+
+    pub fn next_generation(&self) -> Result<u32> {
+        Ok(self.0.query_one(
+            "UPDATE queue SET generation=generation+1 RETURNING generation",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+/// One immutable attempt identity per job in v1. Terminal rows are history.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub job: Job,
+    pub attempt: Option<Attempt>,
+}
+
+impl Record {
+    pub fn active(&self) -> Option<&Attempt> {
+        self.attempt.as_ref().filter(|_| !terminal(self.job.state))
+    }
+
+    pub fn change(&mut self, job: JobState, attempt: AttemptState) -> ApiResult<()> {
+        let a = self
+            .attempt
+            .as_mut()
+            .ok_or_else(|| ApiError::internal("missing attempt"))?;
+        self.job.state = job_transition(self.job.state, job)?;
+        a.state = attempt_transition(a.state, attempt)?;
+        Ok(())
+    }
+}

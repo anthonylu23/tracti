@@ -1,0 +1,420 @@
+use crate::{
+    Clock, Worker, job_transition, resolve,
+    schedule::{self, Fleet, matches},
+    state::terminal,
+    store::{Record, Store},
+    worker::check_frame,
+};
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tracti_model::{ApiError, api::ApiResult, jobs::*};
+
+/// A single scheduler calls tick. JobsApi calls may race with it. All worker
+/// exchanges happen between short transactions, never inside one.
+pub struct Orchestrator {
+    store: Store,
+    settings: OrchestratorSettings,
+    workers: BTreeMap<String, Arc<dyn Worker>>,
+    clock: Clock,
+    next_request: AtomicU64,
+}
+
+impl Orchestrator {
+    pub fn open(
+        directory: &Path,
+        settings: OrchestratorSettings,
+        workers: BTreeMap<String, Arc<dyn Worker>>,
+        clock: Clock,
+    ) -> ApiResult<Self> {
+        if settings.controller_id.trim().is_empty() {
+            return Err(ApiError::invalid("controller_id required"));
+        }
+        let store = Store::open(directory, &settings.controller_id).map_err(ApiError::internal)?;
+        let generation = store.tx(|db| db.next_generation())?;
+        Ok(Self {
+            store,
+            settings,
+            workers,
+            clock,
+            next_request: AtomicU64::new(u64::from(generation) << 32),
+        })
+    }
+
+    fn call(&self, node: &str, command: AgentCommand) -> Result<AgentReply, PendingReason> {
+        let worker = self.workers.get(node).ok_or(PendingReason::Unreachable)?;
+        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let request = AgentRequest {
+            protocol: JOBS_AGENT_PROTOCOL,
+            request_id,
+            controller_id: self.settings.controller_id.clone(),
+            command,
+        };
+        check_frame(&request).map_err(|_| PendingReason::ProtocolMismatch)?;
+        let response = worker
+            .call(request)
+            .map_err(|_| PendingReason::Unreachable)?;
+        if response.protocol != JOBS_AGENT_PROTOCOL
+            || response.request_id != request_id
+            || check_frame(&response).is_err()
+        {
+            return Err(PendingReason::ProtocolMismatch);
+        }
+        match response.reply {
+            AgentReply::Refused(reason) => Err(reason),
+            AgentReply::Invalid => Err(PendingReason::ProtocolMismatch),
+            reply => Ok(reply),
+        }
+    }
+
+    fn inspect(&self, nodes: &[JobNode]) -> Fleet {
+        nodes
+            .iter()
+            .map(|node| {
+                let result = self
+                    .call(&node.name, AgentCommand::Inspect)
+                    .and_then(|reply| match reply {
+                        AgentReply::Inventory(i) => Ok(i),
+                        _ => Err(PendingReason::ProtocolMismatch),
+                    });
+                (node.name.clone(), result)
+            })
+            .collect()
+    }
+
+    /// Retry durable stop intents, reconcile a complete inventory, reserve in
+    /// scheduling order, then send each new attempt *once*. No implicit retry.
+    pub fn tick(&self) -> ApiResult<()> {
+        let (nodes, cancellations) = self.store.tx(|db| {
+            let cancellations = db
+                .records()?
+                .into_iter()
+                .filter(|r| r.job.state == JobState::CancelRequested)
+                .collect::<Vec<_>>();
+            Ok((db.nodes()?, cancellations))
+        })?;
+        for record in cancellations {
+            self.stop(record)?;
+        }
+        let mut fleet = self.inspect(&nodes);
+        let now = (self.clock)();
+        let launches = self.store.tx(|db| {
+            let mut nodes = db.nodes()?;
+            let mut records = db.records()?;
+            for node in &mut nodes {
+                let Some(sample) = fleet.get_mut(&node.name) else {
+                    continue;
+                };
+                if let Ok(inv) = sample {
+                    node.last_contact = Some(now);
+                    if let Err(reason) = schedule::check_inventory(&node.name, inv, &records) {
+                        *sample = Err(reason);
+                    }
+                }
+                for record in records
+                    .iter_mut()
+                    .filter(|r| r.active().is_some_and(|a| a.node == node.name))
+                {
+                    if record.job.state == JobState::CancelRequested {
+                        continue;
+                    }
+                    let observation = sample.as_ref().map_err(|e| *e).and_then(|inv| {
+                        inv.containers
+                            .iter()
+                            .find(|c| matches(record.active().unwrap(), c))
+                            .ok_or(PendingReason::InventoryConflict)
+                    });
+                    if let Some(reason) = observe(record, observation)? {
+                        db.save(record, now, reason)?;
+                    }
+                }
+                // Missing evidence is not a negative acknowledgement.
+                if records.iter().any(|r| {
+                    r.job.state == JobState::Uncertain
+                        && r.active().is_some_and(|a| a.node == node.name)
+                }) && sample.is_ok()
+                {
+                    *sample = Err(PendingReason::InventoryConflict);
+                }
+                node.blocked = match sample {
+                    Err(reason) => Some(*reason),
+                    Ok(i) if i.evidence.pressured => Some(PendingReason::Pressured),
+                    _ => None,
+                };
+                db.put_node(node)?;
+            }
+            let before = records.clone();
+            let mut cursors = db.cursors()?;
+            let launches = schedule::schedule(
+                &mut records,
+                &nodes,
+                &fleet,
+                &mut cursors,
+                &self.settings,
+                now,
+            )?;
+            db.set_cursors(&cursors)?;
+            for (old, new) in before.iter().zip(&records) {
+                if new != old {
+                    db.save(new, now, new.job.pending)?;
+                }
+            }
+            Ok(launches)
+        })?;
+        for (node, launch) in launches {
+            let id = launch.attempt.job;
+            let reply = self.call(&node, AgentCommand::Launch(Box::new(launch)));
+            let at = (self.clock)();
+            self.store.tx(|db| {
+                let mut record = db.get(id)?;
+                // A cancellation or an inventory observation may have won.
+                if record.job.state != JobState::Dispatching {
+                    return Ok(());
+                }
+                let result = match &reply {
+                    Ok(AgentReply::Launched { container, .. })
+                        if matches(record.active().unwrap(), container) =>
+                    {
+                        Ok(container)
+                    }
+                    Err(reason) if definitive_refusal(*reason) => {
+                        record.change(JobState::Failed, AttemptState::Failed)?;
+                        return db.save(&record, at, Some(*reason));
+                    }
+                    Err(reason) => Err(*reason),
+                    _ => Err(PendingReason::InventoryConflict),
+                };
+                if let Some(reason) = observe(&mut record, result)? {
+                    db.save(&record, at, reason)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn stop(&self, record: Record) -> ApiResult<Job> {
+        let attempt = record
+            .active()
+            .ok_or_else(|| ApiError::internal("missing cancel attempt"))?;
+        let response = self.call(
+            &attempt.node,
+            AgentCommand::Stop {
+                attempt: attempt.id,
+                digest: attempt.digest.clone(),
+                grace_period: record.job.resolved.spec.grace_period,
+            },
+        );
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            let mut current = db.get(record.job.id)?;
+            if current.job.state == JobState::CancelRequested
+                && let Ok(AgentReply::Stopped {
+                    attempt: stopped,
+                    exit,
+                }) = response
+                && stopped == attempt.id
+            {
+                current.change(JobState::Cancelled, AttemptState::Cancelled)?;
+                current.attempt.as_mut().unwrap().exit = exit;
+                db.save(&current, now, None)?;
+            }
+            Ok(current.job)
+        })
+    }
+
+    fn set_drain(&self, name: &str, draining: bool) -> ApiResult<JobNode> {
+        self.store.tx(|db| {
+            let mut node = db
+                .nodes()?
+                .into_iter()
+                .find(|n| n.name == name)
+                .ok_or_else(|| ApiError::not_found("unknown node"))?;
+            node.draining = draining;
+            db.put_node(&node)?;
+            Ok(node)
+        })
+    }
+}
+
+// Only a worker refusal that fenced the attempt under its launch lock is
+// terminal. Protocol, ownership and identity errors cannot establish this.
+fn definitive_refusal(reason: PendingReason) -> bool {
+    use PendingReason::*;
+    matches!(
+        reason,
+        Policy
+            | Pressured
+            | CpuPool
+            | MemoryPool
+            | FreeMemory
+            | GpuEvidence
+            | GpuBusy
+            | ArtifactMissing
+    )
+}
+
+/// None means no new event. Otherwise return its optional failure reason.
+fn observe(
+    record: &mut Record,
+    observation: Result<&Container, PendingReason>,
+) -> ApiResult<Option<Option<PendingReason>>> {
+    let (job, attempt) = match observation {
+        Ok(c) => {
+            let a = record.attempt.as_mut().unwrap();
+            a.started_at = Some(c.started_at);
+            a.exit = c.exit.clone();
+            match &c.exit {
+                None => (JobState::Running, AttemptState::Running),
+                Some(exit) if exit.code == 0 && !exit.oom => {
+                    (JobState::Succeeded, AttemptState::Succeeded)
+                }
+                Some(_) => (JobState::Failed, AttemptState::Failed),
+            }
+        }
+        Err(_) => (JobState::Uncertain, AttemptState::Uncertain),
+    };
+    if record.job.state == job {
+        return Ok(None);
+    }
+    record.change(job, attempt)?;
+    Ok(Some(observation.err()))
+}
+
+impl JobsApi for Orchestrator {
+    fn submit(&self, request: &SubmitJob) -> ApiResult<Job> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(ApiError::invalid("idempotency_key required"));
+        }
+        let resolved = resolve(request)?;
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            db.submit(
+                request,
+                resolved,
+                now,
+                self.settings.max_queued_per_submitter,
+            )
+        })
+    }
+
+    fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
+        let resolved = resolve(request)?;
+        let (nodes, records) = self.store.tx(|db| Ok((db.nodes()?, db.records()?)))?;
+        let mut fleet = self.inspect(&nodes);
+        for (name, sample) in &mut fleet {
+            if let Ok(inv) = sample
+                && let Err(reason) = schedule::check_inventory(name, inv, &records)
+            {
+                *sample = Err(reason);
+            }
+        }
+        let options = schedule::options(&resolved.spec, &nodes, &fleet, &records);
+        Ok(JobPlan {
+            resolved,
+            pending: options.pending(),
+            candidates: options.fits.into_iter().map(|(name, _)| name).collect(),
+        })
+    }
+
+    fn list(&self) -> ApiResult<Vec<Job>> {
+        self.store
+            .tx(|db| Ok(db.records()?.into_iter().map(|r| r.job).collect()))
+    }
+
+    fn get(&self, id: JobId) -> ApiResult<JobDetail> {
+        self.store.tx(|db| db.detail(id))
+    }
+
+    fn cancel(&self, id: JobId) -> ApiResult<Job> {
+        let now = (self.clock)();
+        let record = self.store.tx(|db| {
+            let mut record = db.get(id)?;
+            match record.job.state {
+                JobState::Queued => {
+                    record.job.state = job_transition(record.job.state, JobState::Cancelled)?;
+                    record.job.pending = None;
+                }
+                state if terminal(state) || state == JobState::CancelRequested => {
+                    return Ok(record);
+                }
+                _ => record.change(JobState::CancelRequested, AttemptState::CancelRequested)?,
+            }
+            db.save(&record, now, None)?;
+            Ok(record)
+        })?;
+        if record.job.state == JobState::CancelRequested {
+            self.stop(record)
+        } else {
+            Ok(record.job)
+        }
+    }
+
+    fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk> {
+        if !(1..=MAX_CHUNK_BYTES).contains(&query.limit) {
+            return Err(ApiError::invalid("log limit out of range"));
+        }
+        let attempt = self
+            .store
+            .tx(|db| Ok(db.get(query.attempt.job)?.attempt))?
+            .filter(|a| a.id == query.attempt)
+            .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
+        match self.call(&attempt.node, AgentCommand::Logs(query.clone())) {
+            Ok(AgentReply::Logs(chunk))
+                if chunk.bytes.len() <= query.limit as usize
+                    && query.offset.checked_add(chunk.bytes.len() as u64)
+                        == Some(chunk.next_offset) =>
+            {
+                Ok(chunk)
+            }
+            _ => Err(ApiError::unavailable("log chunk unavailable")),
+        }
+    }
+
+    fn nodes(&self) -> ApiResult<Vec<JobNode>> {
+        self.store.tx(|db| db.nodes())
+    }
+
+    fn add_node(&self, name: &str) -> ApiResult<JobNode> {
+        if !valid_name(name) {
+            return Err(ApiError::invalid("invalid node name"));
+        }
+        match self.call(name, AgentCommand::Enroll) {
+            Ok(AgentReply::Enrolled) => {}
+            Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
+                return Err(ApiError::forbidden("worker refused enrollment"));
+            }
+            _ => return Err(ApiError::unavailable("worker unavailable")),
+        }
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            if let Some(existing) = db.nodes()?.into_iter().find(|n| n.name == name) {
+                return Ok(existing);
+            }
+            let node = JobNode {
+                name: name.into(),
+                draining: false,
+                last_contact: Some(now),
+                blocked: None,
+            };
+            db.put_node(&node)?;
+            Ok(node)
+        })
+    }
+
+    fn remove_node(&self, name: &str) -> ApiResult<()> {
+        self.store.tx(|db| db.remove_node(name))
+    }
+    fn drain(&self, name: &str) -> ApiResult<JobNode> {
+        self.set_drain(name, true)
+    }
+    fn resume(&self, name: &str) -> ApiResult<JobNode> {
+        self.set_drain(name, false)
+    }
+}
