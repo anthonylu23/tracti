@@ -124,6 +124,7 @@ fn no_implicit_retry_or_resurrection() {
 
 fn capabilities() -> Capabilities {
     Capabilities {
+        worker_id: "test-worker".into(),
         enabled: true,
         docker: true,
         pool: ResourcePool {

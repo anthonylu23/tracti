@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const JOBS_AGENT_PROTOCOL: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
+/// UTF-8 bytes per worker id, node name or GPU device id.
+pub const MAX_IDENTIFIER_BYTES: usize = 128;
+/// Even fully escaped, 512 device ids leave room for the 512 KiB spec.
+pub const MAX_GPU_DEVICES: usize = 512;
 pub const MAX_CHUNK_BYTES: u32 = 64 << 10;
 pub const MAX_ARTIFACT_BYTES: u64 = 50 << 20;
 pub const MAX_WAIT_MS: u32 = 5_000;
@@ -51,6 +55,8 @@ pub struct OrchestratorSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Capabilities {
+    /// Stable across enrollment and route changes.
+    pub worker_id: String,
     pub enabled: bool,
     pub docker: bool,
     pub pool: ResourcePool,
@@ -126,6 +132,8 @@ pub struct AgentRequest {
     pub protocol: u32,
     pub request_id: u64,
     pub controller_id: String,
+    /// Omitted only for initial Hello. Reject a different target before acting.
+    pub worker_id: Option<String>,
     pub command: AgentCommand,
 }
 

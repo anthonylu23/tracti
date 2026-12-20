@@ -673,22 +673,26 @@ fn no_zero_bypass_limit() {
 #[test]
 fn invalid_worker_frames_are_protocol_errors() {
     struct Bad {
+        w: Arc<FakeWorker>,
         enroll: bool,
     }
     impl Worker for Bad {
         fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
             match req.command {
-                AgentCommand::Enroll if self.enroll => Ok(AgentResponse {
-                    protocol: JOBS_AGENT_PROTOCOL,
-                    request_id: req.request_id,
-                    reply: AgentReply::Enrolled,
-                }),
+                AgentCommand::Hello | AgentCommand::Enroll if self.enroll => self.w.call(req),
                 _ => Err(TransportError::InvalidFrame),
             }
         }
     }
     let dir = tempdir().unwrap();
-    let q = open(&dir, Arc::new(Bad { enroll: false }), settings());
+    let q = open(
+        &dir,
+        Arc::new(Bad {
+            w: worker(),
+            enroll: false,
+        }),
+        settings(),
+    );
     assert!(
         q.add_node(&node("node"))
             .unwrap_err()
@@ -696,7 +700,14 @@ fn invalid_worker_frames_are_protocol_errors() {
             .contains("protocol")
     );
     drop(q);
-    let q = open(&dir, Arc::new(Bad { enroll: true }), settings());
+    let q = open(
+        &dir,
+        Arc::new(Bad {
+            w: worker(),
+            enroll: true,
+        }),
+        settings(),
+    );
     q.add_node(&node("node")).unwrap();
     q.tick().unwrap();
     assert_eq!(
@@ -890,6 +901,7 @@ fn worker_checks_each_reserved_uuid_and_enforces_exclusivity() {
             protocol: JOBS_AGENT_PROTOCOL,
             controller_id: "owner".into(),
             request_id: 1,
+            worker_id: Some(w.worker_id()),
             command,
         })
         .unwrap()
@@ -1628,7 +1640,7 @@ fn forced_loss_refuses_lost_or_malformed_probe_replies() {
     struct Probe(Arc<FakeWorker>, TransportError);
     impl Worker for Probe {
         fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
-            if matches!(req.command, AgentCommand::Hello) {
+            if req.worker_id.is_some() && matches!(req.command, AgentCommand::Hello) {
                 return Err(self.1);
             }
             self.0.call(req)
@@ -2039,4 +2051,100 @@ fn oversized_advertisements_cannot_charge_a_batch_or_hide_another_node() {
         }
         assert_eq!((bad.starts(), good.starts()), (0, 2));
     }
+}
+
+// A route can legitimately change after confirmation. A later live
+// observation of that forced attempt must re-arm the same worker's fence.
+#[test]
+fn a_reopened_fence_is_bound_to_the_workers_current_route() {
+    struct Reappeared(Arc<FakeWorker>, std::sync::atomic::AtomicBool);
+    impl Worker for Reappeared {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(req)?;
+            if let AgentReply::Inventory(i) = &mut response.reply
+                && self.1.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                i.containers[0].exit = None;
+            }
+            Ok(response)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), w.clone() as Arc<dyn Worker>),
+            (
+                "b".into(),
+                Arc::new(Reappeared(w.clone(), true.into())) as Arc<dyn Worker>,
+            ),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    q.add_node(&node("a")).unwrap();
+    w.next_launch(LaunchFault::LoseAfter);
+    let id = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    w.set_online(false);
+    q.force_resolve_lost(attempt(id)).unwrap();
+    w.set_online(true);
+    q.tick().unwrap();
+    q.remove_node("a").unwrap();
+    let b = q.add_node(&node("b")).unwrap();
+    assert_eq!(b.worker_id, q.get(id).unwrap().attempts[0].worker_id);
+    w.lose_next_stop_reply();
+    q.tick().unwrap();
+    assert!(q.get(id).unwrap().attempts[0].fence_pending);
+    assert!(q.remove_node("b").is_err());
+    q.tick().unwrap();
+    assert!(!q.get(id).unwrap().attempts[0].fence_pending);
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
+}
+
+#[test]
+fn bounded_device_list_and_large_spec_fit_the_launch_frame() {
+    let dir = tempdir().unwrap();
+    let mut live = gpu_evidence(1 << 30);
+    let mut device = live.devices[0].clone();
+    live.devices = (0..MAX_GPU_DEVICES)
+        .map(|n| {
+            device.uuid = format!("{}{n:03}", "\u{1}".repeat(MAX_IDENTIFIER_BYTES - 3));
+            device.clone()
+        })
+        .collect();
+    let w = Arc::new(FakeWorker::new(
+        WorkerPolicy {
+            enabled: true,
+            pool: ResourcePool {
+                cpus: 1,
+                memory: 8 << 30,
+            },
+            allowed_images: ["img".into()].into(),
+            gpu_devices: live.devices.iter().map(|d| d.uuid.clone()).collect(),
+            ..Default::default()
+        },
+        live,
+        clock(),
+    ));
+    let q = open(
+        &dir,
+        w.clone(),
+        OrchestratorSettings {
+            controller_id: "\u{1}".repeat(1024),
+            ..settings()
+        },
+    );
+    q.add_node(&node("node")).unwrap();
+    let mut req = gpu_request("large", MAX_GPU_DEVICES as u32);
+    req.spec
+        .command
+        .push("x".repeat(MAX_FRAME_BYTES / 2 - 1024));
+    let id = q.submit(&req).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+    assert_eq!(w.starts(), 1);
 }

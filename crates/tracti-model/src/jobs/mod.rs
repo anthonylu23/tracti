@@ -143,6 +143,7 @@ pub struct Job {
 pub struct Attempt {
     pub id: AttemptId,
     pub node: String,
+    pub worker_id: String,
     pub digest: String,
     pub reservation: Reservation,
     pub state: AttemptState,
@@ -180,6 +181,7 @@ pub struct JobNodeInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobNode {
     pub name: String,
+    pub worker_id: String,
     pub ssh: String,
     pub command: Option<String>,
     pub draining: bool,

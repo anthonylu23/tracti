@@ -251,6 +251,10 @@ impl TryFrom<BTreeMap<String, String>> for Environment {
     }
 }
 
+pub fn valid_node_name(name: &str) -> bool {
+    name.len() <= super::MAX_IDENTIFIER_BYTES && valid_name(name)
+}
+
 pub fn valid_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
@@ -354,7 +358,7 @@ impl JobSpec {
         );
         for (i, node) in self.placement.nodes.iter().enumerate() {
             check(
-                valid_name(node),
+                valid_node_name(node),
                 &format!("placement.nodes[{i}]"),
                 "invalid node",
             );

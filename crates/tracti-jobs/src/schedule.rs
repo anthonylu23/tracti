@@ -32,7 +32,6 @@ pub(crate) fn matches(a: &Attempt, c: &Container) -> bool {
 }
 
 pub(crate) fn check_inventory(
-    name: &str,
     inventory: &Inventory,
     records: &[Record],
     stopped_since_inspection: &BTreeSet<AttemptId>,
@@ -48,7 +47,7 @@ pub(crate) fn check_inventory(
         if !seen.insert(c.attempt)
             || a.refusal.is_some()
             || a.state == AttemptState::NotSent
-            || a.node != name
+            || a.worker_id != inventory.capabilities.worker_id
             || !matches(a, c)
             // Only a matching stop acknowledged after the snapshot
             // boundary can explain an otherwise-live terminal container.
@@ -61,21 +60,20 @@ pub(crate) fn check_inventory(
     Ok(())
 }
 
-pub(crate) fn blocked_by_attempt(name: &str, records: &[Record]) -> bool {
-    records
-        .iter()
-        .filter_map(|r| r.attempts.last())
-        .any(|a| a.node == name && (a.state == AttemptState::Uncertain || a.fence_pending))
+pub(crate) fn blocked_by_attempt(worker_id: &str, records: &[Record]) -> bool {
+    records.iter().filter_map(|r| r.attempts.last()).any(|a| {
+        a.worker_id == worker_id && (a.state == AttemptState::Uncertain || a.fence_pending)
+    })
 }
 
-pub(crate) struct Options {
-    pub fits: Vec<(String, Reservation)>,
+pub(crate) struct Options<'a> {
+    pub fits: Vec<(&'a JobNode, Reservation)>,
     reason: PendingReason,
     /// Nodes on which draining current reservations would suffice.
     can_drain: Vec<String>,
 }
 
-impl Options {
+impl Options<'_> {
     // Prefer an actionable reason on a viable node over the status of
     // another machine. Equal priorities retain the first node's reason.
     fn consider(&mut self, reason: PendingReason) {
@@ -100,12 +98,12 @@ impl Options {
     }
 }
 
-pub(crate) fn options(
+pub(crate) fn options<'a>(
     spec: &JobSpec,
-    nodes: &[JobNode],
+    nodes: &'a [JobNode],
     fleet: &Fleet,
     records: &[Record],
-) -> Options {
+) -> Options<'a> {
     let mut out = Options {
         fits: vec![],
         reason: PendingReason::NoEligibleNode,
@@ -118,9 +116,14 @@ pub(crate) fn options(
         }
         if let Some(sample) = fleet.get(name)
             && let Ok(inv) = &sample.inventory
-            && !crate::admission::possible(spec, &inv.capabilities, &inv.evidence)
         {
-            continue;
+            if node.worker_id != inv.capabilities.worker_id {
+                out.consider(PendingReason::ProtocolMismatch);
+                continue;
+            }
+            if !crate::admission::possible(spec, &inv.capabilities, &inv.evidence) {
+                continue;
+            }
         }
         if node.draining {
             out.consider(PendingReason::Draining);
@@ -140,7 +143,7 @@ pub(crate) fn options(
         let held = records
             .iter()
             .filter_map(Record::active)
-            .filter(|a| &a.node == name)
+            .filter(|a| a.worker_id == node.worker_id)
             .map(|a| {
                 let resident = inv
                     .containers
@@ -154,7 +157,7 @@ pub(crate) fn options(
             })
             .collect::<Vec<_>>();
         match admit(spec, &inv.capabilities, &inv.evidence, &held) {
-            Ok(reservation) => out.fits.push((name.clone(), reservation)),
+            Ok(reservation) => out.fits.push((node, reservation)),
             Err(reason) => {
                 out.consider(reason);
                 let mut drained = inv.evidence.clone();
@@ -237,14 +240,14 @@ fn order(records: &[Record], cursors: &Cursors, limit: u32) -> Vec<usize> {
 
 /// Each decision immediately charges subsequent candidates for its full
 /// reservation. The caller persists the whole batch before sending any launch.
-pub(crate) fn schedule(
+pub(crate) fn schedule<'a>(
     records: &mut [Record],
-    nodes: &[JobNode],
+    nodes: &'a [JobNode],
     fleet: &Fleet,
     cursors: &mut Cursors,
     settings: &OrchestratorSettings,
     now: chrono::DateTime<chrono::Utc>,
-) -> tracti_model::api::ApiResult<Vec<(String, Launch)>> {
+) -> tracti_model::api::ApiResult<Vec<(&'a JobNode, Launch)>> {
     let mut dispatches = vec![];
     let mut waiting = BTreeMap::<String, Vec<usize>>::new();
     for i in order(records, cursors, settings.bypass_limit) {
@@ -262,8 +265,8 @@ pub(crate) fn schedule(
             records[i].job.pending = Some(PendingReason::SubmitterLimit);
             continue;
         }
-        let Some((node, reservation)) = candidates.fits.iter().find(|(name, _)| {
-            !waiting.get(name).is_some_and(|queue| {
+        let Some((node, reservation)) = candidates.fits.iter().find(|(candidate, _)| {
+            !waiting.get(&candidate.name).is_some_and(|queue| {
                 queue
                     .iter()
                     .any(|&j| records[j].job.bypasses >= settings.bypass_limit)
@@ -275,7 +278,7 @@ pub(crate) fn schedule(
             }
             continue;
         };
-        for &j in waiting.get(node).into_iter().flatten() {
+        for &j in waiting.get(&node.name).into_iter().flatten() {
             records[j].job.bypasses = records[j].job.bypasses.saturating_add(1);
         }
         let record = &mut records[i];
@@ -293,7 +296,8 @@ pub(crate) fn schedule(
         job.pending = None;
         record.attempts.push(Attempt {
             id,
-            node: node.clone(),
+            node: node.name.clone(),
+            worker_id: node.worker_id.clone(),
             digest: job.resolved.digest.clone(),
             reservation: reservation.clone(),
             state: AttemptState::Dispatching,
@@ -304,7 +308,7 @@ pub(crate) fn schedule(
             exit: None,
         });
         dispatches.push((
-            node.clone(),
+            *node,
             Launch {
                 attempt: id,
                 resolved: job.resolved.clone(),

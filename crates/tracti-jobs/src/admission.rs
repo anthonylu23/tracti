@@ -7,6 +7,20 @@ pub struct Held<'a> {
     pub resident: Option<u64>,
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_IDENTIFIER_BYTES
+}
+
+pub(crate) fn valid_capabilities(caps: &Capabilities) -> bool {
+    valid_id(&caps.worker_id)
+        && caps.gpu_devices.len() <= MAX_GPU_DEVICES
+        && caps.gpu_devices.iter().all(|id| valid_id(id))
+}
+
+pub(crate) fn valid_evidence(live: &AdmissionEvidence) -> bool {
+    live.devices.len() <= MAX_GPU_DEVICES && live.devices.iter().all(|d| valid_id(&d.uuid))
+}
+
 fn check_limits<'a>(
     spec: &JobSpec,
     caps: &Capabilities,
@@ -14,6 +28,9 @@ fn check_limits<'a>(
     held: &[Held<'a>],
 ) -> Result<BTreeSet<&'a String>, PendingReason> {
     use PendingReason::*;
+    if !valid_capabilities(caps) || !valid_evidence(live) {
+        return Err(ProtocolMismatch);
+    }
     if !caps.enabled || !caps.docker {
         return Err(Disabled);
     }

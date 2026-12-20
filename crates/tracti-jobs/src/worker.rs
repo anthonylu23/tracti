@@ -7,6 +7,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex},
 };
 use tracti_model::jobs::*;
@@ -66,7 +67,11 @@ struct Local {
 
 impl FakeWorker {
     pub fn new(policy: WorkerPolicy, live: AdmissionEvidence, now: Clock) -> Self {
+        // A random routing identity for this fake's lifetime, independent
+        // of its controller, route and injected clock.
+        let random = RandomState::new();
         let caps = Capabilities {
+            worker_id: format!("{:016x}{:016x}", random.hash_one(0u8), random.hash_one(1u8)),
             enabled: policy.enabled,
             docker: true,
             pool: policy.pool,
@@ -98,6 +103,10 @@ impl FakeWorker {
                 lose_stop: false,
             }),
         }
+    }
+
+    pub fn worker_id(&self) -> String {
+        self.state.lock().unwrap().caps.worker_id.clone()
     }
 
     pub fn next_launch(&self, fault: LaunchFault) {
@@ -183,7 +192,11 @@ impl Worker for FakeWorker {
         if !state.online {
             return Err(TransportError::Unreachable);
         }
-        let reply = if request.protocol != JOBS_AGENT_PROTOCOL {
+        let correct_target = match &request.worker_id {
+            Some(id) => id == &state.caps.worker_id,
+            None => matches!(request.command, AgentCommand::Hello),
+        };
+        let reply = if request.protocol != JOBS_AGENT_PROTOCOL || !correct_target {
             AgentReply::Refused(PendingReason::ProtocolMismatch)
         } else if request.controller_id.trim().is_empty()
             || state

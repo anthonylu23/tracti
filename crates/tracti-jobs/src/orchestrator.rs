@@ -1,5 +1,7 @@
 use crate::{
-    Clock, Worker, job_transition, resolve,
+    Clock, Worker,
+    admission::{valid_capabilities, valid_evidence},
+    job_transition, resolve,
     schedule::{self, Fleet, Sample, matches},
     state::terminal,
     store::{Record, Store},
@@ -72,16 +74,26 @@ impl Orchestrator {
         })
     }
 
-    fn call(&self, node: &str, command: AgentCommand) -> Result<AgentReply, PendingReason> {
+    fn call(
+        &self,
+        node: &str,
+        worker_id: Option<&str>,
+        command: AgentCommand,
+    ) -> Result<AgentReply, PendingReason> {
         let worker = self.workers.get(node).ok_or(PendingReason::Unreachable)?;
-        Self::exchange(worker.as_ref(), self.prepare(command)?)
+        Self::exchange(worker.as_ref(), self.prepare(worker_id, command)?)
     }
 
-    fn prepare(&self, command: AgentCommand) -> Result<AgentRequest, PendingReason> {
+    fn prepare(
+        &self,
+        worker_id: Option<&str>,
+        command: AgentCommand,
+    ) -> Result<AgentRequest, PendingReason> {
         let request = AgentRequest {
             protocol: JOBS_AGENT_PROTOCOL,
             request_id: self.next_request.fetch_add(1, Ordering::Relaxed),
             controller_id: self.settings.controller_id.clone(),
+            worker_id: worker_id.map(str::to_owned),
             command,
         };
         check_frame(&request).map_err(|_| PendingReason::ProtocolMismatch)?;
@@ -100,6 +112,17 @@ impl Orchestrator {
         {
             return Err(PendingReason::ProtocolMismatch);
         }
+        let valid_ids = match &response.reply {
+            AgentReply::Hello(caps) => valid_capabilities(caps),
+            AgentReply::Inventory(inv) => {
+                valid_capabilities(&inv.capabilities) && valid_evidence(&inv.evidence)
+            }
+            AgentReply::Launched { evidence, .. } => valid_evidence(evidence),
+            _ => true,
+        };
+        if !valid_ids {
+            return Err(PendingReason::ProtocolMismatch);
+        }
         match response.reply {
             AgentReply::Refused(reason) => Err(reason),
             AgentReply::Invalid => Err(PendingReason::ProtocolMismatch),
@@ -107,14 +130,14 @@ impl Orchestrator {
         }
     }
 
-    fn inspect_node(&self, name: &str) -> ApiResult<Sample> {
+    fn inspect_node(&self, name: &str, worker_id: &str) -> ApiResult<Sample> {
         // Another node may have been slow. Only acknowledgements after
         // this node's own boundary can explain a stale running observation.
         let sequence = self.store.read(|db| db.event_sequence())?;
         let inventory = self
-            .call(name, AgentCommand::Inspect)
+            .call(name, Some(worker_id), AgentCommand::Inspect)
             .and_then(|reply| match reply {
-                AgentReply::Inventory(i) => Ok(i),
+                AgentReply::Inventory(i) if i.capabilities.worker_id == worker_id => Ok(i),
                 _ => Err(PendingReason::ProtocolMismatch),
             });
         Ok(Sample {
@@ -129,7 +152,7 @@ impl Orchestrator {
             .read(|db| db.nodes())?
             .into_iter()
             .map(|node| {
-                let sample = self.inspect_node(&node.name)?;
+                let sample = self.inspect_node(&node.name, &node.worker_id)?;
                 Ok((node.name, sample))
             })
             .collect()
@@ -179,8 +202,7 @@ impl Orchestrator {
                 if let Ok(inv) = &sample.inventory {
                     node.last_contact = Some(now);
                     let stopped = db.stopped_since(sample.sequence)?;
-                    sample.blocked =
-                        schedule::check_inventory(&node.name, inv, &records, &stopped).err();
+                    sample.blocked = schedule::check_inventory(inv, &records, &stopped).err();
                 }
                 for record in records
                     .iter_mut()
@@ -207,7 +229,9 @@ impl Orchestrator {
                 db.put_node(node)?;
                 // Derive uncertainty from reservations so a successful stop or
                 // manual resolution clears this block in the same transaction.
-                if schedule::blocked_by_attempt(&node.name, &records) && sample.usable().is_ok() {
+                if schedule::blocked_by_attempt(&node.worker_id, &records)
+                    && sample.usable().is_ok()
+                {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
             }
@@ -226,11 +250,17 @@ impl Orchestrator {
             let mut prepared = Vec::new();
             for (node, launch) in launches {
                 let attempt = launch.attempt;
-                let request = self.prepare(AgentCommand::Launch(Box::new(launch)));
-                let worker = self.workers.get(&node).ok_or(PendingReason::Unreachable);
+                let request = self.prepare(
+                    Some(&node.worker_id),
+                    AgentCommand::Launch(Box::new(launch)),
+                );
+                let worker = self
+                    .workers
+                    .get(&node.name)
+                    .ok_or(PendingReason::Unreachable);
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
-                        prepared.push((node, attempt, worker.as_ref(), request))
+                        prepared.push((node.worker_id.clone(), attempt, worker.as_ref(), request))
                     }
                     Err(reason) => {
                         let record = records
@@ -250,7 +280,7 @@ impl Orchestrator {
             Ok(prepared)
         })?;
         let mut blocked = BTreeSet::new();
-        for (node, attempt, worker, request) in launches {
+        for (worker_id, attempt, worker, request) in launches {
             let id = attempt.job;
             // Block the remainder of a node's batch even if the owner
             // resolves uncertainty before this loop reaches the next send.
@@ -259,8 +289,10 @@ impl Orchestrator {
                 if !dispatching(&record, attempt) {
                     return Ok(false);
                 }
-                if blocked.contains(&node) || schedule::blocked_by_attempt(&node, &db.records()?) {
-                    blocked.insert(node.clone());
+                if blocked.contains(&worker_id)
+                    || schedule::blocked_by_attempt(&worker_id, &db.records()?)
+                {
+                    blocked.insert(worker_id.clone());
                     record.not_sent(PendingReason::InventoryConflict)?;
                     db.save(&record, (self.clock)(), record.job.pending)?;
                     return Ok(false);
@@ -299,9 +331,9 @@ impl Orchestrator {
                         )
                 });
                 if (result.is_err() && refusal.is_none())
-                    || schedule::blocked_by_attempt(&node, std::slice::from_ref(&record))
+                    || schedule::blocked_by_attempt(&worker_id, std::slice::from_ref(&record))
                 {
-                    blocked.insert(node);
+                    blocked.insert(worker_id);
                 }
                 if !dispatching(&record, attempt) {
                     return Ok(());
@@ -340,6 +372,7 @@ impl Orchestrator {
             .ok_or_else(|| ApiError::internal("missing cancel attempt"))?;
         let response = self.call(
             &attempt.node,
+            Some(&attempt.worker_id),
             AgentCommand::Stop {
                 attempt: attempt.id,
                 digest: attempt.digest.clone(),
@@ -382,9 +415,15 @@ impl Orchestrator {
         })
     }
 
-    fn fence(&self, attempt: &Attempt, grace_period: u32) -> ApiResult<Option<ExitStatus>> {
+    fn fence(
+        &self,
+        route: &str,
+        attempt: &Attempt,
+        grace_period: u32,
+    ) -> ApiResult<Option<ExitStatus>> {
         let response = self.call(
-            &attempt.node,
+            route,
+            Some(&attempt.worker_id),
             AgentCommand::Fence {
                 attempt: attempt.id,
                 digest: attempt.digest.clone(),
@@ -414,7 +453,7 @@ impl Orchestrator {
                 .get(&attempt.node)
                 .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
             let hello = self
-                .prepare(AgentCommand::Hello)
+                .prepare(Some(&attempt.worker_id), AgentCommand::Hello)
                 .map_err(|_| ApiError::unavailable("invalid worker probe"))?;
             if !matches!(worker.call(hello), Err(TransportError::Unreachable)) {
                 return Err(ApiError::invalid(
@@ -423,7 +462,11 @@ impl Orchestrator {
             }
             None
         } else {
-            self.fence(attempt, snapshot.job.resolved.spec.grace_period)?
+            self.fence(
+                &attempt.node,
+                attempt,
+                snapshot.job.resolved.spec.grace_period,
+            )?
         };
         let now = (self.clock)();
         self.store.tx(|db| {
@@ -455,10 +498,14 @@ impl Orchestrator {
         let mut refresh = BTreeSet::new();
         for record in forced {
             let a = record.attempts.last().unwrap();
-            let Some(sample) = fleet.get(&a.node) else {
+            // The original name is historical. After a confirmed fence
+            // the same worker can be enrolled again under a new route.
+            let Some((route, inv)) = fleet.iter().find_map(|(name, sample)| {
+                let inv = sample.inventory.as_ref().ok()?;
+                (inv.capabilities.worker_id == a.worker_id).then_some((name, inv))
+            }) else {
                 continue;
             };
-            let Ok(inv) = &sample.inventory else { continue };
             if !a.fence_pending {
                 if !inv
                     .containers
@@ -471,13 +518,13 @@ impl Orchestrator {
                 // before contacting the worker in case the reply is lost.
                 self.update_forced(a.id, true, None)?;
             }
-            if let Ok(exit) = self.fence(a, record.job.resolved.spec.grace_period) {
+            if let Ok(exit) = self.fence(route, a, record.job.resolved.spec.grace_period) {
                 self.update_forced(a.id, false, exit)?;
-                refresh.insert(a.node.clone());
+                refresh.insert((route.clone(), a.worker_id.clone()));
             }
         }
-        for node in refresh {
-            let sample = self.inspect_node(&node)?;
+        for (node, worker_id) in refresh {
+            let sample = self.inspect_node(&node, &worker_id)?;
             fleet.insert(node, sample);
         }
         Ok(())
@@ -544,7 +591,7 @@ fn existing_node(
 // Keep the reservation-derived block out of the persisted inspection result.
 // It clears as soon as the last uncertain attempt is resolved.
 fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
-    if node.blocked.is_none() && schedule::blocked_by_attempt(&node.name, records) {
+    if node.blocked.is_none() && schedule::blocked_by_attempt(&node.worker_id, records) {
         node.blocked = Some(PendingReason::InventoryConflict);
     }
     node
@@ -621,21 +668,24 @@ impl JobsApi for Orchestrator {
         let (nodes, records) = self.store.read(|db| {
             let nodes = db.nodes()?;
             let records = db.records()?;
-            for (name, sample) in &mut fleet {
+            for sample in fleet.values_mut() {
                 if let Ok(inv) = &sample.inventory {
                     let stopped = db.stopped_since(sample.sequence)?;
                     let missing = records
                         .iter()
                         .filter_map(Record::active)
-                        .filter(|a| &a.node == name && a.state != AttemptState::CancelRequested)
+                        .filter(|a| {
+                            a.worker_id == inv.capabilities.worker_id
+                                && a.state != AttemptState::CancelRequested
+                        })
                         .any(|a| {
                             !inv.containers
                                 .iter()
                                 .any(|c| matches(a, c) && c.started_at.is_some())
                         });
                     if missing
-                        || schedule::blocked_by_attempt(name, &records)
-                        || schedule::check_inventory(name, inv, &records, &stopped).is_err()
+                        || schedule::blocked_by_attempt(&inv.capabilities.worker_id, &records)
+                        || schedule::check_inventory(inv, &records, &stopped).is_err()
                     {
                         sample.blocked = Some(PendingReason::InventoryConflict);
                     }
@@ -647,7 +697,11 @@ impl JobsApi for Orchestrator {
         Ok(JobPlan {
             resolved,
             pending: options.pending(),
-            candidates: options.fits.into_iter().map(|(name, _)| name).collect(),
+            candidates: options
+                .fits
+                .into_iter()
+                .map(|(node, _)| node.name.clone())
+                .collect(),
         })
     }
 
@@ -708,6 +762,7 @@ impl JobsApi for Orchestrator {
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
         match self.call(
             &attempt.node,
+            Some(&attempt.worker_id),
             AgentCommand::Logs {
                 attempt: attempt.id,
                 offset: query.offset,
@@ -753,13 +808,23 @@ impl JobsApi for Orchestrator {
         {
             return Err(ApiError::invalid("invalid node destination or command"));
         }
-        if !valid_name(name) {
+        if !valid_node_name(name) {
             return Err(ApiError::invalid("invalid node name"));
         }
         if let Some(existing) = self.store.read(|db| existing_node(&db, input))? {
             return Ok(existing);
         }
-        match self.call(name, AgentCommand::Enroll) {
+        let worker_id = match self.call(name, None, AgentCommand::Hello) {
+            Ok(AgentReply::Hello(caps)) => caps.worker_id,
+            Err(PendingReason::ControllerMismatch) => {
+                return Err(ApiError::forbidden("worker refused enrollment"));
+            }
+            Err(PendingReason::Unreachable) => {
+                return Err(ApiError::unavailable("worker unavailable"));
+            }
+            _ => return Err(ApiError::unavailable("worker hello protocol error")),
+        };
+        match self.call(name, Some(&worker_id), AgentCommand::Enroll) {
             Ok(AgentReply::Enrolled) => {}
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
@@ -772,10 +837,19 @@ impl JobsApi for Orchestrator {
         let now = (self.clock)();
         self.store.tx(|db| {
             if let Some(existing) = existing_node(&db, input)? {
+                if existing.worker_id != worker_id {
+                    return Err(ApiError::invalid("node identity changed during enrollment").into());
+                }
                 return Ok(existing);
+            }
+            if db.nodes()?.iter().any(|n| n.worker_id == worker_id) {
+                return Err(
+                    ApiError::invalid("worker already enrolled under a different name").into(),
+                );
             }
             let node = JobNode {
                 name: name.into(),
+                worker_id,
                 ssh: input.ssh.clone(),
                 command: input.command.clone(),
                 draining: false,

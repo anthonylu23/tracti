@@ -23,7 +23,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
         UNIQUE(submitter, idem)
     );
     CREATE TABLE attempts (
-        job INTEGER NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, node TEXT NOT NULL,
+        job INTEGER NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, node TEXT NOT NULL, worker_id TEXT NOT NULL,
         reservation TEXT NOT NULL, state TEXT NOT NULL, dispatched INTEGER NOT NULL,
         started INTEGER, code INTEGER, oom INTEGER, finished INTEGER, refusal TEXT NOT NULL, fence_pending INTEGER NOT NULL,
         PRIMARY KEY(job,number)
@@ -34,7 +34,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     );
     CREATE INDEX history ON events(job, seq);
     CREATE TABLE nodes (
-        name TEXT PRIMARY KEY, ssh TEXT NOT NULL, command TEXT, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
+        name TEXT PRIMARY KEY, worker_id TEXT NOT NULL UNIQUE, ssh TEXT NOT NULL, command TEXT, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
     );"];
 
 pub(crate) struct Store(Mutex<Connection>);
@@ -222,7 +222,7 @@ impl Db<'_> {
             pending: field(row, 5)?,
             bypasses: row.get(6)?,
         };
-        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending FROM attempts WHERE job=? ORDER BY number")?;
+        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
         let mut attempts = Vec::new();
         while let Some(r) = rows.next()? {
@@ -245,6 +245,7 @@ impl Db<'_> {
                 state: field(r, 2)?,
                 refusal: field(r, 9)?,
                 fence_pending: r.get(10)?,
+                worker_id: r.get(11)?,
                 dispatched_at: time(r.get(3)?)?,
                 started_at: r.get::<_, Option<i64>>(4)?.map(time).transpose()?,
                 exit,
@@ -294,12 +295,12 @@ impl Db<'_> {
             ],
         )?;
         if let Some(a) = record.attempts.last() {
-            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal, fence_pending=excluded.fence_pending,
+            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal, fence_pending=excluded.fence_pending,
                     code=excluded.code,oom=excluded.oom,finished=excluded.finished",
                 params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
                     a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
-                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending])?;
+                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending, a.worker_id])?;
         }
         self.event(record, now, reason)
     }
@@ -329,9 +330,9 @@ impl Db<'_> {
     }
 
     pub fn nodes(&self) -> Result<Vec<JobNode>> {
-        let mut stmt = self
-            .0
-            .prepare("SELECT name,draining,contact,blocked,ssh,command FROM nodes ORDER BY name")?;
+        let mut stmt = self.0.prepare(
+            "SELECT name,draining,contact,blocked,ssh,command,worker_id FROM nodes ORDER BY name",
+        )?;
         let mut rows = stmt.query([])?;
         let mut nodes = Vec::new();
         while let Some(r) = rows.next()? {
@@ -339,6 +340,7 @@ impl Db<'_> {
                 name: r.get(0)?,
                 ssh: r.get(4)?,
                 command: r.get(5)?,
+                worker_id: r.get(6)?,
                 draining: r.get(1)?,
                 last_contact: r.get::<_, Option<i64>>(2)?.map(time).transpose()?,
                 blocked: field(r, 3)?,
@@ -349,28 +351,38 @@ impl Db<'_> {
 
     pub fn put_node(&self, node: &JobNode) -> Result<()> {
         self.0.execute(
-            "INSERT OR REPLACE INTO nodes(name,draining,contact,blocked,ssh,command) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id)
+             VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+             draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked",
             params![
                 node.name,
                 node.draining,
                 node.last_contact.map(|t| t.timestamp_millis()),
-                json(&node.blocked)?, node.ssh,node.command
+                json(&node.blocked)?,
+                node.ssh,
+                node.command,
+                node.worker_id
             ],
         )?;
         Ok(())
     }
 
     pub fn remove_node(&self, name: &str) -> Result<()> {
-        if self
-            .records()?
-            .iter()
-            .any(|r| r.active().is_some_and(|a| a.node == name))
-        {
-            return Err(ApiError::invalid("node has outstanding reservations").into());
+        let node = self
+            .nodes()?
+            .into_iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| ApiError::not_found("unknown node"))?;
+        if self.records()?.iter().any(|r| {
+            r.attempts.last().is_some_and(|a| {
+                a.worker_id == node.worker_id && (a.fence_pending || r.active().is_some())
+            })
+        }) {
+            return Err(
+                ApiError::invalid("node has outstanding reservations or a pending fence").into(),
+            );
         }
-        if self.0.execute("DELETE FROM nodes WHERE name=?", [name])? == 0 {
-            return Err(ApiError::not_found("unknown node").into());
-        }
+        self.0.execute("DELETE FROM nodes WHERE name=?", [name])?;
         Ok(())
     }
 

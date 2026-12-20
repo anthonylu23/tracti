@@ -7,6 +7,7 @@ fn exchange(worker: &FakeWorker, command: AgentCommand) -> AgentReply {
     let request = AgentRequest {
         protocol: JOBS_AGENT_PROTOCOL,
         request_id: 33,
+        worker_id: (!matches!(command, AgentCommand::Hello)).then(|| worker.worker_id()),
         controller_id: "owner".into(),
         command,
     };
@@ -53,6 +54,7 @@ fn enrollment_limits_and_verified_chunks() {
             protocol: JOBS_AGENT_PROTOCOL,
             controller_id: "owner".into(),
             request_id: 34,
+            worker_id: Some(w.worker_id()),
             command: oversized
         })
         .unwrap()
@@ -363,6 +365,7 @@ fn frame_limit_is_encoded_and_chunk_limit_is_decoded() {
     let mut hello = AgentRequest {
         protocol: JOBS_AGENT_PROTOCOL,
         request_id: 1,
+        worker_id: None,
         controller_id: String::new(),
         command: AgentCommand::Hello,
     };
@@ -386,6 +389,7 @@ fn frame_limit_is_encoded_and_chunk_limit_is_decoded() {
         w.call(AgentRequest {
             protocol: JOBS_AGENT_PROTOCOL + 1,
             request_id: 2,
+            worker_id: Some(w.worker_id()),
             controller_id: "owner".into(),
             command: AgentCommand::Inspect,
         })
