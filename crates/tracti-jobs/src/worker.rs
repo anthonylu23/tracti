@@ -1,0 +1,398 @@
+//! A single exchange makes lost responses distinct from authoritative refusals.
+use crate::{
+    Held, admit,
+    input::{digest, sha256, valid_digest},
+};
+use chrono::{DateTime, Utc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tracti_model::jobs::*;
+
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportError {
+    Unreachable,
+    Lost,
+    InvalidFrame,
+}
+
+pub trait Worker: Send + Sync {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError>;
+}
+
+pub(crate) fn check_frame(value: &impl serde::Serialize) -> Result<(), TransportError> {
+    match serde_json::to_vec(value) {
+        Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => Ok(()),
+        _ => Err(TransportError::InvalidFrame),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LaunchFault {
+    LoseBefore,
+    LoseAfter,
+    Delay,
+    FastExit(i32),
+}
+
+pub struct FakeWorker {
+    now: Clock,
+    state: Mutex<Local>,
+}
+
+struct Local {
+    online: bool,
+    controller: Option<String>,
+    caps: Capabilities,
+    live: AdmissionEvidence,
+    faults: VecDeque<LaunchFault>,
+    delayed: VecDeque<Launch>,
+    containers: BTreeMap<AttemptId, Container>,
+    // Survives disappearance/collection of a container. Never recreate an
+    // accepted attempt. Stop also fences launches that have not arrived yet.
+    accepted: BTreeSet<AttemptId>,
+    fenced: BTreeSet<AttemptId>,
+    logs: BTreeMap<AttemptId, Vec<u8>>,
+    artifacts: BTreeSet<String>,
+    uploads: BTreeMap<String, Vec<u8>>,
+    lose_stop: bool,
+}
+
+impl FakeWorker {
+    pub fn new(policy: WorkerPolicy, live: AdmissionEvidence, now: Clock) -> Self {
+        let caps = Capabilities {
+            enabled: policy.enabled,
+            docker: true,
+            pool: policy.pool,
+            reserve: policy.reserve,
+            gpu_devices: policy.gpu_devices,
+            allowed_images: policy.allowed_images,
+            volumes: policy
+                .volumes
+                .into_iter()
+                .map(|(name, volume)| (name, volume.read_only))
+                .collect(),
+        };
+        Self {
+            now,
+            state: Mutex::new(Local {
+                online: true,
+                controller: None,
+                caps,
+                live,
+                faults: VecDeque::new(),
+                delayed: VecDeque::new(),
+                containers: BTreeMap::new(),
+                accepted: BTreeSet::new(),
+                fenced: BTreeSet::new(),
+                logs: BTreeMap::new(),
+                artifacts: BTreeSet::new(),
+                uploads: BTreeMap::new(),
+                lose_stop: false,
+            }),
+        }
+    }
+
+    pub fn next_launch(&self, fault: LaunchFault) {
+        self.state.lock().unwrap().faults.push_back(fault);
+    }
+
+    pub fn deliver_delayed(&self) -> Option<AgentReply> {
+        let mut state = self.state.lock().unwrap();
+        let launch = state.delayed.pop_front()?;
+        Some(state.launch(launch, (self.now)()))
+    }
+
+    pub fn set_online(&self, online: bool) {
+        self.state.lock().unwrap().online = online;
+    }
+
+    pub fn set_evidence(&self, evidence: AdmissionEvidence) {
+        self.state.lock().unwrap().live = evidence;
+    }
+
+    pub fn set_resident(&self, id: AttemptId, bytes: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .get_mut(&id)
+            .unwrap()
+            .resident = Some(bytes);
+    }
+
+    pub fn lose_next_stop_reply(&self) {
+        self.state.lock().unwrap().lose_stop = true;
+    }
+
+    pub fn finish(&self, id: AttemptId, code: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .get_mut(&id)
+            .unwrap()
+            .exit
+            .get_or_insert(ExitStatus {
+                code,
+                oom: false,
+                finished_at: (self.now)(),
+            });
+    }
+
+    pub fn vanish(&self, id: AttemptId) {
+        self.state.lock().unwrap().containers.remove(&id);
+    }
+
+    pub fn set_logs(&self, id: AttemptId, data: Vec<u8>) {
+        self.state.lock().unwrap().logs.insert(id, data);
+    }
+
+    pub fn starts(&self) -> usize {
+        self.state.lock().unwrap().accepted.len()
+    }
+}
+
+impl Worker for FakeWorker {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        check_frame(&request)?;
+        let now = (self.now)();
+        let mut state = self.state.lock().unwrap();
+        if !state.online {
+            return Err(TransportError::Unreachable);
+        }
+        let reply = if request.protocol != JOBS_AGENT_PROTOCOL {
+            AgentReply::Refused(PendingReason::ProtocolMismatch)
+        } else if request.controller_id.trim().is_empty()
+            || state
+                .controller
+                .as_ref()
+                .is_some_and(|c| c != &request.controller_id)
+        {
+            AgentReply::Refused(PendingReason::ControllerMismatch)
+        } else if !state.caps.enabled {
+            AgentReply::Refused(PendingReason::Disabled)
+        } else {
+            match request.command {
+                AgentCommand::Hello => AgentReply::Hello(state.caps.clone()),
+                AgentCommand::Enroll => {
+                    state.controller = Some(request.controller_id);
+                    AgentReply::Enrolled
+                }
+                _ if state.controller.is_none() => {
+                    AgentReply::Refused(PendingReason::ControllerMismatch)
+                }
+                command => state.execute(command, now)?,
+            }
+        };
+        let response = AgentResponse {
+            protocol: JOBS_AGENT_PROTOCOL,
+            request_id: request.request_id,
+            reply,
+        };
+        check_frame(&response)?;
+        Ok(response)
+    }
+}
+
+impl Local {
+    fn execute(
+        &mut self,
+        command: AgentCommand,
+        now: DateTime<Utc>,
+    ) -> Result<AgentReply, TransportError> {
+        use AgentCommand::*;
+        Ok(match command {
+            Inspect => AgentReply::Inventory(Inventory {
+                capabilities: self.caps.clone(),
+                evidence: self.live.clone(),
+                containers: self.containers.values().cloned().collect(),
+            }),
+            Launch(launch) => {
+                let fault = self.faults.pop_front();
+                match fault {
+                    Some(LaunchFault::LoseBefore) => return Err(TransportError::Lost),
+                    Some(LaunchFault::Delay) => {
+                        self.delayed.push_back(*launch);
+                        return Err(TransportError::Lost);
+                    }
+                    _ => {}
+                }
+                let mut reply = self.launch(*launch, now);
+                if matches!(fault, Some(LaunchFault::LoseAfter)) {
+                    return Err(TransportError::Lost);
+                }
+                if let (Some(LaunchFault::FastExit(code)), AgentReply::Launched { container, .. }) =
+                    (fault, &mut reply)
+                {
+                    container.exit = Some(ExitStatus {
+                        code,
+                        oom: false,
+                        finished_at: now,
+                    });
+                    self.containers.insert(container.attempt, container.clone());
+                }
+                reply
+            }
+            Wait {
+                attempt,
+                timeout_ms,
+            } if timeout_ms <= MAX_WAIT_MS => self
+                .containers
+                .get(&attempt)
+                .cloned()
+                .map_or(AgentReply::Invalid, AgentReply::Observed),
+            Stop {
+                attempt, digest, ..
+            } => {
+                let reply = self.stop(attempt, digest, now);
+                if std::mem::take(&mut self.lose_stop) {
+                    return Err(TransportError::Lost);
+                }
+                reply
+            }
+            Logs(q)
+                if (1..=MAX_CHUNK_BYTES).contains(&q.limit)
+                    && self.containers.contains_key(&q.attempt) =>
+            {
+                let bytes = self.logs.get(&q.attempt).map_or(&[][..], Vec::as_slice);
+                if q.offset > bytes.len() as u64 {
+                    return Ok(AgentReply::Invalid);
+                }
+                let start = q.offset as usize;
+                let end = start.saturating_add(q.limit as usize).min(bytes.len());
+                AgentReply::Logs(LogChunk {
+                    bytes: bytes[start..end].to_vec(),
+                    next_offset: end as u64,
+                    eof: end == bytes.len(),
+                })
+            }
+            HasArtifact { sha256 } if valid_digest(&sha256) => AgentReply::Artifact {
+                present: self.artifacts.contains(&sha256),
+            },
+            PutArtifact {
+                sha256: hash,
+                offset,
+                bytes,
+                last,
+            } if valid_digest(&hash)
+                && bytes.len() <= MAX_CHUNK_BYTES as usize
+                && offset.saturating_add(bytes.len() as u64) <= MAX_ARTIFACT_BYTES =>
+            {
+                let data = self.uploads.entry(hash.clone()).or_default();
+                if offset == 0 {
+                    data.clear();
+                }
+                if offset != data.len() as u64 {
+                    return Ok(AgentReply::Invalid);
+                }
+                data.extend(bytes);
+                if last {
+                    let data = self.uploads.remove(&hash).unwrap();
+                    if sha256(&data) != hash {
+                        return Ok(AgentReply::Invalid);
+                    }
+                    self.artifacts.insert(hash);
+                }
+                AgentReply::Artifact { present: last }
+            }
+            Collect { attempt, digest }
+                if self
+                    .containers
+                    .get(&attempt)
+                    .is_some_and(|c| c.digest == digest && c.exit.is_some()) =>
+            {
+                self.containers.remove(&attempt);
+                self.logs.remove(&attempt);
+                AgentReply::Collected
+            }
+            _ => AgentReply::Invalid,
+        })
+    }
+
+    fn stop(&mut self, attempt: AttemptId, digest: String, now: DateTime<Utc>) -> AgentReply {
+        let exit = match self.containers.get_mut(&attempt) {
+            Some(c) if c.digest == digest => {
+                c.exit.get_or_insert(ExitStatus {
+                    code: 143,
+                    oom: false,
+                    finished_at: now,
+                });
+                c.exit.clone()
+            }
+            None if !self.accepted.contains(&attempt) && valid_digest(&digest) => None,
+            _ => return AgentReply::Refused(PendingReason::InventoryConflict),
+        };
+        self.fenced.insert(attempt);
+        AgentReply::Stopped { attempt, exit }
+    }
+
+    fn launch(&mut self, launch: Launch, now: DateTime<Utc>) -> AgentReply {
+        let Launch {
+            attempt,
+            resolved,
+            reservation,
+        } = launch;
+        let evidence = self.live.clone();
+        if let Some(c) = self.containers.get(&attempt)
+            && c.digest == resolved.digest
+            && c.reservation == reservation
+        {
+            return AgentReply::Launched {
+                container: c.clone(),
+                evidence,
+            };
+        }
+        if self.accepted.contains(&attempt) || !self.fenced.insert(attempt) {
+            return AgentReply::Refused(PendingReason::InventoryConflict);
+        }
+        let spec = &resolved.spec;
+        if spec.validate().is_err()
+            || digest(spec, &resolved.artifact).as_ref() != Ok(&resolved.digest)
+            || (spec.source.mode == SourceMode::None) != resolved.artifact.is_none()
+        {
+            return AgentReply::Invalid;
+        }
+        if resolved
+            .artifact
+            .as_ref()
+            .is_some_and(|a| !self.artifacts.contains(&a.sha256))
+        {
+            return AgentReply::Refused(PendingReason::ArtifactMissing);
+        }
+        let held = self
+            .containers
+            .values()
+            .filter(|c| c.exit.is_none())
+            .map(|c| Held {
+                reservation: &c.reservation,
+                resident: c.resident,
+            })
+            .collect::<Vec<_>>();
+        match admit(spec, &self.caps, &evidence, &held) {
+            Err(reason) => return AgentReply::Refused(reason),
+            Ok(actual) if actual != reservation => {
+                return AgentReply::Refused(PendingReason::Policy);
+            }
+            Ok(_) => {}
+        }
+        let container = Container {
+            attempt,
+            name: attempt.container_name(),
+            digest: resolved.digest,
+            reservation,
+            resident: None,
+            started_at: now,
+            exit: None,
+        };
+        self.accepted.insert(attempt);
+        self.containers.insert(attempt, container.clone());
+        AgentReply::Launched {
+            container,
+            evidence,
+        }
+    }
+}
