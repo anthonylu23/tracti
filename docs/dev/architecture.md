@@ -14,7 +14,7 @@ on), [ui.md](ui.md) and [desktop.md](desktop.md).
 - **Track first, allocate optionally.** Budgets are optional at every
   level; no budget is a valid and default state. Allocations warn, they
   never block.
-- **Interfaces are clients of one API.** The CLI, TUI, desktop app, HTTP
+- **Usage interfaces are clients of one API.** The CLI, TUI, desktop app, HTTP
   server and agents all go through `TractiApi`. Anything one interface can
   do, a script can do too.
 - **Metadata only.** Token counts, ids, timestamps, models, working
@@ -76,7 +76,8 @@ desktop app, agents through the CLI).
 
 | Crate | Role |
 |---|---|
-| `tracti-model` | Types and the `TractiApi` trait: the API contract. Serde + JSON Schema. No I/O. |
+| `tracti-model` | Shared types, `TractiApi` and `JobsApi`. Serde + JSON Schema. No I/O. |
+| `tracti-jobs` | [Compute jobs](jobs.md), an in-process queue, scheduler and fake worker. |
 | `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
@@ -89,11 +90,15 @@ desktop app, agents through the CLI).
 | `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
 | `desktop/` | The desktop app (Rune), a separate workspace; see [desktop.md](desktop.md). |
 
-**Rule: interfaces never touch the store.** If an interface needs
+**Rule: interfaces never touch the store.** If a usage interface needs
 something, it becomes a `TractiApi` method (with its types in
 `tracti-model`) first. `tracti-view` exists so the TUI and the desktop agree
 on every number and label; it computes from API responses, never from the
 store.
+
+Compute jobs have their own `JobsApi` and unsynced `jobs.db`. Only the
+schemas are visible from the CLI. See [jobs.md](jobs.md) for the contracts
+and recovery rules.
 
 ## Sync protocol
 
@@ -247,7 +252,7 @@ a web page can neither read nor write it.
 
 ## API
 
-One Rust trait (`tracti_model::TractiApi`), two transports: `Engine`
+Usage has one Rust trait (`tracti_model::TractiApi`) and two transports, `Engine`
 (local, in-process) and `HttpClient` (`tracti serve`). The CLI's `--json`
 output is exactly the API response, so the CLI is a scripting interface,
 and `tracti schema` prints the JSON Schemas. Each method's endpoint is in
