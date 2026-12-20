@@ -65,16 +65,21 @@ current state. A different digest under the same key fails.
 ## Durable state and transitions
 
 `Orchestrator::open` uses `jobs.db` in the supplied directory. The queue
-has its own append-only migrations, SQLite `user_version`, foreign keys, WAL and
-`synchronous=FULL`. Writes use immediate transactions. Read-only operations
-use deferred transactions on the same connection. It never syncs.
+has its own migrations, SQLite `user_version`, foreign keys, WAL and
+`synchronous=FULL`. During phase 1, only tests create jobs databases and
+migration 1 is edited in place. Test databases from earlier revisions can
+be incompatible. **The migration list is append-only from the first
+integrated version onward.** Writes use immediate transactions. Read-only
+operations use deferred transactions on the same connection. The queue
+never syncs.
 
 The queue row binds the controller and stores project cursors and a request
 generation. `jobs` enforces uniqueness of (submitter, key). `attempts` is
-keyed by (job, number), starting at 1. Each attempt keeps its immutable
-reservation and any refusal reason. Only the latest attempt of an active
-job holds capacity. `events` orders observations by sequence. `nodes`
-persists enrollment, destination, command, drain state and contact metadata.
+keyed by (job, number), starting at 1. Each attempt keeps the worker id,
+original node name, immutable reservation and any refusal reason. Only the
+latest attempt of an active job holds capacity. `events` orders observations
+by sequence. `nodes` persists a unique worker id, destination, command,
+drain state and contact metadata.
 Times are UTC milliseconds. Source bytes, log chunks, output files and
 resolved secret values have no storage column.
 
@@ -102,15 +107,18 @@ No database transaction or connection lock spans a worker call.
 Each tick retries pending stops, inspects workers including exited
 containers, reconciles outstanding attempts and chooses placements in
 stable order. It validates each complete launch envelope before committing
-the batch. It commits reservations **before sending any launch**. A reply
-applies only to its current dispatch.
+the batch. It commits reservations **before sending any launch**. A launch
+reply can change job state only while its dispatch is current.
 
-- If a launch outcome is uncertain, skip remaining sends on that node
-  for the rest of the tick. Other nodes can proceed. A dispatch known
-  never to have been delivered ends as `not_sent`, including local frame
-  rejection. The job returns to the queue with a reason. Its next attempt
-  gets a new number. Non-delivery consumes no worker refusal allowance.
-- Identity includes node, attempt, deterministic name
+- A lost or ambiguous launch reply blocks all remaining sends to that
+  worker for the rest of the tick. This holds even if cancellation has
+  already changed the job state and Stop is still in flight. The
+  cancellation keeps control of the job. Other workers can proceed.
+  A dispatch known never to have been delivered ends as `not_sent`,
+  including local frame rejection. The job returns to the queue with a
+  reason and its next attempt gets a new number. Non-delivery consumes
+  no worker refusal allowance.
+- Identity includes worker id, attempt, deterministic name
   `tracti-<job>-a<attempt>`, digest and reservation. Conflicting or orphan
   inventory blocks the node. Adopt a matching running or exited container.
   A zero exit without OOM succeeds. Other exits fail.
@@ -135,8 +143,8 @@ applies only to its current dispatch.
   cancellation and releases capacity. A delayed launch cannot undo the
   worker's stop fence. An unconfirmed stop leaves the job cancel requested
   and its attempt uncertain. An accepted container that vanished without
-  exit evidence remains unresolved. A node with outstanding reservations
-  cannot be removed.
+  exit evidence remains unresolved. A node with an outstanding reservation
+  or a pending forced-loss fence cannot be removed.
 - Planning and scheduling read the latest event sequence immediately
   before inspecting **each node**. A matching running observation can be
   stale if a stop or fence acknowledgement for that attempt committed
@@ -165,15 +173,17 @@ service must enforce ownership.
   `Unreachable` permits `forced_lost`. Any response, a lost reply, a
   missing worker mapping or an invalid frame precludes the override.
   Execution may still be in progress. The attempt retains a durable
-  `fence_pending` flag and that node remains blocked for new work.
+  `fence_pending` flag. The worker id carries this block across restarts
+  and routing changes. A different worker answering at the recorded
+  destination cannot clear the fence or take the reserved worker's place.
 
 When the worker returns, a tick sends Fence even if inventory is empty,
 since delivery may be delayed. A matching acknowledgement clears the
 pending flag and the scheduler inspects the node again before placement.
 A lost acknowledgement leaves the flag set for the next tick. If the
 worker later reports a matching live container for a forced loss, restore
-the flag and repeat the fence and stop. These checks survive orchestrator
-restart. Planning never sends a fence.
+the flag and repeat the fence and stop through the current verified route
+for that worker id. Planning never sends a fence.
 
 ## Admission and ordering
 
@@ -218,8 +228,10 @@ within each project. A skipped job that could fit after existing reservations
 drain counts later placements on those nodes as bypasses. At the positive
 `bypass_limit` it keeps its turn in its class and prevents further bypass
 there. The drain estimate adds back managed resident memory up to the
-reservation. For a GPU with a managed holder and a known free reading,
-the estimate uses the device's total VRAM as the ceiling after it drains.
+reservation. For a GPU with a managed holder, the estimate can use total
+VRAM as the ceiling after the holder exits only if both readings are known
+and free VRAM is at most total VRAM. Contradictory readings remain invalid
+and cannot grant bypass protection.
 
 Caps apply per submitter across projects. A dispatch keeps its queue slot
 until its outcome commits because it may return to the queue. Dispatching,
@@ -236,8 +248,14 @@ in node name order.
 the protocol, request id and controller id. Replies echo protocol and
 request id. A serialized JSON frame is at most 1 MiB. Controller ids are
 nonblank and at most 1024 UTF-8 bytes. Compact JSON for the resolved
-`[spec, artifact]` digest input is at most 512 KiB. The controller checks
-the exact envelope including escaped strings and the selected GPU UUIDs
+`[spec, artifact]` digest input is at most 512 KiB. Node names, worker ids
+and GPU device ids are nonempty and at most 128 UTF-8 bytes each. The
+worker may advertise at most 512 GPU ids and 512 device readings. These
+bounds leave room for JSON escaping even if every device is reserved.
+Check node names during enrollment and placement validation. Reject
+oversized identifiers and device lists in Hello or inventory as protocol
+errors before the worker can influence placement, provisional reservations
+or bypass counts. The controller still checks the complete launch frame
 before dispatch. Malformed and oversized frames are protocol errors. Fail
 an oversized inventory or manifest as a whole. A future transport must
 check the frame size before decoding. Log, artifact and output byte fields
@@ -245,16 +263,22 @@ use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
 artifact limit apply to decoded bytes. Offsets, file sizes and digests
 also refer to the original bytes.
 
-- Hello reports capabilities, including whether the worker is enabled.
-  Enrollment binds one controller. A disabled worker refuses enrollment and
-  new launches. Its enrolled controller can still inspect, wait, stop, read
-  logs and outputs, transfer artifacts and collect.
+- Hello reports capabilities, including the worker's stable random
+  `worker_id` and whether it is enabled. The fake generates its id once
+  and keeps it for its lifetime. A real worker must persist it. Initial
+  Hello discovers the id. Subsequent requests specify the expected worker
+  id and a different recipient rejects them before acting. Inventory
+  must agree with the enrolled id. Enrollment binds one controller.
+  A disabled worker refuses enrollment and new launches. Its enrolled
+  controller can still inspect, wait, stop, read logs and outputs,
+  transfer artifacts and collect.
 - `JobsApi::add_node` accepts a `JobNodeInput` with `name`, SSH destination
   `ssh` and optional `command`. An identical mapping returns locally even
   if the worker is disabled or offline. A different mapping under the same
-  name is rejected. A new enrollment rechecks the mapping at commit. This phase
-  uses injected workers by name and executes no command. Removing a
-  routing entry never transfers ownership.
+  name is rejected. A new enrollment checks Hello, rejects duplicate worker
+  identities under different names and rechecks the mapping at commit.
+  This phase uses injected workers by name and executes no command.
+  Removing a routing entry never transfers ownership.
 - Launch verifies the spec digest, policy, artifact presence and reservation.
   Admission, create and start share the worker lock with stop. Launch returns
   evidence and the container observation. A replay cannot restart an exited
