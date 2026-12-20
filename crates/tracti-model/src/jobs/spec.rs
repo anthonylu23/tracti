@@ -38,6 +38,8 @@ pub struct JobSpec {
 fn outputs() -> String {
     "/outputs".into()
 }
+pub const MAX_GRACE_SECONDS: u32 = 300;
+
 fn grace_period() -> u32 {
     30
 }
@@ -206,31 +208,54 @@ impl Environment {
 }
 
 impl TryFrom<BTreeMap<String, String>> for Environment {
-    type Error = &'static str;
+    type Error = String;
 
     fn try_from(vars: BTreeMap<String, String>) -> Result<Self, Self::Error> {
         for (name, value) in &vars {
             if !variable(name) || value.contains('\0') {
-                return Err("env: invalid environment variable");
+                return Err("env: invalid environment variable".into());
             }
             let upper = name.to_ascii_uppercase();
-            if [
-                "TOKEN",
-                "KEY",
-                "SECRET",
+            // Match whole credential names or suffixes on a word boundary.
+            // TOKEN and KEY alone occur throughout public compute settings.
+            let credential = [
+                "API_KEY",
+                "ACCESS_KEY",
+                "PRIVATE_KEY",
+                "SECRET_KEY",
                 "PASSWORD",
                 "PASSWD",
-                "CREDENTIAL",
-                "AUTH",
-                "COOKIE",
+                "SECRET",
+                "AUTH_TOKEN",
+                "ACCESS_TOKEN",
+                "REFRESH_TOKEN",
+                "BEARER_TOKEN",
+                "SESSION_TOKEN",
+                "SESSION_COOKIE",
+                "CREDENTIALS",
+                "CLIENT_SECRET",
+                "HF_TOKEN",
+                "HUGGING_FACE_HUB_TOKEN",
+                "HUGGINGFACE_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "GITLAB_TOKEN",
+                "NPM_TOKEN",
+                "WANDB_TOKEN",
             ]
             .iter()
-            .any(|word| upper.split('_').any(|part| part == *word) || upper.ends_with(word))
+            .any(|key| {
+                upper
+                    .strip_suffix(key)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+            });
+            if credential
+                || matches!(upper.as_str(), "TOKEN" | "AUTH" | "COOKIE")
                 || ["sk-", "ghp_", "hf_", "Bearer ", "-----BEGIN "]
                     .iter()
                     .any(|p| value.starts_with(p))
             {
-                return Err("env: use secrets for credentials");
+                return Err(format!("env.{name}: credential detected, use secrets"));
             }
         }
         Ok(Self(vars))
@@ -320,6 +345,11 @@ impl JobSpec {
                 "also in env",
             );
         }
+        check(
+            self.grace_period <= MAX_GRACE_SECONDS,
+            "grace_period",
+            "maximum is 300 seconds",
+        );
         let r = &self.resources;
         check(r.cpus > 0, "resources.cpus", "must be positive");
         check(r.memory > 0, "resources.memory", "must be positive");
@@ -344,7 +374,9 @@ impl JobSpec {
         let mut target = |path: &str| {
             let valid = path.strip_prefix('/').is_some_and(relative)
                 && !mounts.iter().any(|p| overlaps(path, p));
-            mounts.push(path.to_owned());
+            if valid {
+                mounts.push(path.to_owned());
+            }
             valid
         };
         check(

@@ -182,16 +182,20 @@ fn cancel_retries_after_restart_and_keeps_capacity_until_confirmed() {
 fn fast_exit_retained_and_bounded_logs_never_enter_sqlite() {
     let (dir, w, q) = setup();
     let mut req = request("key");
-    req.spec.secrets = vec![SecretName::try_from("HF_TOKEN".to_string()).unwrap()];
+    let yaml = "name: demo\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 4GiB}\n";
     let sentinel = "private-test-value";
-    assert!(
-        Environment::try_from(
-            [("HF_TOKEN".into(), sentinel.into())]
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>()
-        )
-        .is_err()
-    );
+    let parse_error = parse_yaml(&format!("{yaml}env: {{HF_TOKEN: {sentinel}}}")).unwrap_err();
+    assert!(parse_error.message.contains("HF_TOKEN"));
+    // A submitter can add a secret reference after parsing a public
+    // parameter. Submission must revalidate before serializing anything.
+    req.spec = parse_yaml(&format!("{yaml}env: {{CUSTOM: {sentinel}}}")).unwrap();
+    req.spec
+        .secrets
+        .push(SecretName::try_from("CUSTOM".to_string()).unwrap());
+    let submit_error = q.submit(&req).unwrap_err();
+    assert_eq!(submit_error.kind, ApiErrorKind::InvalidArgument);
+    assert!(q.list().unwrap().is_empty());
+    req.spec = parse_yaml(&format!("{yaml}secrets: [HF_TOKEN]")).unwrap();
     w.next_launch(LaunchFault::FastExit(7));
     let id = q.submit(&req).unwrap().id;
     q.tick().unwrap();
@@ -212,7 +216,9 @@ fn fast_exit_retained_and_bounded_logs_never_enter_sqlite() {
     assert_eq!(detail.job.state, JobState::Failed);
     assert_eq!(detail.attempts[0].exit.as_ref().unwrap().code, 7);
     assert_eq!(w.starts(), 1);
-    let output = serde_json::to_string(&(req, detail, q.list().unwrap())).unwrap();
+    let output =
+        serde_json::to_string(&(parse_error, submit_error, req, detail, q.list().unwrap()))
+            .unwrap();
     drop(q);
     let db = std::fs::read(dir.path().join("jobs.db")).unwrap();
     for value in [sentinel, "hello-log-sentinel"] {

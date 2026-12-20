@@ -24,6 +24,9 @@ fn yaml_error(error: serde_yaml_ng::Error) -> ApiError {
     } else {
         String::new()
     };
+    if field.starts_with("env.") && detail.starts_with("credential detected, use secrets") {
+        return ApiError::invalid(format!("{field}: credential detected, use secrets"));
+    }
     if field.starts_with("env.") {
         field.truncate(3);
     }
