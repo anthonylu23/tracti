@@ -1495,10 +1495,8 @@ fn cancellation_before_this_nodes_inspection_is_a_real_conflict() {
     }
 }
 
-// Even if a worker advertises an absurdly long UUID in an otherwise
-// legal inventory, the controller must distinguish local rejection from loss.
 #[test]
-fn oversized_launch_is_not_sent_and_does_not_hold_capacity() {
+fn oversized_device_in_hello_is_a_protocol_error() {
     let dir = tempdir().unwrap();
     let uuid = "a".repeat(MAX_FRAME_BYTES / 2 - 1024);
     let mut evidence = gpu_evidence(1 << 30);
@@ -1526,22 +1524,10 @@ fn oversized_launch_is_not_sent_and_does_not_hold_capacity() {
             ..settings()
         },
     );
-    q.add_node(&node("node")).unwrap();
-    let mut req = gpu_request("huge", 1);
-    req.spec
-        .command
-        .push("x".repeat(MAX_FRAME_BYTES / 2 - 1024));
-    let id = q.submit(&req).unwrap().id;
-    q.tick().unwrap();
-    let detail = q.get(id).unwrap();
-    assert_eq!(detail.job.state, JobState::Queued);
-    assert_eq!(
-        serde_json::to_value(detail.attempts[0].state).unwrap(),
-        "not_sent"
-    );
-    assert_eq!(detail.job.pending, Some(PendingReason::ProtocolMismatch));
+    let error = q.add_node(&node("node")).unwrap_err();
+    assert!(error.message.contains("protocol"));
+    assert!(q.nodes().unwrap().is_empty());
     assert_eq!(w.starts(), 0);
-    q.remove_node("node").unwrap();
 }
 
 #[test]
@@ -1788,4 +1774,269 @@ fn a_submitter_limit_cannot_make_an_impossible_request_eligible() {
         q.get(impossible).unwrap().job.pending,
         Some(PendingReason::NoEligibleNode)
     );
+}
+
+// Hold the first lost launch reply until cancellation has committed, then
+// keep Stop open until the scheduler has finished the rest of its batch.
+#[test]
+fn pending_cancel_cannot_hide_a_lost_launch_from_the_batch() {
+    struct Race {
+        w: Arc<FakeWorker>,
+        launched: Barrier,
+        release_launch: Barrier,
+        stopping: Barrier,
+        release_stop: Barrier,
+    }
+    impl Worker for Race {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            match &req.command {
+                AgentCommand::Launch(launch) if launch.attempt.job == JobId(1) => {
+                    let reply = self.w.call(req);
+                    self.launched.wait();
+                    self.release_launch.wait();
+                    reply
+                }
+                AgentCommand::Stop { .. } => {
+                    self.stopping.wait();
+                    self.release_stop.wait();
+                    self.w.call(req)
+                }
+                _ => self.w.call(req),
+            }
+        }
+    }
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Race {
+        w: worker(),
+        launched: Barrier::new(2),
+        release_launch: Barrier::new(2),
+        stopping: Barrier::new(2),
+        release_stop: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node(&node("node")).unwrap();
+    gate.w.next_launch(LaunchFault::Delay);
+    let a = q.submit(&request("first")).unwrap().id;
+    let b = q.submit(&request("second")).unwrap().id;
+    let ticking = q.clone();
+    let tick = thread::spawn(move || ticking.tick().unwrap());
+    gate.launched.wait();
+    let cancelling = q.clone();
+    let stop = thread::spawn(move || cancelling.cancel(a).unwrap());
+    gate.stopping.wait();
+    gate.release_launch.wait();
+    tick.join().unwrap();
+    let first = q.get(a).unwrap();
+    let second = q.get(b).unwrap();
+    gate.release_stop.wait();
+    assert_eq!(stop.join().unwrap().state, JobState::Cancelled);
+    assert_eq!(first.job.state, JobState::CancelRequested);
+    assert_eq!(second.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(second.job.state, JobState::Queued);
+    assert_eq!(gate.w.starts(), 0);
+    assert!(matches!(
+        gate.w.deliver_delayed(),
+        Some(AgentReply::Refused(_))
+    ));
+}
+
+#[test]
+fn pending_fence_prevents_removal_and_alias_enrollment() {
+    let (dir, w, q) = setup();
+    w.next_launch(LaunchFault::Delay);
+    let id = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    w.set_online(false);
+    q.force_resolve_lost(attempt(id)).unwrap();
+    drop(q);
+    w.set_online(true);
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("node".into(), w.clone() as Arc<dyn Worker>),
+            ("alias".into(), w.clone() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    assert!(q.remove_node("node").is_err());
+    assert!(q.add_node(&node("alias")).is_err());
+    let next = q.submit(&request("next")).unwrap().id;
+    w.lose_next_stop_reply();
+    q.tick().unwrap();
+    assert!(q.get(next).unwrap().attempts.is_empty());
+    assert!(q.get(id).unwrap().attempts[0].fence_pending);
+    assert_eq!(w.starts(), 0);
+    q.tick().unwrap();
+    assert!(!q.get(id).unwrap().attempts[0].fence_pending);
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+    assert!(matches!(w.deliver_delayed(), Some(AgentReply::Refused(_))));
+}
+
+#[test]
+fn same_worker_cannot_enroll_twice_even_at_different_destinations() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("first".into(), w.clone() as Arc<dyn Worker>),
+            ("other".into(), w as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    let first = q.add_node(&node("first")).unwrap();
+    assert!(q.add_node(&node("other")).is_err());
+    assert_eq!(q.nodes().unwrap(), [first]);
+}
+
+#[test]
+fn swapped_workers_cannot_clear_or_evade_a_pending_fence() {
+    let dir = tempdir().unwrap();
+    let a = worker();
+    let b = worker();
+    let pair = |first: Arc<FakeWorker>, second: Arc<FakeWorker>| {
+        Orchestrator::open(
+            dir.path(),
+            settings(),
+            [
+                ("a".into(), first as Arc<dyn Worker>),
+                ("b".into(), second as Arc<dyn Worker>),
+            ]
+            .into(),
+            clock(),
+        )
+        .unwrap()
+    };
+    let q = pair(a.clone(), b.clone());
+    q.add_node(&node("a")).unwrap();
+    q.add_node(&node("b")).unwrap();
+    a.next_launch(LaunchFault::Delay);
+    let id = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    a.set_online(false);
+    q.force_resolve_lost(attempt(id)).unwrap();
+    drop(q);
+    a.set_online(true);
+    let q = pair(b.clone(), a.clone());
+    let mut next = request("next");
+    next.spec.placement.nodes = vec!["b".into()];
+    let job = q.submit(&next).unwrap().id;
+    q.tick().unwrap();
+    assert!(q.get(id).unwrap().attempts[0].fence_pending);
+    assert!(q.get(job).unwrap().attempts.is_empty());
+    assert!(q.plan(&next).unwrap().candidates.is_empty());
+    assert_eq!(a.starts(), 0);
+    drop(q);
+    let q = pair(a.clone(), b);
+    q.tick().unwrap();
+    assert!(!q.get(id).unwrap().attempts[0].fence_pending);
+    assert!(matches!(a.deliver_delayed(), Some(AgentReply::Refused(_))));
+}
+
+#[test]
+fn impossible_free_vram_never_grants_bypass_protection() {
+    let dir = tempdir().unwrap();
+    let w = gpu_worker();
+    let q = open(&dir, w.clone(), settings());
+    q.add_node(&node("node")).unwrap();
+    q.submit(&gpu_request("holder", 2)).unwrap();
+    q.tick().unwrap();
+    let mut live = gpu_evidence(9 << 30);
+    for d in &mut live.devices {
+        d.total_vram = Some(8 << 30);
+    }
+    w.set_evidence(live);
+    let mut gpu = gpu_request("waiting", 1);
+    gpu.spec.resources.min_free_vram = 8 << 30;
+    let waiting = q.submit(&gpu).unwrap().id;
+    q.submit(&request("first")).unwrap();
+    let cpu = q.submit(&request("second")).unwrap().id;
+    q.tick().unwrap();
+    let job = q.get(waiting).unwrap().job;
+    assert_eq!(job.pending, Some(PendingReason::GpuEvidence));
+    assert_eq!(job.bypasses, 0);
+    assert_eq!(q.get(cpu).unwrap().job.state, JobState::Running);
+}
+
+#[test]
+fn oversized_node_names_are_refused_before_enrollment_or_placement() {
+    let dir = tempdir().unwrap();
+    let name = "n".repeat(129);
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [(name.clone(), worker() as Arc<dyn Worker>)].into(),
+        clock(),
+    )
+    .unwrap();
+    assert!(q.add_node(&node(&name)).is_err());
+    let mut req = request("long-name");
+    req.spec.placement.nodes = vec![name];
+    assert!(q.submit(&req).is_err());
+}
+
+#[test]
+fn oversized_advertisements_cannot_charge_a_batch_or_hide_another_node() {
+    struct Oversized(Arc<FakeWorker>, bool);
+    impl Worker for Oversized {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(req)?;
+            if let AgentReply::Inventory(inv) = &mut response.reply {
+                let uuid = "D".repeat(129);
+                if self.1 {
+                    inv.capabilities.gpu_devices.insert(uuid);
+                } else {
+                    inv.evidence.devices[0].uuid = uuid;
+                }
+            }
+            Ok(response)
+        }
+    }
+    for in_caps in [true, false] {
+        let dir = tempdir().unwrap();
+        let bad = gpu_worker();
+        let good = gpu_worker();
+        let q = Orchestrator::open(
+            dir.path(),
+            settings(),
+            [
+                (
+                    "a".into(),
+                    Arc::new(Oversized(bad.clone(), in_caps)) as Arc<dyn Worker>,
+                ),
+                ("z".into(), good.clone() as Arc<dyn Worker>),
+            ]
+            .into(),
+            clock(),
+        )
+        .unwrap();
+        q.add_node(&node("a")).unwrap();
+        q.add_node(&node("z")).unwrap();
+        let mut req = gpu_request("large", 1);
+        req.spec
+            .command
+            .push("x".repeat(MAX_FRAME_BYTES / 2 - 1024));
+        assert_eq!(q.plan(&req).unwrap().candidates, ["z"]);
+        let gpu = q.submit(&req).unwrap().id;
+        let cpu = q.submit(&request("small")).unwrap().id;
+        q.tick().unwrap();
+        assert_eq!(
+            q.nodes().unwrap()[0].blocked,
+            Some(PendingReason::ProtocolMismatch)
+        );
+        for id in [gpu, cpu] {
+            let detail = q.get(id).unwrap();
+            assert_eq!(detail.attempts.len(), 1);
+            assert_eq!(detail.attempts[0].node, "z");
+            assert_eq!(detail.job.state, JobState::Running);
+            assert_eq!(detail.job.bypasses, 0);
+        }
+        assert_eq!((bad.starts(), good.starts()), (0, 2));
+    }
 }

@@ -420,3 +420,23 @@ fn both_output_decoders_require_relative_paths() {
         );
     }
 }
+
+#[test]
+fn hello_reports_a_stable_distinct_worker_identity() {
+    let w = worker();
+    let id = |w: &FakeWorker| {
+        let AgentReply::Hello(caps) = exchange(w, AgentCommand::Hello) else {
+            panic!("hello failed")
+        };
+        serde_json::to_value(caps).unwrap()["worker_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = id(&w);
+    assert!(!first.is_empty());
+    exchange(&w, AgentCommand::Enroll);
+    w.set_enabled(false);
+    assert_eq!(id(&w), first);
+    assert_ne!(id(&worker()), first);
+}
