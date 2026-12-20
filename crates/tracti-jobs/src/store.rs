@@ -150,8 +150,12 @@ impl Db<'_> {
             return Ok(job);
         }
         let queued: i64 = self.0.query_one(
-            "SELECT count(*) FROM jobs WHERE submitter=? AND state=?",
-            params![user, json(&JobState::Queued)?],
+            "SELECT count(*) FROM jobs WHERE submitter=? AND state IN (?,?)",
+            params![
+                user,
+                json(&JobState::Queued)?,
+                json(&JobState::Dispatching)?
+            ],
             |r| r.get(0),
         )?;
         if queued >= i64::from(limit) {

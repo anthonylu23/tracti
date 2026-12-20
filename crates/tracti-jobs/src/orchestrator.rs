@@ -7,9 +7,10 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    fs::File,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -23,7 +24,8 @@ pub struct Orchestrator {
     workers: BTreeMap<String, Arc<dyn Worker>>,
     clock: Clock,
     next_request: AtomicU64,
-    tick_guard: Mutex<()>,
+    tick_guard: Mutex<bool>,
+    scheduler: File,
 }
 
 impl Orchestrator {
@@ -40,13 +42,29 @@ impl Orchestrator {
             return Err(ApiError::invalid("controller_id required"));
         }
         let store = Store::open(directory, &settings.controller_id).map_err(ApiError::internal)?;
+        // Keep an independent descriptor for the lifetime of the handle.
+        // Never take a file lock on SQLite's own database or WAL files.
+        let scheduler = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                directory
+                    .join("jobs.db")
+                    .canonicalize()
+                    .map_err(ApiError::internal)?
+                    .with_extension("db.scheduler"),
+            )
+            .map_err(ApiError::internal)?;
         let generation = store.tx(|db| db.next_generation())?;
         Ok(Self {
             store,
             settings,
             workers,
             clock,
-            tick_guard: Mutex::new(()),
+            tick_guard: Mutex::new(false),
+            scheduler,
             next_request: AtomicU64::new(u64::from(generation) << 32),
         })
     }
@@ -103,10 +121,21 @@ impl Orchestrator {
     pub fn tick(&self) -> ApiResult<()> {
         // Only tick takes this guard. API operations can make progress while
         // the scheduler waits for a worker.
-        let _tick = self
-            .tick_guard
-            .try_lock()
-            .map_err(|_| ApiError::unavailable("scheduler busy"))?;
+        let mut owns_schedule = self.tick_guard.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => ApiError::unavailable("scheduler busy"),
+            TryLockError::Poisoned(_) => {
+                ApiError::internal("scheduler interrupted, reopen the handle")
+            }
+        })?;
+        if !*owns_schedule {
+            self.scheduler.try_lock().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => {
+                    ApiError::unavailable("another scheduler owns this jobs.db")
+                }
+                std::fs::TryLockError::Error(error) => ApiError::internal(error),
+            })?;
+            *owns_schedule = true;
+        }
         let cancellations = self.store.read(|db| {
             let cancellations = db
                 .records()?
