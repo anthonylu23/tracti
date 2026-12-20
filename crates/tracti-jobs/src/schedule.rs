@@ -6,7 +6,23 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tracti_model::jobs::*;
 
-pub(crate) type Fleet = BTreeMap<String, Result<Inventory, PendingReason>>;
+pub(crate) type Fleet = BTreeMap<String, Sample>;
+
+pub(crate) struct Sample {
+    pub sequence: i64,
+    pub inventory: Result<Inventory, PendingReason>,
+    // Retain the static resource facts even when placement is blocked.
+    pub blocked: Option<PendingReason>,
+}
+
+impl Sample {
+    pub fn usable(&self) -> Result<&Inventory, PendingReason> {
+        if let Some(reason) = self.blocked {
+            return Err(reason);
+        }
+        self.inventory.as_ref().map_err(|reason| *reason)
+    }
+}
 
 pub(crate) fn matches(a: &Attempt, c: &Container) -> bool {
     a.id == c.attempt
@@ -19,7 +35,7 @@ pub(crate) fn check_inventory(
     name: &str,
     inventory: &Inventory,
     records: &[Record],
-    cancelled_since_inspection: &BTreeSet<AttemptId>,
+    stopped_since_inspection: &BTreeSet<AttemptId>,
 ) -> Result<(), PendingReason> {
     let mut seen = BTreeSet::new();
     for c in &inventory.containers {
@@ -31,10 +47,10 @@ pub(crate) fn check_inventory(
                 .attempts
                 .last()
                 .is_some_and(|a| a.refusal.is_none() && a.state != AttemptState::NotSent && a.node == name && matches(a, c))
-            // Only a matching cancellation committed after the snapshot
+            // Only a matching stop acknowledged after the snapshot
             // boundary can explain an otherwise-live terminal container.
             || (record.active().is_none() && c.exit.is_none()
-                && !cancelled_since_inspection.contains(&c.attempt))
+                && !stopped_since_inspection.contains(&c.attempt))
         {
             return Err(PendingReason::InventoryConflict);
         }
@@ -97,7 +113,8 @@ pub(crate) fn options(
         if !spec.placement.nodes.is_empty() && !spec.placement.nodes.contains(name) {
             continue;
         }
-        if let Some(Ok(inv)) = fleet.get(name)
+        if let Some(sample) = fleet.get(name)
+            && let Ok(inv) = &sample.inventory
             && !crate::admission::possible(spec, &inv.capabilities, &inv.evidence)
         {
             continue;
@@ -110,10 +127,10 @@ pub(crate) fn options(
             out.consider(PendingReason::AwaitingTick);
             continue;
         };
-        let inv = match sample {
+        let inv = match sample.usable() {
             Ok(i) => i,
             Err(reason) => {
-                out.consider(*reason);
+                out.consider(reason);
                 continue;
             }
         };

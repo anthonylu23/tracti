@@ -1,6 +1,6 @@
 use crate::{
     Clock, Worker, job_transition, resolve,
-    schedule::{self, Fleet, matches},
+    schedule::{self, Fleet, Sample, matches},
     state::terminal,
     store::{Record, Store},
     worker::{TransportError, check_frame},
@@ -107,24 +107,32 @@ impl Orchestrator {
         }
     }
 
-    // Take the event watermark immediately before inspection, after stop retries.
-    fn inspect(&self) -> ApiResult<(i64, Fleet)> {
-        let (seq, nodes) = self
-            .store
-            .read(|db| Ok((db.event_sequence()?, db.nodes()?)))?;
-        let fleet = nodes
-            .iter()
+    fn inspect_node(&self, name: &str) -> ApiResult<Sample> {
+        // Another node may have been slow. Only acknowledgements after
+        // this node's own boundary can explain a stale running observation.
+        let sequence = self.store.read(|db| db.event_sequence())?;
+        let inventory = self
+            .call(name, AgentCommand::Inspect)
+            .and_then(|reply| match reply {
+                AgentReply::Inventory(i) => Ok(i),
+                _ => Err(PendingReason::ProtocolMismatch),
+            });
+        Ok(Sample {
+            sequence,
+            inventory,
+            blocked: None,
+        })
+    }
+
+    fn inspect(&self) -> ApiResult<Fleet> {
+        self.store
+            .read(|db| db.nodes())?
+            .into_iter()
             .map(|node| {
-                let result = self
-                    .call(&node.name, AgentCommand::Inspect)
-                    .and_then(|reply| match reply {
-                        AgentReply::Inventory(i) => Ok(i),
-                        _ => Err(PendingReason::ProtocolMismatch),
-                    });
-                (node.name.clone(), result)
+                let sample = self.inspect_node(&node.name)?;
+                Ok((node.name, sample))
             })
-            .collect();
-        Ok((seq, fleet))
+            .collect()
     }
 
     /// Retry durable stop intents, reconcile a complete inventory, reserve in
@@ -158,23 +166,20 @@ impl Orchestrator {
         for record in cancellations {
             self.stop(record)?;
         }
-        let (sequence, mut fleet) = self.inspect()?;
+        let mut fleet = self.inspect()?;
         let now = (self.clock)();
         let launches = self.store.tx(|db| {
-            let cancelled = db.cancelled_since(sequence)?;
             let mut nodes = db.nodes()?;
             let mut records = db.records()?;
             for node in &mut nodes {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;
                 };
-                if let Ok(inv) = sample {
+                if let Ok(inv) = &sample.inventory {
                     node.last_contact = Some(now);
-                    if let Err(reason) =
-                        schedule::check_inventory(&node.name, inv, &records, &cancelled)
-                    {
-                        *sample = Err(reason);
-                    }
+                    let stopped = db.stopped_since(sample.sequence)?;
+                    sample.blocked =
+                        schedule::check_inventory(&node.name, inv, &records, &stopped).err();
                 }
                 for record in records
                     .iter_mut()
@@ -183,7 +188,7 @@ impl Orchestrator {
                     if record.job.state == JobState::CancelRequested {
                         continue;
                     }
-                    let observation = sample.as_ref().map_err(|e| *e).and_then(|inv| {
+                    let observation = sample.usable().and_then(|inv| {
                         inv.containers
                             .iter()
                             .find(|c| matches(record.active().unwrap(), c))
@@ -193,16 +198,16 @@ impl Orchestrator {
                         db.save(record, now, reason)?;
                     }
                 }
-                node.blocked = match sample {
-                    Err(reason) => Some(*reason),
+                node.blocked = match sample.usable() {
+                    Err(reason) => Some(reason),
                     Ok(i) if i.evidence.pressured => Some(PendingReason::Pressured),
                     _ => None,
                 };
                 db.put_node(node)?;
                 // Derive uncertainty from reservations so a successful stop or
                 // manual resolution clears this block in the same transaction.
-                if schedule::uncertain(&node.name, &records) && sample.is_ok() {
-                    *sample = Err(PendingReason::InventoryConflict);
+                if schedule::uncertain(&node.name, &records) && sample.usable().is_ok() {
+                    sample.blocked = Some(PendingReason::InventoryConflict);
                 }
             }
             let before = records.clone();
@@ -476,29 +481,32 @@ impl JobsApi for Orchestrator {
 
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
         let resolved = resolve(request)?;
-        let (sequence, mut fleet) = self.inspect()?;
-        let (nodes, records, cancelled) = self
-            .store
-            .read(|db| Ok((db.nodes()?, db.records()?, db.cancelled_since(sequence)?)))?;
-        for (name, sample) in &mut fleet {
-            if let Ok(inv) = sample {
-                let missing = records
-                    .iter()
-                    .filter_map(Record::active)
-                    .filter(|a| &a.node == name && a.state != AttemptState::CancelRequested)
-                    .any(|a| {
-                        !inv.containers
-                            .iter()
-                            .any(|c| matches(a, c) && c.started_at.is_some())
-                    });
-                if missing
-                    || schedule::uncertain(name, &records)
-                    || schedule::check_inventory(name, inv, &records, &cancelled).is_err()
-                {
-                    *sample = Err(PendingReason::InventoryConflict);
+        let mut fleet = self.inspect()?;
+        let (nodes, records) = self.store.read(|db| {
+            let nodes = db.nodes()?;
+            let records = db.records()?;
+            for (name, sample) in &mut fleet {
+                if let Ok(inv) = &sample.inventory {
+                    let stopped = db.stopped_since(sample.sequence)?;
+                    let missing = records
+                        .iter()
+                        .filter_map(Record::active)
+                        .filter(|a| &a.node == name && a.state != AttemptState::CancelRequested)
+                        .any(|a| {
+                            !inv.containers
+                                .iter()
+                                .any(|c| matches(a, c) && c.started_at.is_some())
+                        });
+                    if missing
+                        || schedule::uncertain(name, &records)
+                        || schedule::check_inventory(name, inv, &records, &stopped).is_err()
+                    {
+                        sample.blocked = Some(PendingReason::InventoryConflict);
+                    }
                 }
             }
-        }
+            Ok((nodes, records))
+        })?;
         let options = schedule::options(&resolved.spec, &nodes, &fleet, &records);
         Ok(JobPlan {
             resolved,

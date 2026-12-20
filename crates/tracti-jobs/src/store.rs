@@ -110,19 +110,23 @@ impl Db<'_> {
             .query_one("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?)
     }
 
-    pub fn cancelled_since(&self, sequence: i64) -> Result<BTreeSet<AttemptId>> {
+    pub fn stopped_since(&self, sequence: i64) -> Result<BTreeSet<AttemptId>> {
         let mut stmt = self.0.prepare(
-            "SELECT job,attempt FROM events WHERE seq>? AND state=? AND attempt IS NOT NULL",
+            "SELECT job,attempt FROM events WHERE seq>? AND state IN (?,?) AND attempt IS NOT NULL",
         )?;
-        let mut rows = stmt.query(params![sequence, json(&JobState::Cancelled)?])?;
-        let mut cancelled = BTreeSet::new();
+        let mut rows = stmt.query(params![
+            sequence,
+            json(&JobState::Cancelled)?,
+            json(&JobState::ManuallyLost)?
+        ])?;
+        let mut stopped = BTreeSet::new();
         while let Some(row) = rows.next()? {
-            cancelled.insert(AttemptId {
+            stopped.insert(AttemptId {
                 job: JobId(row.get::<_, i64>(0)?.try_into()?),
                 number: row.get(1)?,
             });
         }
-        Ok(cancelled)
+        Ok(stopped)
     }
 
     pub fn submit(
