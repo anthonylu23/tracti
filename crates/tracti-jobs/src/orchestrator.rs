@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -23,6 +23,7 @@ pub struct Orchestrator {
     workers: BTreeMap<String, Arc<dyn Worker>>,
     clock: Clock,
     next_request: AtomicU64,
+    tick_guard: Mutex<()>,
 }
 
 impl Orchestrator {
@@ -32,6 +33,9 @@ impl Orchestrator {
         workers: BTreeMap<String, Arc<dyn Worker>>,
         clock: Clock,
     ) -> ApiResult<Self> {
+        if settings.bypass_limit == 0 {
+            return Err(ApiError::invalid("bypass_limit must be positive"));
+        }
         if settings.controller_id.trim().is_empty() {
             return Err(ApiError::invalid("controller_id required"));
         }
@@ -42,6 +46,7 @@ impl Orchestrator {
             settings,
             workers,
             clock,
+            tick_guard: Mutex::new(()),
             next_request: AtomicU64::new(u64::from(generation) << 32),
         })
     }
@@ -72,8 +77,12 @@ impl Orchestrator {
         }
     }
 
-    fn inspect(&self, nodes: &[JobNode]) -> Fleet {
-        nodes
+    // Take the event watermark immediately before inspection, after stop retries.
+    fn inspect(&self) -> ApiResult<(i64, Fleet)> {
+        let (seq, nodes) = self
+            .store
+            .read(|db| Ok((db.event_sequence()?, db.nodes()?)))?;
+        let fleet = nodes
             .iter()
             .map(|node| {
                 let result = self
@@ -84,26 +93,34 @@ impl Orchestrator {
                     });
                 (node.name.clone(), result)
             })
-            .collect()
+            .collect();
+        Ok((seq, fleet))
     }
 
     /// Retry durable stop intents, reconcile a complete inventory, reserve in
     /// scheduling order, then send each new attempt *once*. No implicit retry.
     pub fn tick(&self) -> ApiResult<()> {
-        let (nodes, cancellations) = self.store.tx(|db| {
+        // Only tick takes this guard. API operations can make progress while
+        // the scheduler waits for a worker.
+        let _tick = self
+            .tick_guard
+            .try_lock()
+            .map_err(|_| ApiError::unavailable("scheduler busy"))?;
+        let cancellations = self.store.read(|db| {
             let cancellations = db
                 .records()?
                 .into_iter()
                 .filter(|r| r.job.state == JobState::CancelRequested)
                 .collect::<Vec<_>>();
-            Ok((db.nodes()?, cancellations))
+            Ok(cancellations)
         })?;
         for record in cancellations {
             self.stop(record)?;
         }
-        let mut fleet = self.inspect(&nodes);
+        let (sequence, mut fleet) = self.inspect()?;
         let now = (self.clock)();
         let launches = self.store.tx(|db| {
+            let cancelled = db.cancelled_since(sequence)?;
             let mut nodes = db.nodes()?;
             let mut records = db.records()?;
             for node in &mut nodes {
@@ -112,7 +129,9 @@ impl Orchestrator {
                 };
                 if let Ok(inv) = sample {
                     node.last_contact = Some(now);
-                    if let Err(reason) = schedule::check_inventory(&node.name, inv, &records) {
+                    if let Err(reason) =
+                        schedule::check_inventory(&node.name, inv, &records, &cancelled)
+                    {
                         *sample = Err(reason);
                     }
                 }
@@ -133,20 +152,17 @@ impl Orchestrator {
                         db.save(record, now, reason)?;
                     }
                 }
-                // Missing evidence is not a negative acknowledgement.
-                if records.iter().any(|r| {
-                    r.job.state == JobState::Uncertain
-                        && r.active().is_some_and(|a| a.node == node.name)
-                }) && sample.is_ok()
-                {
-                    *sample = Err(PendingReason::InventoryConflict);
-                }
                 node.blocked = match sample {
                     Err(reason) => Some(*reason),
                     Ok(i) if i.evidence.pressured => Some(PendingReason::Pressured),
                     _ => None,
                 };
                 db.put_node(node)?;
+                // Derive uncertainty from reservations so a successful stop or
+                // manual resolution clears this block in the same transaction.
+                if schedule::uncertain(&node.name, &records) && sample.is_ok() {
+                    *sample = Err(PendingReason::InventoryConflict);
+                }
             }
             let before = records.clone();
             let mut cursors = db.cursors()?;
@@ -328,8 +344,10 @@ impl JobsApi for Orchestrator {
 
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
         let resolved = resolve(request)?;
-        let (nodes, records) = self.store.tx(|db| Ok((db.nodes()?, db.records()?)))?;
-        let mut fleet = self.inspect(&nodes);
+        let (sequence, mut fleet) = self.inspect()?;
+        let (nodes, records, cancelled) = self
+            .store
+            .read(|db| Ok((db.nodes()?, db.records()?, db.cancelled_since(sequence)?)))?;
         for (name, sample) in &mut fleet {
             if let Ok(inv) = sample {
                 let missing = records
@@ -341,7 +359,10 @@ impl JobsApi for Orchestrator {
                             .iter()
                             .any(|c| matches(a, c) && c.started_at.is_some())
                     });
-                if missing || schedule::check_inventory(name, inv, &records).is_err() {
+                if missing
+                    || schedule::uncertain(name, &records)
+                    || schedule::check_inventory(name, inv, &records, &cancelled).is_err()
+                {
                     *sample = Err(PendingReason::InventoryConflict);
                 }
             }
@@ -356,11 +377,11 @@ impl JobsApi for Orchestrator {
 
     fn list(&self) -> ApiResult<Vec<Job>> {
         self.store
-            .tx(|db| Ok(db.records()?.into_iter().map(|r| r.job).collect()))
+            .read(|db| Ok(db.records()?.into_iter().map(|r| r.job).collect()))
     }
 
     fn get(&self, id: JobId) -> ApiResult<JobDetail> {
-        self.store.tx(|db| db.detail(id))
+        self.store.read(|db| db.detail(id))
     }
 
     fn cancel(&self, id: JobId) -> ApiResult<Job> {
@@ -375,6 +396,10 @@ impl JobsApi for Orchestrator {
                 state if terminal(state) || state == JobState::CancelRequested => {
                     return Ok(record);
                 }
+                JobState::Uncertain => {
+                    record.job.state =
+                        job_transition(JobState::Uncertain, JobState::CancelRequested)?;
+                }
                 _ => record.change(JobState::CancelRequested, AttemptState::CancelRequested)?,
             }
             db.save(&record, now, None)?;
@@ -387,13 +412,32 @@ impl JobsApi for Orchestrator {
         }
     }
 
+    fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
+        let now = (self.clock)();
+        self.store.tx(|db| {
+            let mut record = db.get(attempt.job)?;
+            if !record
+                .active()
+                .is_some_and(|a| a.id == attempt && a.state == AttemptState::Uncertain)
+            {
+                return Err(ApiError::invalid(
+                    "only the current uncertain attempt can be resolved lost",
+                )
+                .into());
+            }
+            record.change(JobState::ManuallyLost, AttemptState::ManuallyLost)?;
+            db.save(&record, now, None)?;
+            Ok(record.job)
+        })
+    }
+
     fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk> {
         if !(1..=MAX_CHUNK_BYTES).contains(&query.limit) {
             return Err(ApiError::invalid("log limit out of range"));
         }
         let attempt = self
             .store
-            .tx(|db| Ok(db.get(query.attempt.job)?.attempt))?
+            .read(|db| Ok(db.get(query.attempt.job)?.attempt))?
             .filter(|a| a.id == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
         match self.call(&attempt.node, AgentCommand::Logs(query.clone())) {
@@ -409,7 +453,16 @@ impl JobsApi for Orchestrator {
     }
 
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
-        self.store.tx(|db| db.nodes())
+        self.store.read(|db| {
+            let mut nodes = db.nodes()?;
+            let records = db.records()?;
+            for node in &mut nodes {
+                if node.blocked.is_none() && schedule::uncertain(&node.name, &records) {
+                    node.blocked = Some(PendingReason::InventoryConflict);
+                }
+            }
+            Ok(nodes)
+        })
     }
 
     fn add_node(&self, name: &str) -> ApiResult<JobNode> {

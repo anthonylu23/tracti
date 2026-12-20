@@ -19,6 +19,7 @@ pub(crate) fn check_inventory(
     name: &str,
     inventory: &Inventory,
     records: &[Record],
+    cancelled_since_inspection: &BTreeSet<AttemptId>,
 ) -> Result<(), PendingReason> {
     let mut seen = BTreeSet::new();
     for c in &inventory.containers {
@@ -30,12 +31,22 @@ pub(crate) fn check_inventory(
                 .attempt
                 .as_ref()
                 .is_some_and(|a| a.node == name && matches(a, c))
-            || (record.active().is_none() && c.exit.is_none())
+            // Only a matching cancellation committed after the snapshot
+            // boundary can explain an otherwise-live terminal container.
+            || (record.active().is_none() && c.exit.is_none()
+                && !cancelled_since_inspection.contains(&c.attempt))
         {
             return Err(PendingReason::InventoryConflict);
         }
     }
     Ok(())
+}
+
+pub(crate) fn uncertain(name: &str, records: &[Record]) -> bool {
+    records
+        .iter()
+        .filter_map(Record::active)
+        .any(|a| a.node == name && a.state == AttemptState::Uncertain)
 }
 
 pub(crate) struct Options {

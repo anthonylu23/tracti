@@ -163,7 +163,7 @@ fn cancel_retries_after_restart_and_keeps_capacity_until_confirmed() {
     assert!(q.remove_node("node").is_err());
     assert_eq!(
         q.plan(&request("next")).unwrap().pending,
-        Some(PendingReason::CpuPool)
+        Some(PendingReason::InventoryConflict)
     );
     drop(q);
     let q = open(&dir, w.clone(), settings());
@@ -879,4 +879,38 @@ fn worker_checks_each_reserved_uuid_and_enforces_exclusivity() {
         AgentReply::Refused(PendingReason::GpuBusy)
     );
     assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn only_owner_resolution_of_current_uncertainty_releases_a_missing_attempt() {
+    for cancel in [false, true] {
+        let (dir, w, q) = setup();
+        let id = q.submit(&request("missing")).unwrap().id;
+        assert!(q.resolve_lost(attempt(id)).is_err());
+        q.tick().unwrap();
+        assert!(q.resolve_lost(attempt(id)).is_err());
+        w.vanish(attempt(id));
+        q.tick().unwrap();
+        if cancel {
+            q.cancel(id).unwrap();
+        }
+        assert!(q.resolve_lost(AttemptId { job: id, number: 2 }).is_err());
+        assert_eq!(
+            q.resolve_lost(attempt(id)).unwrap().state,
+            JobState::ManuallyLost
+        );
+        assert!(q.resolve_lost(attempt(id)).is_err());
+        assert_eq!(q.nodes().unwrap()[0].blocked, None);
+        drop(q);
+        let q = open(&dir, w.clone(), settings());
+        let detail = q.get(id).unwrap();
+        assert_eq!(detail.events.last().unwrap().state, JobState::ManuallyLost);
+        assert_eq!(detail.attempts[0].state, AttemptState::ManuallyLost);
+        let next = q.submit(&request("other")).unwrap().id;
+        q.tick().unwrap();
+        assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+        assert_eq!(q.get(id).unwrap().attempts.len(), 1);
+        q.cancel(next).unwrap();
+        q.remove_node("node").unwrap();
+    }
 }

@@ -4,7 +4,11 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Mutex,
+};
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
 const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
@@ -49,7 +53,9 @@ fn time(ms: i64) -> Result<DateTime<Utc>> {
 impl Store {
     pub fn open(directory: &Path, controller: &str) -> Result<Self> {
         let mut db = Connection::open(directory.join("jobs.db"))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+        )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
         ensure!(version <= MIGRATIONS.len(), "newer jobs database");
@@ -68,12 +74,24 @@ impl Store {
     }
 
     pub fn tx<T>(&self, f: impl FnOnce(Db<'_>) -> Result<T>) -> ApiResult<T> {
+        self.transaction(TransactionBehavior::Immediate, f)
+    }
+
+    pub fn read<T>(&self, f: impl FnOnce(Db<'_>) -> Result<T>) -> ApiResult<T> {
+        self.transaction(TransactionBehavior::Deferred, f)
+    }
+
+    fn transaction<T>(
+        &self,
+        mode: TransactionBehavior,
+        f: impl FnOnce(Db<'_>) -> Result<T>,
+    ) -> ApiResult<T> {
         let mut conn = self
             .0
             .lock()
             .map_err(|_| ApiError::internal("queue unavailable"))?;
         let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction_with_behavior(mode)
             .map_err(ApiError::internal)?;
         let result = f(Db(&tx)).map_err(|err| {
             err.downcast::<ApiError>()
@@ -85,6 +103,27 @@ impl Store {
 }
 
 impl Db<'_> {
+    pub fn event_sequence(&self) -> Result<i64> {
+        Ok(self
+            .0
+            .query_one("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?)
+    }
+
+    pub fn cancelled_since(&self, sequence: i64) -> Result<BTreeSet<AttemptId>> {
+        let mut stmt = self.0.prepare(
+            "SELECT job,attempt FROM events WHERE seq>? AND state=? AND attempt IS NOT NULL",
+        )?;
+        let mut rows = stmt.query(params![sequence, json(&JobState::Cancelled)?])?;
+        let mut cancelled = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            cancelled.insert(AttemptId {
+                job: JobId(row.get::<_, i64>(0)?.try_into()?),
+                number: row.get(1)?,
+            });
+        }
+        Ok(cancelled)
+    }
+
     pub fn submit(
         &self,
         request: &SubmitJob,

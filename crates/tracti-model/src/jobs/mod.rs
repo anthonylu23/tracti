@@ -85,6 +85,7 @@ pub enum JobState {
     Cancelled,
     Succeeded,
     Failed,
+    ManuallyLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -97,6 +98,7 @@ pub enum AttemptState {
     Cancelled,
     Succeeded,
     Failed,
+    ManuallyLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -189,6 +191,8 @@ pub trait JobsApi {
     fn list(&self) -> ApiResult<Vec<Job>>;
     fn get(&self, id: JobId) -> ApiResult<JobDetail>;
     fn cancel(&self, id: JobId) -> ApiResult<Job>;
+    /// Owner acknowledgement of loss. Never inferred from missing inventory.
+    fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
     fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk>;
     fn nodes(&self) -> ApiResult<Vec<JobNode>>;
     fn add_node(&self, name: &str) -> ApiResult<JobNode>;
@@ -204,6 +208,8 @@ pub mod routes {
     pub const PLAN: &str = "/v1/jobs/plan";
     pub const JOB: &str = "/v1/jobs/{id}";
     pub const CANCEL: &str = "/v1/jobs/{id}/cancel";
+    /// POST, owner only.
+    pub const RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/resolve-lost";
     pub const LOGS: &str = "/v1/jobs/{id}/logs";
     pub const NODES: &str = "/v1/jobs/nodes";
     /// PUT add, DELETE remove.
