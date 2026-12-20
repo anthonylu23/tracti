@@ -66,6 +66,7 @@ pub struct GpuEvidence {
     pub uuid: String,
     pub nvidia_runtime: Option<bool>,
     pub outside_cuda: Option<bool>,
+    pub total_vram: Option<u64>,
     pub free_vram: Option<u64>,
 }
 

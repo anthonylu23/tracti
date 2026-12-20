@@ -97,6 +97,11 @@ pub(crate) fn options(
         if !spec.placement.nodes.is_empty() && !spec.placement.nodes.contains(name) {
             continue;
         }
+        if let Some(Ok(inv)) = fleet.get(name)
+            && !crate::admission::possible(spec, &inv.capabilities, &inv.evidence)
+        {
+            continue;
+        }
         if node.draining {
             out.consider(PendingReason::Draining);
             continue;
@@ -146,7 +151,7 @@ pub(crate) fn options(
                             .iter()
                             .any(|h| h.reservation.devices.contains(&device.uuid))
                     {
-                        device.free_vram = Some(u64::MAX);
+                        device.free_vram = device.total_vram;
                     }
                 }
                 if admit(spec, &inv.capabilities, &drained, &[]).is_ok() {

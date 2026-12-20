@@ -712,6 +712,7 @@ fn gpu_evidence(free: u64) -> AdmissionEvidence {
                 uuid: uuid.into(),
                 nvidia_runtime: Some(true),
                 outside_cuda: Some(false),
+                total_vram: Some(24 << 30),
                 free_vram: Some(free),
             })
             .to_vec(),
@@ -742,24 +743,31 @@ fn gpu_request(key: &str, count: u32) -> SubmitJob {
 }
 
 #[test]
-fn a_late_first_launch_does_not_move_the_second_reservation() {
+fn freeing_a_held_device_after_inspection_does_not_move_the_reservation() {
     let dir = tempdir().unwrap();
     let w = gpu_worker();
-    let q = open(&dir, w.clone(), settings());
+    let gate = Arc::new(Snapshot {
+        w: w.clone(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
     q.add_node(&node("node")).unwrap();
-    w.next_launch(LaunchFault::Delay);
     let a = q.submit(&gpu_request("a", 1)).unwrap().id;
-    let b = q.submit(&gpu_request("b", 1)).unwrap().id;
     q.tick().unwrap();
+    assert_eq!(q.get(a).unwrap().attempts[0].reservation.devices, ["GPU-A"]);
+    let b = q.submit(&gpu_request("b", 1)).unwrap().id;
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ticking = q.clone();
+    let task = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    w.finish(attempt(a), 0);
+    gate.resume.wait();
+    task.join().unwrap();
     let detail = q.get(b).unwrap();
     assert_eq!(detail.attempts[0].reservation.devices, ["GPU-B"]);
     assert_eq!(detail.job.state, JobState::Running);
-    assert!(matches!(
-        w.deliver_delayed(),
-        Some(AgentReply::Launched { .. })
-    ));
-    q.tick().unwrap();
-    assert_eq!(q.get(a).unwrap().attempts[0].reservation.devices, ["GPU-A"]);
     assert_eq!(w.starts(), 2);
 }
 
@@ -1279,11 +1287,11 @@ fn impossible_vram_floor_never_blocks_cpu_work() {
     q.add_node(&node("node")).unwrap();
     q.submit(&gpu_request("holder", 2)).unwrap();
     q.tick().unwrap();
-    let mut data = serde_json::to_value(gpu_evidence(4 << 30)).unwrap();
-    for device in data["devices"].as_array_mut().unwrap() {
-        device["total_vram"] = serde_json::json!(8u64 << 30);
+    let mut data = gpu_evidence(4 << 30);
+    for device in &mut data.devices {
+        device.total_vram = Some(8 << 30);
     }
-    w.set_evidence(serde_json::from_value(data).unwrap());
+    w.set_evidence(data);
     let mut impossible = gpu_request("large", 1);
     impossible.spec.resources.min_free_vram = 16 << 30;
     let id = q.submit(&impossible).unwrap().id;

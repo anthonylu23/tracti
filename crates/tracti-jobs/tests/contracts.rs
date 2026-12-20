@@ -204,6 +204,7 @@ fn gpu_evidence_and_exclusivity() {
         uuid: "GPU-A".into(),
         nvidia_runtime: Some(true),
         outside_cuda: None,
+        total_vram: Some(8 * GIB),
         free_vram: Some(GIB),
     });
     assert!(admit(&spec, &caps, &live, &[]).is_err());
@@ -222,6 +223,12 @@ fn gpu_evidence_and_exclusivity() {
         ),
         Err(PendingReason::GpuBusy)
     );
+    live.devices[0].total_vram = None;
+    assert_eq!(
+        admit(&spec, &caps, &live, &[]),
+        Err(PendingReason::GpuEvidence)
+    );
+    live.devices[0].total_vram = Some(8 * GIB);
     live.devices[0].nvidia_runtime = None;
     assert_eq!(
         admit(&spec, &caps, &live, &[]),
@@ -299,6 +306,7 @@ fn admission_requires_clean_unique_devices_and_read_only_data() {
         uuid: "GPU-A".into(),
         nvidia_runtime: Some(true),
         outside_cuda: Some(false),
+        total_vram: Some(8 * GIB),
         free_vram: Some(GIB),
     };
     let mut live = AdmissionEvidence {

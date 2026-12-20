@@ -65,7 +65,9 @@ fn check_device(
         || matching.next().is_some()
         || d.nvidia_runtime != Some(true)
         || d.outside_cuda.is_none()
+        || d.total_vram.is_none()
         || d.free_vram.is_none()
+        || d.free_vram > d.total_vram
     {
         return Err(GpuEvidence);
     }
@@ -75,6 +77,31 @@ fn check_device(
     Ok(())
 }
 
+/// Only rule out known, permanent resource mismatches. Missing or
+/// contradictory telemetry is an evidence problem, never proof of fit.
+pub(crate) fn possible(spec: &JobSpec, caps: &Capabilities, live: &AdmissionEvidence) -> bool {
+    let r = &spec.resources;
+    if r.cpus > caps.pool.cpus
+        || r.memory > caps.pool.memory
+        || r.gpus as usize > caps.gpu_devices.len()
+    {
+        return false;
+    }
+    if r.min_free_vram == 0 {
+        return true;
+    }
+    let suitable = caps
+        .gpu_devices
+        .iter()
+        .filter(|id| {
+            let mut samples = live.devices.iter().filter(|d| &d.uuid == *id);
+            let total = samples.next().and_then(|d| d.total_vram);
+            samples.next().is_some() || total.is_none_or(|n| n >= r.min_free_vram)
+        })
+        .count();
+    suitable >= r.gpus as usize
+}
+
 /// The scheduler chooses devices in stable order.
 pub fn admit(
     spec: &JobSpec,
@@ -82,6 +109,9 @@ pub fn admit(
     live: &AdmissionEvidence,
     held: &[Held<'_>],
 ) -> Result<Reservation, PendingReason> {
+    if !possible(spec, caps, live) {
+        return Err(PendingReason::NoEligibleNode);
+    }
     let busy = check_limits(spec, caps, live, held)?;
     let r = &spec.resources;
     let mut devices = Vec::new();
