@@ -167,6 +167,7 @@ pub(crate) fn options(
                 // a managed holder. Never manufacture missing device evidence.
                 for device in &mut drained.devices {
                     if device.free_vram.is_some()
+                        && device.free_vram <= device.total_vram
                         && held
                             .iter()
                             .any(|h| h.reservation.devices.contains(&device.uuid))

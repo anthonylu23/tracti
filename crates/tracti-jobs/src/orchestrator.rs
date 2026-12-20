@@ -274,53 +274,58 @@ impl Orchestrator {
             let at = (self.clock)();
             self.store.tx(|db| {
                 let mut record = db.get(id)?;
-                // A cancellation or an inventory observation may have won.
-                if !dispatching(&record, attempt) {
-                    if schedule::blocked_by_attempt(&node, std::slice::from_ref(&record)) {
-                        blocked.insert(node);
-                    }
-                    return Ok(());
-                }
+                // Classify the delivery even when cancellation owns the
+                // state transition and its Stop has not yet returned.
                 let result = match &reply {
                     Ok(AgentReply::Launched { container, .. })
-                        if matches(record.active().unwrap(), container) =>
+                        if container.started_at.is_some()
+                            && record
+                                .attempts
+                                .last()
+                                .is_some_and(|a| matches(a, container)) =>
                     {
                         Ok(container)
-                    }
-                    Err(reason)
-                        if capacity_refusal(*reason)
-                            || matches!(
-                                reason,
-                                PendingReason::Policy
-                                    | PendingReason::ArtifactMissing
-                                    | PendingReason::Disabled
-                            ) =>
-                    {
-                        let refusals = record
-                            .attempts
-                            .iter()
-                            .filter(|a| a.refusal.is_some())
-                            .count();
-                        let requeue = capacity_refusal(*reason)
-                            && refusals < self.settings.max_launch_refusals as usize
-                            && attempt.number < u32::MAX;
-                        let state = if requeue {
-                            JobState::Queued
-                        } else {
-                            JobState::Failed
-                        };
-                        record.change(state, AttemptState::Failed)?;
-                        record.attempts.last_mut().unwrap().refusal = Some(*reason);
-                        record.job.pending = requeue.then_some(*reason);
-                        return db.save(&record, at, Some(*reason));
                     }
                     Err(reason) => Err(*reason),
                     _ => Err(PendingReason::InventoryConflict),
                 };
+                let refusal = result.err().filter(|reason| {
+                    capacity_refusal(*reason)
+                        || matches!(
+                            reason,
+                            PendingReason::Policy
+                                | PendingReason::ArtifactMissing
+                                | PendingReason::Disabled
+                        )
+                });
+                if (result.is_err() && refusal.is_none())
+                    || schedule::blocked_by_attempt(&node, std::slice::from_ref(&record))
+                {
+                    blocked.insert(node);
+                }
+                if !dispatching(&record, attempt) {
+                    return Ok(());
+                }
+                if let Some(reason) = refusal {
+                    let refusals = record
+                        .attempts
+                        .iter()
+                        .filter(|a| a.refusal.is_some())
+                        .count();
+                    let requeue = capacity_refusal(reason)
+                        && refusals < self.settings.max_launch_refusals as usize
+                        && attempt.number < u32::MAX;
+                    let state = if requeue {
+                        JobState::Queued
+                    } else {
+                        JobState::Failed
+                    };
+                    record.change(state, AttemptState::Failed)?;
+                    record.attempts.last_mut().unwrap().refusal = Some(reason);
+                    record.job.pending = requeue.then_some(reason);
+                    return db.save(&record, at, Some(reason));
+                }
                 if let Some(reason) = observe(&mut record, result)? {
-                    if record.job.state == JobState::Uncertain {
-                        blocked.insert(node);
-                    }
                     db.save(&record, at, reason)?;
                 }
                 Ok(())
