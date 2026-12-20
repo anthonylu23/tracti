@@ -58,6 +58,7 @@ struct Local {
     accepted: BTreeSet<AttemptId>,
     fenced: BTreeSet<AttemptId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
+    outputs: BTreeMap<AttemptId, BTreeMap<String, Vec<u8>>>,
     artifacts: BTreeSet<String>,
     uploads: BTreeMap<String, Vec<u8>>,
     lose_stop: bool,
@@ -91,6 +92,7 @@ impl FakeWorker {
                 accepted: BTreeSet::new(),
                 fenced: BTreeSet::new(),
                 logs: BTreeMap::new(),
+                outputs: BTreeMap::new(),
                 artifacts: BTreeSet::new(),
                 uploads: BTreeMap::new(),
                 lose_stop: false,
@@ -110,6 +112,10 @@ impl FakeWorker {
 
     pub fn set_online(&self, online: bool) {
         self.state.lock().unwrap().online = online;
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.state.lock().unwrap().caps.enabled = enabled;
     }
 
     pub fn set_evidence(&self, evidence: AdmissionEvidence) {
@@ -153,6 +159,17 @@ impl FakeWorker {
         self.state.lock().unwrap().logs.insert(id, data);
     }
 
+    pub fn set_output(&self, id: AttemptId, path: &str, data: Vec<u8>) {
+        assert!(output_path(path));
+        self.state
+            .lock()
+            .unwrap()
+            .outputs
+            .entry(id)
+            .or_default()
+            .insert(path.into(), data);
+    }
+
     pub fn starts(&self) -> usize {
         self.state.lock().unwrap().accepted.len()
     }
@@ -175,11 +192,12 @@ impl Worker for FakeWorker {
                 .is_some_and(|c| c != &request.controller_id)
         {
             AgentReply::Refused(PendingReason::ControllerMismatch)
-        } else if !state.caps.enabled {
-            AgentReply::Refused(PendingReason::Disabled)
         } else {
             match request.command {
                 AgentCommand::Hello => AgentReply::Hello(state.caps.clone()),
+                AgentCommand::Enroll if !state.caps.enabled => {
+                    AgentReply::Refused(PendingReason::Disabled)
+                }
                 AgentCommand::Enroll => {
                     state.controller = Some(request.controller_id);
                     AgentReply::Enrolled
@@ -198,6 +216,20 @@ impl Worker for FakeWorker {
         check_frame(&response)?;
         Ok(response)
     }
+}
+
+fn output_path(path: &str) -> bool {
+    !path.contains(['\0', '\\']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn chunk(data: &[u8], offset: u64, limit: u32) -> Option<LogChunk> {
+    let tail = data.get(usize::try_from(offset).ok()?..)?;
+    let len = tail.len().min(limit as usize);
+    Some(LogChunk {
+        bytes: tail[..len].to_vec(),
+        next_offset: offset + len as u64,
+        eof: len == tail.len(),
+    })
 }
 
 impl Local {
@@ -247,30 +279,68 @@ impl Local {
                 .containers
                 .get(&attempt)
                 .cloned()
-                .map_or(AgentReply::Invalid, AgentReply::Observed),
+                .map_or(AgentReply::NotFound, AgentReply::Observed),
             Stop {
-                attempt, digest, ..
-            } => {
+                attempt,
+                digest,
+                grace_period,
+            } if grace_period <= MAX_GRACE_SECONDS => {
                 let reply = self.stop(attempt, digest, now);
                 if std::mem::take(&mut self.lose_stop) {
                     return Err(TransportError::Lost);
                 }
                 reply
             }
-            Logs(q)
-                if (1..=MAX_CHUNK_BYTES).contains(&q.limit)
-                    && self.containers.contains_key(&q.attempt) =>
-            {
-                let bytes = self.logs.get(&q.attempt).map_or(&[][..], Vec::as_slice);
-                if q.offset > bytes.len() as u64 {
-                    return Ok(AgentReply::Invalid);
+            Logs {
+                attempt,
+                offset,
+                limit,
+            } if (1..=MAX_CHUNK_BYTES).contains(&limit) => {
+                if !self.containers.contains_key(&attempt) {
+                    return Ok(AgentReply::NotFound);
                 }
-                let start = q.offset as usize;
-                let end = start.saturating_add(q.limit as usize).min(bytes.len());
-                AgentReply::Logs(LogChunk {
-                    bytes: bytes[start..end].to_vec(),
-                    next_offset: end as u64,
-                    eof: end == bytes.len(),
+                let data = self.logs.get(&attempt).map_or(&[][..], Vec::as_slice);
+                chunk(data, offset, limit).map_or(AgentReply::Invalid, AgentReply::Logs)
+            }
+            OutputManifest { attempt } => {
+                if !self.containers.contains_key(&attempt) {
+                    return Ok(AgentReply::NotFound);
+                }
+                let files = self
+                    .outputs
+                    .get(&attempt)
+                    .into_iter()
+                    .flatten()
+                    .map(|(path, data)| OutputFile {
+                        path: path.clone(),
+                        size: data.len() as u64,
+                        sha256: sha256(data),
+                    })
+                    .collect();
+                AgentReply::OutputManifest(tracti_model::jobs::OutputManifest { attempt, files })
+            }
+            ReadOutput {
+                attempt,
+                path,
+                offset,
+                limit,
+            } if (1..=MAX_CHUNK_BYTES).contains(&limit) && output_path(&path) => {
+                if !self.containers.contains_key(&attempt) {
+                    return Ok(AgentReply::NotFound);
+                }
+                let Some(data) = self
+                    .outputs
+                    .get(&attempt)
+                    .and_then(|files| files.get(&path))
+                else {
+                    return Ok(AgentReply::NotFound);
+                };
+                chunk(data, offset, limit).map_or(AgentReply::Invalid, |part| {
+                    AgentReply::OutputChunk(OutputChunk {
+                        bytes: part.bytes,
+                        next_offset: part.next_offset,
+                        eof: part.eof,
+                    })
                 })
             }
             HasArtifact { sha256 } if valid_digest(&sha256) => AgentReply::Artifact {
@@ -302,14 +372,16 @@ impl Local {
                 }
                 AgentReply::Artifact { present: last }
             }
-            Collect { attempt, digest }
-                if self
-                    .containers
-                    .get(&attempt)
-                    .is_some_and(|c| c.digest == digest && c.exit.is_some()) =>
-            {
+            Collect { attempt, digest } => {
+                let Some(c) = self.containers.get(&attempt) else {
+                    return Ok(AgentReply::NotFound);
+                };
+                if c.digest != digest || c.exit.is_none() {
+                    return Ok(AgentReply::Invalid);
+                }
                 self.containers.remove(&attempt);
                 self.logs.remove(&attempt);
+                self.outputs.remove(&attempt);
                 AgentReply::Collected
             }
             _ => AgentReply::Invalid,
@@ -355,6 +427,9 @@ impl Local {
         }
         if self.accepted.contains(&attempt) || !self.fenced.insert(attempt) {
             return AgentReply::Refused(PendingReason::InventoryConflict);
+        }
+        if !self.caps.enabled {
+            return AgentReply::Refused(PendingReason::Disabled);
         }
         let spec = &resolved.spec;
         if spec.validate().is_err()

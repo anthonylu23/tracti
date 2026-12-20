@@ -34,7 +34,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     );
     CREATE INDEX history ON events(job, seq);
     CREATE TABLE nodes (
-        name TEXT PRIMARY KEY, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
+        name TEXT PRIMARY KEY, ssh TEXT NOT NULL, command TEXT, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
     );"];
 
 pub(crate) struct Store(Mutex<Connection>);
@@ -317,12 +317,14 @@ impl Db<'_> {
     pub fn nodes(&self) -> Result<Vec<JobNode>> {
         let mut stmt = self
             .0
-            .prepare("SELECT name,draining,contact,blocked FROM nodes ORDER BY name")?;
+            .prepare("SELECT name,draining,contact,blocked,ssh,command FROM nodes ORDER BY name")?;
         let mut rows = stmt.query([])?;
         let mut nodes = Vec::new();
         while let Some(r) = rows.next()? {
             nodes.push(JobNode {
                 name: r.get(0)?,
+                ssh: r.get(4)?,
+                command: r.get(5)?,
                 draining: r.get(1)?,
                 last_contact: r.get::<_, Option<i64>>(2)?.map(time).transpose()?,
                 blocked: field(r, 3)?,
@@ -333,12 +335,12 @@ impl Db<'_> {
 
     pub fn put_node(&self, node: &JobNode) -> Result<()> {
         self.0.execute(
-            "INSERT OR REPLACE INTO nodes(name,draining,contact,blocked) VALUES(?,?,?,?)",
+            "INSERT OR REPLACE INTO nodes(name,draining,contact,blocked,ssh,command) VALUES(?,?,?,?,?,?)",
             params![
                 node.name,
                 node.draining,
                 node.last_contact.map(|t| t.timestamp_millis()),
-                json(&node.blocked)?
+                json(&node.blocked)?, node.ssh,node.command
             ],
         )?;
         Ok(())

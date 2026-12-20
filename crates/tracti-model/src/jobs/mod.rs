@@ -1,5 +1,6 @@
 //! Compute jobs have their own authority and client, independent of usage.
 mod agent;
+mod payload;
 mod spec;
 
 pub use agent::*;
@@ -164,8 +165,18 @@ pub struct JobDetail {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobNodeInput {
+    pub name: String,
+    pub ssh: String,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobNode {
     pub name: String,
+    pub ssh: String,
+    pub command: Option<String>,
     pub draining: bool,
     pub last_contact: Option<DateTime<Utc>>,
     pub blocked: Option<PendingReason>,
@@ -174,13 +185,16 @@ pub struct JobNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LogQuery {
-    pub attempt: AttemptId,
+    /// Attempt number. The job id is supplied by the route.
+    pub attempt: u32,
     pub offset: u64,
     pub limit: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogChunk {
+    #[serde(with = "payload")]
+    #[schemars(with = "String", extend("contentEncoding" = "base64"))]
     pub bytes: Vec<u8>,
     pub next_offset: u64,
     pub eof: bool,
@@ -194,9 +208,9 @@ pub trait JobsApi {
     fn cancel(&self, id: JobId) -> ApiResult<Job>;
     /// Owner acknowledgement of loss. Never inferred from missing inventory.
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
-    fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk>;
+    fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk>;
     fn nodes(&self) -> ApiResult<Vec<JobNode>>;
-    fn add_node(&self, name: &str) -> ApiResult<JobNode>;
+    fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode>;
     fn remove_node(&self, name: &str) -> ApiResult<()>;
     fn drain(&self, name: &str) -> ApiResult<JobNode>;
     fn resume(&self, name: &str) -> ApiResult<JobNode>;

@@ -9,6 +9,14 @@ use tempfile::{TempDir, tempdir};
 use tracti_jobs::*;
 use tracti_model::{ApiErrorKind, jobs::*};
 
+fn node(name: &str) -> JobNodeInput {
+    JobNodeInput {
+        name: name.into(),
+        ssh: format!("owner@{name}"),
+        command: None,
+    }
+}
+
 fn settings() -> OrchestratorSettings {
     OrchestratorSettings {
         controller_id: "owner".into(),
@@ -27,7 +35,7 @@ fn setup() -> (TempDir, Arc<FakeWorker>, Orchestrator) {
     let dir = tempdir().unwrap();
     let w = worker();
     let q = open(&dir, w.clone(), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     (dir, w, q)
 }
 
@@ -107,8 +115,8 @@ fn lost_after_effect_and_vanished_container_never_dispatch_elsewhere() {
         clock(),
     )
     .unwrap();
-    q.add_node("a").unwrap();
-    q.add_node("b").unwrap();
+    q.add_node(&node("a")).unwrap();
+    q.add_node(&node("b")).unwrap();
     w.next_launch(LaunchFault::LoseAfter);
     let id = q.submit(&request("key")).unwrap().id;
     q.tick().unwrap();
@@ -201,16 +209,16 @@ fn fast_exit_retained_and_bounded_logs_never_enter_sqlite() {
     q.tick().unwrap();
     w.set_logs(attempt(id), b"hello-log-sentinel".to_vec());
     let mut query = LogQuery {
-        attempt: attempt(id),
+        attempt: 1,
         offset: 0,
         limit: 5,
     };
-    let chunk = q.logs(&query).unwrap();
+    let chunk = q.logs(id, &query).unwrap();
     assert_eq!(chunk.bytes, b"hello");
     assert_eq!(chunk.next_offset, 5);
     assert!(!chunk.eof);
     query.limit = MAX_CHUNK_BYTES + 1;
-    assert!(q.logs(&query).is_err());
+    assert!(q.logs(id, &query).is_err());
     q.tick().unwrap();
     let detail = q.get(id).unwrap();
     assert_eq!(detail.job.state, JobState::Failed);
@@ -269,7 +277,7 @@ fn controller_change_needs_explicit_transfer() {
     let tmp = tempdir().unwrap();
     let other_q = open(&tmp, w, other);
     assert_eq!(
-        other_q.add_node("node").unwrap_err().kind,
+        other_q.add_node(&node("node")).unwrap_err().kind,
         ApiErrorKind::Forbidden
     );
 }
@@ -305,7 +313,7 @@ fn cancel_during_launch_wins_on_either_side_of_the_worker_lock() {
             after,
         });
         let q = Arc::new(open(&dir, gate.clone(), settings()));
-        q.add_node("node").unwrap();
+        q.add_node(&node("node")).unwrap();
         let id = q.submit(&request("key")).unwrap().id;
         let ticking = q.clone();
         let handle = thread::spawn(move || ticking.tick().unwrap());
@@ -467,7 +475,7 @@ fn queued_and_running_caps_span_projects_and_uncertainty() {
             ..settings()
         },
     );
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let a = q.submit(&request("a")).unwrap().id;
     let mut second = request("b");
     second.spec.project = Some("beta".into());
@@ -569,7 +577,7 @@ fn cancelled_after_inspection_does_not_poison_healthy_jobs() {
         resume: Barrier::new(2),
     });
     let q = Arc::new(open(&dir, gate.clone(), settings()));
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let a = q.submit(&request("a")).unwrap().id;
     let b = q.submit(&request("b")).unwrap().id;
     q.tick().unwrap();
@@ -613,7 +621,7 @@ fn simultaneous_tick_is_rejected_but_api_remains_available() {
         after: false,
     });
     let q = Arc::new(open(&dir, gate.clone(), settings()));
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let id = q.submit(&request("key")).unwrap().id;
     let ticking = q.clone();
     let handle = thread::spawn(move || ticking.tick().unwrap());
@@ -672,7 +680,7 @@ fn invalid_worker_frames_are_protocol_errors() {
     }
     let dir = tempdir().unwrap();
     let q = open(&dir, Arc::new(Bad), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     q.tick().unwrap();
     assert_eq!(
         q.nodes().unwrap()[0].blocked,
@@ -723,7 +731,7 @@ fn a_late_first_launch_does_not_move_the_second_reservation() {
     let dir = tempdir().unwrap();
     let w = gpu_worker();
     let q = open(&dir, w.clone(), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     w.next_launch(LaunchFault::Delay);
     let a = q.submit(&gpu_request("a", 1)).unwrap().id;
     let b = q.submit(&gpu_request("b", 1)).unwrap().id;
@@ -756,8 +764,8 @@ fn capacity_beats_later_draining_or_offline_node() {
         clock(),
     )
     .unwrap();
-    q.add_node("a").unwrap();
-    q.add_node("z").unwrap();
+    q.add_node(&node("a")).unwrap();
+    q.add_node(&node("z")).unwrap();
     q.drain("z").unwrap();
     q.submit(&gpu_request("a", 2)).unwrap();
     q.tick().unwrap();
@@ -775,7 +783,7 @@ fn minimum_vram_is_recoverable_when_holders_finish() {
     let dir = tempdir().unwrap();
     let w = gpu_worker();
     let q = open(&dir, w.clone(), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let holder = q.submit(&gpu_request("holder", 2)).unwrap().id;
     q.tick().unwrap();
     w.set_evidence(gpu_evidence(4 << 30));
@@ -816,7 +824,7 @@ fn fenced_capacity_refusal_keeps_history_across_restart() {
     let dir = tempdir().unwrap();
     let w = worker();
     let q = open(&dir, Arc::new(Pressure(w.clone())), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let id = q.submit(&request("a")).unwrap().id;
     q.tick().unwrap();
     let first = q.get(id).unwrap();
@@ -833,6 +841,15 @@ fn fenced_capacity_refusal_keeps_history_across_restart() {
     assert_eq!(detail.attempts.len(), 2);
     assert_eq!(detail.attempts[0], first.attempts[0]);
     assert_eq!(detail.attempts[1].id.number, 2);
+    w.set_logs(detail.attempts[1].id, b"second".to_vec());
+    let mut query = LogQuery {
+        attempt: 1,
+        offset: 0,
+        limit: 6,
+    };
+    assert_eq!(q.logs(id, &query).unwrap_err().kind, ApiErrorKind::NotFound);
+    query.attempt = 2;
+    assert_eq!(q.logs(id, &query).unwrap().bytes, b"second");
     assert_eq!(
         detail.events.last().unwrap().attempt,
         Some(detail.attempts[1].id)
@@ -935,7 +952,7 @@ fn fenced_refusals_stop_at_the_bound_without_a_start() {
                 ..settings()
             },
         );
-        q.add_node("node").unwrap();
+        q.add_node(&node("node")).unwrap();
         let id = q.submit(&request("a")).unwrap().id;
         for _ in 0..limit + 2 {
             w.set_evidence(gpu_evidence(0));
@@ -975,7 +992,7 @@ fn policy_refusal_at_launch_is_terminal() {
     let dir = tempdir().unwrap();
     let w = worker();
     let q = open(&dir, Arc::new(Stale(w.clone())), settings());
-    q.add_node("node").unwrap();
+    q.add_node(&node("node")).unwrap();
     let mut req = request("stale");
     req.spec.image = "old".into();
     let id = q.submit(&req).unwrap().id;
@@ -986,4 +1003,68 @@ fn policy_refusal_at_launch_is_terminal() {
     assert_eq!(detail.attempts.len(), 1);
     assert_eq!(detail.attempts[0].refusal, Some(PendingReason::Policy));
     assert_eq!(w.starts(), 0);
+}
+
+#[test]
+fn node_address_and_command_survive_reopen() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, w.clone(), settings());
+    let mut input = node("node");
+    input.command = Some("custom-tracti".into());
+    let added = q.add_node(&input).unwrap();
+    assert_eq!(added.ssh, "owner@node");
+    assert_eq!(added.command, input.command);
+    drop(q);
+    let q = open(&dir, w, settings());
+    assert_eq!(q.nodes().unwrap(), std::slice::from_ref(&added));
+    assert_eq!(q.add_node(&input).unwrap(), added);
+    for bad in ["", "-x", "a b", "new@elsewhere"] {
+        input.ssh = bad.into();
+        assert_eq!(
+            q.add_node(&input).unwrap_err().kind,
+            ApiErrorKind::InvalidArgument
+        );
+    }
+    assert_eq!(q.nodes().unwrap(), [added]);
+}
+
+#[test]
+fn a_node_added_during_inspection_awaits_the_next_tick() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Snapshot {
+        w: worker(),
+        armed: true.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(
+        Orchestrator::open(
+            dir.path(),
+            settings(),
+            [
+                ("a".into(), gate.clone() as Arc<dyn Worker>),
+                ("b".into(), worker() as Arc<dyn Worker>),
+            ]
+            .into(),
+            clock(),
+        )
+        .unwrap(),
+    );
+    q.add_node(&node("a")).unwrap();
+    let mut req = request("later");
+    req.spec.placement.nodes = vec!["b".into()];
+    let id = q.submit(&req).unwrap().id;
+    let ticking = q.clone();
+    let handle = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    q.add_node(&node("b")).unwrap();
+    gate.resume.wait();
+    handle.join().unwrap();
+    assert_eq!(
+        q.get(id).unwrap().job.pending,
+        Some(PendingReason::AwaitingTick)
+    );
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
 }

@@ -39,8 +39,24 @@ fn enrollment_limits_and_verified_chunks() {
             last,
         })
     };
+    let oversized = PutArtifact {
+        sha256: sha256.clone(),
+        offset: 0,
+        bytes: vec![0; MAX_CHUNK_BYTES as usize + 1],
+        last: false,
+    };
+    assert!(
+        serde_json::from_value::<AgentCommand>(serde_json::to_value(&oversized).unwrap()).is_err()
+    );
     assert_eq!(
-        put(&vec![0; MAX_CHUNK_BYTES as usize + 1], 0, false),
+        w.call(AgentRequest {
+            protocol: JOBS_AGENT_PROTOCOL,
+            controller_id: "owner".into(),
+            request_id: 34,
+            command: oversized
+        })
+        .unwrap()
+        .reply,
         AgentReply::Invalid
     );
     assert_eq!(put(b"bad", 0, true), AgentReply::Invalid);
@@ -195,11 +211,11 @@ fn missing_lifecycle_operations_return_not_found() {
             attempt,
             digest: "a".repeat(64),
         },
-        AgentCommand::Logs(LogQuery {
+        AgentCommand::Logs {
             attempt,
             offset: 0,
             limit: 1,
-        }),
+        },
     ] {
         assert_eq!(
             serde_json::to_value(exchange(&w, cmd)).unwrap(),
@@ -216,4 +232,167 @@ fn output_protocol_is_typed() {
         let cmd: AgentCommand = serde_json::from_value(message.clone()).unwrap();
         assert_eq!(serde_json::to_value(cmd).unwrap(), message);
     }
+}
+
+#[test]
+fn disabled_worker_retains_control_and_reads_until_collection() {
+    let w = worker();
+    let call = |cmd| exchange(&w, cmd);
+    assert_eq!(call(AgentCommand::Enroll), AgentReply::Enrolled);
+    let attempt = AttemptId {
+        job: JobId(7),
+        number: 1,
+    };
+    let resolved = resolve(&request("control")).unwrap();
+    let launch = |attempt| {
+        AgentCommand::Launch(Box::new(Launch {
+            attempt,
+            resolved: resolved.clone(),
+            reservation: Reservation {
+                cpus: 1,
+                memory: 4 << 30,
+                devices: vec![],
+            },
+        }))
+    };
+    assert!(matches!(call(launch(attempt)), AgentReply::Launched { .. }));
+    w.set_logs(attempt, vec![255]);
+    w.set_output(attempt, "run/data", b"abc".to_vec());
+    w.set_enabled(false);
+    assert!(matches!(
+        call(AgentCommand::Hello),
+        AgentReply::Hello(Capabilities { enabled: false, .. })
+    ));
+    assert_eq!(
+        call(AgentCommand::Enroll),
+        AgentReply::Refused(PendingReason::Disabled)
+    );
+    let next = AttemptId {
+        job: JobId(8),
+        number: 1,
+    };
+    assert_eq!(
+        call(launch(next)),
+        AgentReply::Refused(PendingReason::Disabled)
+    );
+    assert!(
+        matches!(call(AgentCommand::Inspect), AgentReply::Inventory(i)
+            if i.containers.len() == 1 && !i.capabilities.enabled)
+    );
+    let wait = AgentCommand::Wait {
+        attempt,
+        timeout_ms: 0,
+    };
+    let logs = AgentCommand::Logs {
+        attempt,
+        offset: 0,
+        limit: 1,
+    };
+    let collect = AgentCommand::Collect {
+        attempt,
+        digest: resolved.digest.clone(),
+    };
+    assert!(matches!(call(wait.clone()), AgentReply::Observed(c) if c.exit.is_none()));
+    let stop = |grace_period| AgentCommand::Stop {
+        attempt,
+        digest: resolved.digest.clone(),
+        grace_period,
+    };
+    assert_eq!(call(stop(MAX_GRACE_SECONDS + 1)), AgentReply::Invalid);
+    assert!(matches!(
+        call(stop(MAX_GRACE_SECONDS)),
+        AgentReply::Stopped { exit: Some(_), .. }
+    ));
+    assert!(matches!(call(logs.clone()), AgentReply::Logs(c) if c.bytes == [255]));
+    let manifest = AgentCommand::OutputManifest { attempt };
+    assert_eq!(
+        call(manifest.clone()),
+        AgentReply::OutputManifest(OutputManifest {
+            attempt,
+            files: vec![OutputFile {
+                path: "run/data".into(),
+                size: 3,
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+            }]
+        })
+    );
+    let read = |path: &str, offset, limit| AgentCommand::ReadOutput {
+        attempt,
+        path: path.into(),
+        offset,
+        limit,
+    };
+    let part = call(read("run/data", 1, 1));
+    assert_eq!(
+        serde_json::to_value(&part).unwrap()["output_chunk"]["bytes"],
+        "Yg=="
+    );
+    assert_eq!(
+        part,
+        AgentReply::OutputChunk(OutputChunk {
+            bytes: vec![b'b'],
+            next_offset: 2,
+            eof: false
+        })
+    );
+    assert!(
+        matches!(call(read("run/data", 2, MAX_CHUNK_BYTES)), AgentReply::OutputChunk(c) if c.eof && c.bytes == b"c")
+    );
+    for bad in [
+        read("../file", 0, 1),
+        read("/run/data", 0, 1),
+        read("run/data", 0, 0),
+        read("run/data", 0, MAX_CHUNK_BYTES + 1),
+        read("run/data", u64::MAX, 1),
+    ] {
+        assert_eq!(call(bad), AgentReply::Invalid);
+    }
+    assert_eq!(call(collect.clone()), AgentReply::Collected);
+    for cmd in [collect, wait, logs, manifest, read("run/data", 0, 1)] {
+        assert_eq!(call(cmd), AgentReply::NotFound);
+    }
+    w.set_enabled(true);
+    assert!(matches!(
+        call(launch(next)),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    ));
+    assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn frame_limit_is_encoded_and_chunk_limit_is_decoded() {
+    let w = worker();
+    let mut hello = AgentRequest {
+        protocol: JOBS_AGENT_PROTOCOL,
+        request_id: 1,
+        controller_id: String::new(),
+        command: AgentCommand::Hello,
+    };
+    let overhead = serde_json::to_vec(&hello).unwrap().len();
+    hello.controller_id = "a".repeat(MAX_FRAME_BYTES - overhead);
+    assert!(matches!(
+        w.call(hello.clone()).unwrap().reply,
+        AgentReply::Hello(_)
+    ));
+    hello.controller_id.push('a');
+    assert_eq!(w.call(hello), Err(TransportError::InvalidFrame));
+    let part = LogChunk {
+        bytes: vec![255; MAX_CHUNK_BYTES as usize],
+        next_offset: MAX_CHUNK_BYTES.into(),
+        eof: true,
+    };
+    let wire = serde_json::to_vec(&part).unwrap();
+    assert_eq!(serde_json::from_slice::<LogChunk>(&wire).unwrap(), part);
+    assert_eq!(exchange(&w, AgentCommand::Enroll), AgentReply::Enrolled);
+    assert_eq!(
+        w.call(AgentRequest {
+            protocol: JOBS_AGENT_PROTOCOL + 1,
+            request_id: 2,
+            controller_id: "owner".into(),
+            command: AgentCommand::Inspect,
+        })
+        .unwrap()
+        .reply,
+        AgentReply::Refused(PendingReason::ProtocolMismatch)
+    );
 }

@@ -1,5 +1,5 @@
 //! Versioned, transport-independent worker messages. Sizes are bytes.
-use super::{AttemptId, LogChunk, LogQuery, PendingReason, ResolvedJob};
+use super::{AttemptId, LogChunk, PendingReason, ResolvedJob, payload};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -146,13 +146,28 @@ pub enum AgentCommand {
         digest: String,
         grace_period: u32,
     },
-    Logs(LogQuery),
+    Logs {
+        attempt: AttemptId,
+        offset: u64,
+        limit: u32,
+    },
+    OutputManifest {
+        attempt: AttemptId,
+    },
+    ReadOutput {
+        attempt: AttemptId,
+        path: String,
+        offset: u64,
+        limit: u32,
+    },
     HasArtifact {
         sha256: String,
     },
     PutArtifact {
         sha256: String,
         offset: u64,
+        #[serde(with = "payload")]
+        #[schemars(with = "String", extend("contentEncoding" = "base64"))]
         bytes: Vec<u8>,
         last: bool,
     },
@@ -161,6 +176,29 @@ pub enum AgentCommand {
         attempt: AttemptId,
         digest: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutputFile {
+    /// Relative to this attempt's output directory.
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutputManifest {
+    pub attempt: AttemptId,
+    pub files: Vec<OutputFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutputChunk {
+    #[serde(with = "payload")]
+    #[schemars(with = "String", extend("contentEncoding" = "base64"))]
+    pub bytes: Vec<u8>,
+    pub next_offset: u64,
+    pub eof: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -186,10 +224,13 @@ pub enum AgentReply {
         exit: Option<ExitStatus>,
     },
     Logs(LogChunk),
+    OutputManifest(OutputManifest),
+    OutputChunk(OutputChunk),
     Artifact {
         present: bool,
     },
     Collected,
+    NotFound,
     Refused(PendingReason),
     Invalid,
 }

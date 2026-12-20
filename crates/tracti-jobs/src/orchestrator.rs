@@ -3,7 +3,7 @@ use crate::{
     schedule::{self, Fleet, matches},
     state::terminal,
     store::{Record, Store},
-    worker::check_frame,
+    worker::{TransportError, check_frame},
 };
 use std::{
     collections::BTreeMap,
@@ -61,9 +61,10 @@ impl Orchestrator {
             command,
         };
         check_frame(&request).map_err(|_| PendingReason::ProtocolMismatch)?;
-        let response = worker
-            .call(request)
-            .map_err(|_| PendingReason::Unreachable)?;
+        let response = worker.call(request).map_err(|e| match e {
+            TransportError::InvalidFrame => PendingReason::ProtocolMismatch,
+            TransportError::Lost | TransportError::Unreachable => PendingReason::Unreachable,
+        })?;
         if response.protocol != JOBS_AGENT_PROTOCOL
             || response.request_id != request_id
             || check_frame(&response).is_err()
@@ -447,17 +448,24 @@ impl JobsApi for Orchestrator {
         })
     }
 
-    fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk> {
+    fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {
         if !(1..=MAX_CHUNK_BYTES).contains(&query.limit) {
             return Err(ApiError::invalid("log limit out of range"));
         }
         let attempt = self
             .store
-            .read(|db| Ok(db.get(query.attempt.job)?.attempts))?
+            .read(|db| Ok(db.get(id)?.attempts))?
             .into_iter()
-            .find(|a| a.id == query.attempt)
+            .find(|a| a.id.number == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
-        match self.call(&attempt.node, AgentCommand::Logs(query.clone())) {
+        match self.call(
+            &attempt.node,
+            AgentCommand::Logs {
+                attempt: attempt.id,
+                offset: query.offset,
+                limit: query.limit,
+            },
+        ) {
             Ok(AgentReply::Logs(chunk))
                 if chunk.bytes.len() <= query.limit as usize
                     && query.offset.checked_add(chunk.bytes.len() as u64)
@@ -465,7 +473,9 @@ impl JobsApi for Orchestrator {
             {
                 Ok(chunk)
             }
-            _ => Err(ApiError::unavailable("log chunk unavailable")),
+            Ok(AgentReply::NotFound) => Err(ApiError::not_found("worker has no such attempt")),
+            Err(PendingReason::Unreachable) => Err(ApiError::unavailable("log chunk unavailable")),
+            _ => Err(ApiError::unavailable("invalid worker log response")),
         }
     }
 
@@ -482,7 +492,19 @@ impl JobsApi for Orchestrator {
         })
     }
 
-    fn add_node(&self, name: &str) -> ApiResult<JobNode> {
+    fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode> {
+        let name = input.name.as_str();
+        if input.ssh.is_empty()
+            || input.ssh.starts_with('-')
+            || input.ssh.contains(char::is_whitespace)
+            || input.ssh.contains('\0')
+            || input
+                .command
+                .as_ref()
+                .is_some_and(|cmd| cmd.trim().is_empty() || cmd.contains('\0'))
+        {
+            return Err(ApiError::invalid("invalid node destination or command"));
+        }
         if !valid_name(name) {
             return Err(ApiError::invalid("invalid node name"));
         }
@@ -496,10 +518,18 @@ impl JobsApi for Orchestrator {
         let now = (self.clock)();
         self.store.tx(|db| {
             if let Some(existing) = db.nodes()?.into_iter().find(|n| n.name == name) {
+                if existing.ssh != input.ssh || existing.command != input.command {
+                    return Err(ApiError::invalid(
+                        "node already has a different destination or command",
+                    )
+                    .into());
+                }
                 return Ok(existing);
             }
             let node = JobNode {
                 name: name.into(),
+                ssh: input.ssh.clone(),
+                command: input.command.clone(),
                 draining: false,
                 last_contact: Some(now),
                 blocked: None,
