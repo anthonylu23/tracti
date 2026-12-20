@@ -117,44 +117,45 @@ pub struct Resources {
 // The wire representation is always numeric. Accept common binary units
 // on input so a job file can say 8GiB without rounding via floating point.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Size {
-    Bytes(u64),
-    Text(String),
-}
-
-impl Size {
-    fn parse<E: serde::de::Error>(self) -> Result<u64, E> {
-        match self {
-            Size::Bytes(n) => Ok(n),
-            Size::Text(text) => {
-                let (n, unit) = text.split_at(
-                    text.find(|c: char| !c.is_ascii_digit())
-                        .unwrap_or(text.len()),
-                );
-                let scale = match unit {
-                    "" | "B" => 1,
-                    "Ki" | "KiB" => 1 << 10,
-                    "Mi" | "MiB" => 1 << 20,
-                    "Gi" | "GiB" => 1 << 30,
-                    "Ti" | "TiB" => 1 << 40,
-                    _ => return Err(E::custom("unknown size unit")),
-                };
-                n.parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_mul(scale))
-                    .ok_or_else(|| E::custom("invalid size"))
-            }
-        }
-    }
-}
+struct Size(#[serde(deserialize_with = "bytes")] u64);
 
 fn bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-    Size::deserialize(d)?.parse()
+    struct Bytes;
+    impl serde::de::Visitor<'_> for Bytes {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bytes or an integer with a binary size suffix")
+        }
+
+        fn visit_u64<E>(self, n: u64) -> Result<u64, E> {
+            Ok(n)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<u64, E> {
+            let (n, unit) = text.split_at(
+                text.find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(text.len()),
+            );
+            let scale = match unit {
+                "" | "B" => 1,
+                "Ki" | "KiB" => 1 << 10,
+                "Mi" | "MiB" => 1 << 20,
+                "Gi" | "GiB" => 1 << 30,
+                "Ti" | "TiB" => 1 << 40,
+                _ => return Err(E::custom("unknown size unit")),
+            };
+            n.parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(scale))
+                .ok_or_else(|| E::custom("invalid size"))
+        }
+    }
+    d.deserialize_any(Bytes)
 }
 
 fn optional_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    Option::<Size>::deserialize(d)?.map(Size::parse).transpose()
+    Ok(Option::<Size>::deserialize(d)?.map(|size| size.0))
 }
 
 impl Resources {
@@ -210,7 +211,7 @@ impl TryFrom<BTreeMap<String, String>> for Environment {
     fn try_from(vars: BTreeMap<String, String>) -> Result<Self, Self::Error> {
         for (name, value) in &vars {
             if !variable(name) || value.contains('\0') {
-                return Err("invalid environment variable");
+                return Err("env: invalid environment variable");
             }
             let upper = name.to_ascii_uppercase();
             if [
@@ -229,7 +230,7 @@ impl TryFrom<BTreeMap<String, String>> for Environment {
                     .iter()
                     .any(|p| value.starts_with(p))
             {
-                return Err("use secrets for credentials");
+                return Err("env: use secrets for credentials");
             }
         }
         Ok(Self(vars))
