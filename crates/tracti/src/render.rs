@@ -836,7 +836,8 @@ fn rate(r: Option<f64>) -> String {
 /// JSON Schemas for the API contract (`tracti schema`).
 pub fn schemas() -> serde_json::Value {
     use schemars::schema_for;
-    serde_json::json!({
+    use tracti_model::jobs;
+    let mut schemas = serde_json::json!({
         "NodeId": schema_for!(tracti_model::NodeId),
         "PricingTable": schema_for!(tracti_model::PricingTable),
         "UsageQuery": schema_for!(tracti_model::UsageQuery),
@@ -871,7 +872,58 @@ pub fn schemas() -> serde_json::Value {
         "PeerKey": schema_for!(tracti_model::PeerKey),
         "Probe": schema_for!(tracti_model::Probe),
         "ApiError": schema_for!(tracti_model::ApiError),
-    })
+    });
+    macro_rules! job_schemas {
+        ($($ty:ident),* $(,)?) => {
+            $(schemas[stringify!($ty)] = schema_for!(jobs::$ty).into(); )*
+        };
+    }
+    job_schemas!(
+        JobSpec,
+        Source,
+        SourceMode,
+        Placement,
+        Priority,
+        Network,
+        Volume,
+        Resources,
+        SecretName,
+        Environment,
+        JobId,
+        AttemptId,
+        SubmissionContext,
+        SourceArtifact,
+        SubmitJob,
+        ResolvedJob,
+        JobPlan,
+        JobState,
+        AttemptState,
+        PendingReason,
+        Job,
+        Attempt,
+        JobEvent,
+        JobDetail,
+        JobNode,
+        LogQuery,
+        LogChunk,
+        WorkerPolicy,
+        WorkerVolume,
+        ResourcePool,
+        OrchestratorSettings,
+        Capabilities,
+        GpuEvidence,
+        AdmissionEvidence,
+        Reservation,
+        ExitStatus,
+        Container,
+        Inventory,
+        Launch,
+        AgentRequest,
+        AgentCommand,
+        AgentResponse,
+        AgentReply,
+    );
+    schemas
 }
 
 #[cfg(test)]

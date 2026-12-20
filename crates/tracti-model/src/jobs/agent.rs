@@ -1,0 +1,192 @@
+//! Versioned, transport-independent worker messages. Sizes are bytes.
+use super::{AttemptId, LogChunk, LogQuery, PendingReason, ResolvedJob};
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const JOBS_AGENT_PROTOCOL: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 1 << 20;
+pub const MAX_CHUNK_BYTES: u32 = 64 << 10;
+pub const MAX_ARTIFACT_BYTES: u64 = 50 << 20;
+pub const MAX_WAIT_MS: u32 = 5_000;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerPolicy {
+    pub enabled: bool,
+    pub pool: ResourcePool,
+    pub reserve: u64,
+    /// Logical name to local mapping. Never supplied by the submitter.
+    pub volumes: BTreeMap<String, WorkerVolume>,
+    pub allowed_images: BTreeSet<String>,
+    pub gpu_devices: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerVolume {
+    pub path: String,
+    #[serde(default = "super::spec::read_only")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcePool {
+    pub cpus: u32,
+    pub memory: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorSettings {
+    pub controller_id: String,
+    pub max_queued_per_submitter: u32,
+    pub max_running_per_submitter: u32,
+    pub bypass_limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Capabilities {
+    pub enabled: bool,
+    pub docker: bool,
+    pub pool: ResourcePool,
+    pub reserve: u64,
+    pub allowed_images: BTreeSet<String>,
+    /// Logical volume name to read-only flag. Host paths stay local.
+    pub volumes: BTreeMap<String, bool>,
+    pub gpu_devices: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GpuEvidence {
+    pub uuid: String,
+    pub nvidia_runtime: Option<bool>,
+    pub outside_cuda: Option<bool>,
+    pub free_vram: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdmissionEvidence {
+    pub free_memory: u64,
+    pub pressured: bool,
+    pub devices: Vec<GpuEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Reservation {
+    pub cpus: u32,
+    pub memory: u64,
+    pub devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExitStatus {
+    pub code: i32,
+    pub oom: bool,
+    pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Container {
+    pub attempt: AttemptId,
+    pub name: String,
+    pub digest: String,
+    pub reservation: Reservation,
+    pub resident: Option<u64>,
+    pub started_at: DateTime<Utc>,
+    pub exit: Option<ExitStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Inventory {
+    pub capabilities: Capabilities,
+    pub evidence: AdmissionEvidence,
+    /// All owned containers, including exited ones. Never truncate.
+    pub containers: Vec<Container>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    pub attempt: AttemptId,
+    pub resolved: ResolvedJob,
+    pub reservation: Reservation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequest {
+    pub protocol: u32,
+    pub request_id: u64,
+    pub controller_id: String,
+    pub command: AgentCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentCommand {
+    Hello,
+    Enroll,
+    Inspect,
+    /// Admit with fresh evidence, create and start under one worker lock.
+    Launch(Box<Launch>),
+    Wait {
+        attempt: AttemptId,
+        timeout_ms: u32,
+    },
+    /// Fence delayed launches even if the container has never been seen.
+    Stop {
+        attempt: AttemptId,
+        digest: String,
+        grace_period: u32,
+    },
+    Logs(LogQuery),
+    HasArtifact {
+        sha256: String,
+    },
+    PutArtifact {
+        sha256: String,
+        offset: u64,
+        bytes: Vec<u8>,
+        last: bool,
+    },
+    /// Acknowledgement after durable terminal observation and retention.
+    Collect {
+        attempt: AttemptId,
+        digest: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentResponse {
+    pub protocol: u32,
+    pub request_id: u64,
+    pub reply: AgentReply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReply {
+    Hello(Capabilities),
+    Enrolled,
+    Inventory(Inventory),
+    Launched {
+        container: Container,
+        evidence: AdmissionEvidence,
+    },
+    Observed(Container),
+    Stopped {
+        attempt: AttemptId,
+        exit: Option<ExitStatus>,
+    },
+    Logs(LogChunk),
+    Artifact {
+        present: bool,
+    },
+    Collected,
+    Refused(PendingReason),
+    Invalid,
+}

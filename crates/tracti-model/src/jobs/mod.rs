@@ -1,0 +1,213 @@
+//! Compute jobs have their own authority and client, independent of usage.
+mod agent;
+mod spec;
+
+pub use agent::*;
+pub use spec::*;
+
+use crate::api::ApiResult;
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub struct JobId(pub u64);
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptId {
+    pub job: JobId,
+    pub number: u32,
+}
+
+impl AttemptId {
+    pub fn container_name(self) -> String {
+        format!("tracti-{}-a{}", self.job.0, self.number)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionContext {
+    pub submitter: String,
+    pub machine: String,
+    pub project: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub session: Option<String>,
+    pub rex_pane: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceArtifact {
+    pub sha256: String,
+    pub git_commit: String,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitJob {
+    pub spec: JobSpec,
+    pub idempotency_key: String,
+    pub artifact: Option<SourceArtifact>,
+    pub context: SubmissionContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedJob {
+    pub spec: JobSpec,
+    pub artifact: Option<SourceArtifact>,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobPlan {
+    pub resolved: ResolvedJob,
+    pub candidates: Vec<String>,
+    pub pending: Option<PendingReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Dispatching,
+    Running,
+    Uncertain,
+    CancelRequested,
+    Cancelled,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Dispatching,
+    Running,
+    Uncertain,
+    CancelRequested,
+    Cancelled,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingReason {
+    AwaitingTick,
+    NoEligibleNode,
+    Disabled,
+    Draining,
+    Unreachable,
+    ControllerMismatch,
+    ProtocolMismatch,
+    InventoryConflict,
+    Policy,
+    Pressured,
+    CpuPool,
+    MemoryPool,
+    FreeMemory,
+    GpuEvidence,
+    GpuBusy,
+    SubmitterLimit,
+    BypassLimit,
+    ArtifactMissing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Job {
+    pub id: JobId,
+    pub resolved: ResolvedJob,
+    pub context: SubmissionContext,
+    pub submitted_at: DateTime<Utc>,
+    pub state: JobState,
+    pub pending: Option<PendingReason>,
+    pub bypasses: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Attempt {
+    pub id: AttemptId,
+    pub node: String,
+    pub digest: String,
+    pub reservation: Reservation,
+    pub state: AttemptState,
+    pub dispatched_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub exit: Option<ExitStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobEvent {
+    pub at: DateTime<Utc>,
+    pub state: JobState,
+    pub attempt: Option<AttemptId>,
+    pub reason: Option<PendingReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobDetail {
+    pub job: Job,
+    pub attempts: Vec<Attempt>,
+    pub events: Vec<JobEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobNode {
+    pub name: String,
+    pub draining: bool,
+    pub last_contact: Option<DateTime<Utc>>,
+    pub blocked: Option<PendingReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogQuery {
+    pub attempt: AttemptId,
+    pub offset: u64,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LogChunk {
+    pub bytes: Vec<u8>,
+    pub next_offset: u64,
+    pub eof: bool,
+}
+
+pub trait JobsApi {
+    fn submit(&self, request: &SubmitJob) -> ApiResult<Job>;
+    fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan>;
+    fn list(&self) -> ApiResult<Vec<Job>>;
+    fn get(&self, id: JobId) -> ApiResult<JobDetail>;
+    fn cancel(&self, id: JobId) -> ApiResult<Job>;
+    fn logs(&self, query: &LogQuery) -> ApiResult<LogChunk>;
+    fn nodes(&self) -> ApiResult<Vec<JobNode>>;
+    fn add_node(&self, name: &str) -> ApiResult<JobNode>;
+    fn remove_node(&self, name: &str) -> ApiResult<()>;
+    fn drain(&self, name: &str) -> ApiResult<JobNode>;
+    fn resume(&self, name: &str) -> ApiResult<JobNode>;
+}
+
+/// Reserved paths only. No HTTP handlers are installed.
+pub mod routes {
+    /// GET list, POST submit.
+    pub const JOBS: &str = "/v1/jobs";
+    pub const PLAN: &str = "/v1/jobs/plan";
+    pub const JOB: &str = "/v1/jobs/{id}";
+    pub const CANCEL: &str = "/v1/jobs/{id}/cancel";
+    pub const LOGS: &str = "/v1/jobs/{id}/logs";
+    pub const NODES: &str = "/v1/jobs/nodes";
+    /// PUT add, DELETE remove.
+    pub const NODE: &str = "/v1/jobs/nodes/{name}";
+    pub const DRAIN: &str = "/v1/jobs/nodes/{name}/drain";
+    pub const RESUME: &str = "/v1/jobs/nodes/{name}/resume";
+}
