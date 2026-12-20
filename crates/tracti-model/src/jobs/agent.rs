@@ -45,6 +45,8 @@ pub struct OrchestratorSettings {
     pub max_queued_per_submitter: u32,
     pub max_running_per_submitter: u32,
     pub bypass_limit: u32,
+    /// Number of fenced capacity refusals a job may survive.
+    pub max_launch_refusals: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -183,13 +183,16 @@ impl Orchestrator {
             Ok(launches)
         })?;
         for (node, launch) in launches {
-            let id = launch.attempt.job;
+            let attempt = launch.attempt;
+            let id = attempt.job;
             let reply = self.call(&node, AgentCommand::Launch(Box::new(launch)));
             let at = (self.clock)();
             self.store.tx(|db| {
                 let mut record = db.get(id)?;
                 // A cancellation or an inventory observation may have won.
-                if record.job.state != JobState::Dispatching {
+                if record.job.state != JobState::Dispatching
+                    || record.active().map(|a| a.id) != Some(attempt)
+                {
                     return Ok(());
                 }
                 let result = match &reply {
@@ -198,8 +201,26 @@ impl Orchestrator {
                     {
                         Ok(container)
                     }
-                    Err(reason) if definitive_refusal(*reason) => {
-                        record.change(JobState::Failed, AttemptState::Failed)?;
+                    Err(reason)
+                        if capacity_refusal(*reason)
+                            || matches!(
+                                reason,
+                                PendingReason::Policy
+                                    | PendingReason::ArtifactMissing
+                                    | PendingReason::Disabled
+                            ) =>
+                    {
+                        let requeue = capacity_refusal(*reason)
+                            && attempt.number <= self.settings.max_launch_refusals
+                            && attempt.number < u32::MAX;
+                        let state = if requeue {
+                            JobState::Queued
+                        } else {
+                            JobState::Failed
+                        };
+                        record.change(state, AttemptState::Failed)?;
+                        record.attempts.last_mut().unwrap().refusal = Some(*reason);
+                        record.job.pending = requeue.then_some(*reason);
                         return db.save(&record, at, Some(*reason));
                     }
                     Err(reason) => Err(*reason),
@@ -229,7 +250,9 @@ impl Orchestrator {
         let now = (self.clock)();
         self.store.tx(|db| {
             let mut current = db.get(record.job.id)?;
-            if current.job.state != JobState::CancelRequested {
+            if current.job.state != JobState::CancelRequested
+                || current.active().map(|a| a.id) != Some(attempt.id)
+            {
                 return Ok(current.job);
             }
             let failure = response
@@ -237,7 +260,7 @@ impl Orchestrator {
                 .err()
                 .copied()
                 .unwrap_or(PendingReason::InventoryConflict);
-            let a = current.attempt.as_mut().unwrap();
+            let a = current.attempts.last_mut().unwrap();
             if let Ok(AgentReply::Stopped {
                 attempt: stopped,
                 exit,
@@ -274,20 +297,13 @@ impl Orchestrator {
     }
 }
 
-// Only a worker refusal that fenced the attempt under its launch lock is
-// terminal. Protocol, ownership and identity errors cannot establish this.
-fn definitive_refusal(reason: PendingReason) -> bool {
+// Only a fenced capacity refusal proves the script never ran and can
+// safely be offered on a new attempt. Lost replies never take this edge.
+fn capacity_refusal(reason: PendingReason) -> bool {
     use PendingReason::*;
     matches!(
         reason,
-        Policy
-            | Pressured
-            | CpuPool
-            | MemoryPool
-            | FreeMemory
-            | GpuEvidence
-            | GpuBusy
-            | ArtifactMissing
+        Pressured | CpuPool | MemoryPool | FreeMemory | GpuEvidence | GpuBusy
     )
 }
 
@@ -305,7 +321,7 @@ fn observe(
     });
     let (job, attempt) = match observation {
         Ok(c) => {
-            let a = record.attempt.as_mut().unwrap();
+            let a = record.attempts.last_mut().unwrap();
             a.started_at = c.started_at;
             a.exit = c.exit.clone();
             match &c.exit {
@@ -437,8 +453,9 @@ impl JobsApi for Orchestrator {
         }
         let attempt = self
             .store
-            .read(|db| Ok(db.get(query.attempt.job)?.attempt))?
-            .filter(|a| a.id == query.attempt)
+            .read(|db| Ok(db.get(query.attempt.job)?.attempts))?
+            .into_iter()
+            .find(|a| a.id == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
         match self.call(&attempt.node, AgentCommand::Logs(query.clone())) {
             Ok(AgentReply::Logs(chunk))

@@ -142,6 +142,7 @@ pub struct Attempt {
     pub digest: String,
     pub reservation: Reservation,
     pub state: AttemptState,
+    pub refusal: Option<PendingReason>,
     pub dispatched_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub exit: Option<ExitStatus>,

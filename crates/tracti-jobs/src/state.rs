@@ -22,6 +22,7 @@ pub fn job_transition(from: JobState, to: JobState) -> ApiResult<JobState> {
     use JobState::*;
     match (from, to) {
         (Queued, Dispatching | Cancelled)
+        | (Dispatching, Queued)
         | (Dispatching | Uncertain, Running)
         | (Uncertain | CancelRequested, ManuallyLost)
         | (Dispatching | Running, Uncertain)

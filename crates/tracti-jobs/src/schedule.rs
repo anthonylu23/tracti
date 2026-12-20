@@ -28,9 +28,9 @@ pub(crate) fn check_inventory(
         };
         if !seen.insert(c.attempt)
             || !record
-                .attempt
-                .as_ref()
-                .is_some_and(|a| a.node == name && matches(a, c))
+                .attempts
+                .last()
+                .is_some_and(|a| a.refusal.is_none() && a.node == name && matches(a, c))
             // Only a matching cancellation committed after the snapshot
             // boundary can explain an otherwise-live terminal container.
             || (record.active().is_none() && c.exit.is_none()
@@ -253,16 +253,17 @@ pub(crate) fn schedule(
         cursors.insert(job.resolved.spec.priority, project(job).to_owned());
         let id = AttemptId {
             job: job.id,
-            number: 1,
+            number: record.attempts.last().map_or(1, |a| a.id.number + 1),
         };
         job.state = crate::job_transition(job.state, JobState::Dispatching)?;
         job.pending = None;
-        record.attempt = Some(Attempt {
+        record.attempts.push(Attempt {
             id,
             node: node.clone(),
             digest: job.resolved.digest.clone(),
             reservation: reservation.clone(),
             state: AttemptState::Dispatching,
+            refusal: None,
             dispatched_at: now,
             started_at: None,
             exit: None,

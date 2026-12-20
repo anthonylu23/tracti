@@ -15,6 +15,7 @@ fn settings() -> OrchestratorSettings {
         max_queued_per_submitter: 32,
         max_running_per_submitter: 8,
         bypass_limit: 1,
+        max_launch_refusals: 1,
     }
 }
 
@@ -913,4 +914,70 @@ fn only_owner_resolution_of_current_uncertainty_releases_a_missing_attempt() {
         q.cancel(next).unwrap();
         q.remove_node("node").unwrap();
     }
+}
+
+#[test]
+fn fenced_refusals_stop_at_the_bound_without_a_start() {
+    for limit in [0, 1, 2] {
+        let dir = tempdir().unwrap();
+        let w = worker();
+        let q = open(
+            &dir,
+            Arc::new(Pressure(w.clone())),
+            OrchestratorSettings {
+                max_launch_refusals: limit,
+                ..settings()
+            },
+        );
+        q.add_node("node").unwrap();
+        let id = q.submit(&request("a")).unwrap().id;
+        for _ in 0..limit + 2 {
+            w.set_evidence(gpu_evidence(0));
+            q.tick().unwrap();
+        }
+        let detail = q.get(id).unwrap();
+        assert_eq!(detail.job.state, JobState::Failed);
+        assert_eq!(detail.attempts.len(), limit as usize + 1);
+        for (i, a) in detail.attempts.iter().enumerate() {
+            assert_eq!(a.id.number, i as u32 + 1);
+            assert_eq!(a.refusal, Some(PendingReason::Pressured));
+            assert_eq!(a.state, AttemptState::Failed);
+        }
+        assert_eq!(
+            detail.events.last().unwrap().reason,
+            Some(PendingReason::Pressured)
+        );
+        assert_eq!(w.starts(), 0);
+        q.remove_node("node").unwrap();
+    }
+}
+
+#[test]
+fn policy_refusal_at_launch_is_terminal() {
+    // The controller's stale capability snapshot allows an image the
+    // actual worker policy refuses under its lock.
+    struct Stale(Arc<FakeWorker>);
+    impl Worker for Stale {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(req)?;
+            if let AgentReply::Inventory(inv) = &mut response.reply {
+                inv.capabilities.allowed_images.insert("old".into());
+            }
+            Ok(response)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(Stale(w.clone())), settings());
+    q.add_node("node").unwrap();
+    let mut req = request("stale");
+    req.spec.image = "old".into();
+    let id = q.submit(&req).unwrap().id;
+    q.tick().unwrap();
+    q.tick().unwrap();
+    let detail = q.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Failed);
+    assert_eq!(detail.attempts.len(), 1);
+    assert_eq!(detail.attempts[0].refusal, Some(PendingReason::Policy));
+    assert_eq!(w.starts(), 0);
 }

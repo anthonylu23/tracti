@@ -23,9 +23,10 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
         UNIQUE(submitter, idem)
     );
     CREATE TABLE attempts (
-        job INTEGER PRIMARY KEY REFERENCES jobs(id), node TEXT NOT NULL,
+        job INTEGER NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, node TEXT NOT NULL,
         reservation TEXT NOT NULL, state TEXT NOT NULL, dispatched INTEGER NOT NULL,
-        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER
+        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER, refusal TEXT NOT NULL,
+        PRIMARY KEY(job,number)
     );
     CREATE TABLE events (
         seq INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
@@ -208,9 +209,10 @@ impl Db<'_> {
             pending: field(row, 5)?,
             bypasses: row.get(6)?,
         };
-        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished FROM attempts WHERE job=?")?;
+        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
-        let attempt = if let Some(r) = rows.next()? {
+        let mut attempts = Vec::new();
+        while let Some(r) = rows.next()? {
             let exit = match r.get::<_, Option<i64>>(7)? {
                 None => None,
                 Some(ms) => Some(ExitStatus {
@@ -219,23 +221,22 @@ impl Db<'_> {
                     finished_at: time(ms)?,
                 }),
             };
-            Some(Attempt {
+            attempts.push(Attempt {
                 id: AttemptId {
                     job: job.id,
-                    number: 1,
+                    number: r.get(8)?,
                 },
                 digest: job.resolved.digest.clone(),
                 node: r.get(0)?,
                 reservation: field(r, 1)?,
                 state: field(r, 2)?,
+                refusal: field(r, 9)?,
                 dispatched_at: time(r.get(3)?)?,
                 started_at: r.get::<_, Option<i64>>(4)?.map(time).transpose()?,
                 exit,
-            })
-        } else {
-            None
-        };
-        Ok(Record { job, attempt })
+            });
+        }
+        Ok(Record { job, attempts })
     }
 
     pub fn detail(&self, id: JobId) -> Result<JobDetail> {
@@ -257,7 +258,7 @@ impl Db<'_> {
         }
         Ok(JobDetail {
             job: record.job,
-            attempts: record.attempt.into_iter().collect(),
+            attempts: record.attempts,
             events,
         })
     }
@@ -278,13 +279,13 @@ impl Db<'_> {
                 i64::try_from(job.id.0)?
             ],
         )?;
-        if let Some(a) = &record.attempt {
-            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished)
-                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job) DO UPDATE SET state=excluded.state,started=excluded.started,
+        if let Some(a) = record.attempts.last() {
+            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal,
                     code=excluded.code,oom=excluded.oom,finished=excluded.finished",
                 params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
                     a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
-                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis())])?;
+                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?])?;
         }
         self.event(record, now, reason)
     }
@@ -301,7 +302,12 @@ impl Db<'_> {
                 i64::try_from(record.job.id.0)?,
                 now.timestamp_millis(),
                 json(&record.job.state)?,
-                record.attempt.as_ref().map(|a| a.id.number),
+                record
+                    .attempts
+                    .last()
+                    .filter(|a| record.job.state != JobState::Cancelled
+                        || a.state == AttemptState::Cancelled)
+                    .map(|a| a.id.number),
                 json(&reason)?
             ],
         )?;
@@ -374,22 +380,24 @@ impl Db<'_> {
     }
 }
 
-/// One immutable attempt identity per job in v1. Terminal rows are history.
+/// In number order. Only the last attempt may hold a reservation.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     pub job: Job,
-    pub attempt: Option<Attempt>,
+    pub attempts: Vec<Attempt>,
 }
 
 impl Record {
     pub fn active(&self) -> Option<&Attempt> {
-        self.attempt.as_ref().filter(|_| !terminal(self.job.state))
+        self.attempts
+            .last()
+            .filter(|_| self.job.state != JobState::Queued && !terminal(self.job.state))
     }
 
     pub fn change(&mut self, job: JobState, attempt: AttemptState) -> ApiResult<()> {
         let a = self
-            .attempt
-            .as_mut()
+            .attempts
+            .last_mut()
             .ok_or_else(|| ApiError::internal("missing attempt"))?;
         self.job.state = job_transition(self.job.state, job)?;
         a.state = attempt_transition(a.state, attempt)?;
