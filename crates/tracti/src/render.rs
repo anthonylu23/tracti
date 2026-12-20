@@ -907,6 +907,7 @@ pub fn schemas() -> serde_json::Value {
         JobNodeInput,
         OutputManifest,
         OutputFile,
+        OutputPath,
         OutputChunk,
         LogQuery,
         LogChunk,
@@ -946,6 +947,7 @@ mod tests {
             "AgentResponse",
             "OutputManifest",
             "OutputFile",
+            "OutputPath",
             "OutputChunk",
             "UsageQuery",
         ] {

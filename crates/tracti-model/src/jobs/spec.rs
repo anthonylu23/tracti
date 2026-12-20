@@ -226,22 +226,11 @@ impl TryFrom<BTreeMap<String, String>> for Environment {
                 "PASSWORD",
                 "PASSWD",
                 "SECRET",
-                "AUTH_TOKEN",
-                "ACCESS_TOKEN",
-                "REFRESH_TOKEN",
-                "BEARER_TOKEN",
-                "SESSION_TOKEN",
+                "TOKEN",
                 "SESSION_COOKIE",
                 "CREDENTIALS",
-                "CLIENT_SECRET",
-                "HF_TOKEN",
-                "HUGGING_FACE_HUB_TOKEN",
-                "HUGGINGFACE_TOKEN",
-                "GITHUB_TOKEN",
-                "GH_TOKEN",
-                "GITLAB_TOKEN",
-                "NPM_TOKEN",
-                "WANDB_TOKEN",
+                "CREDENTIAL",
+                "AUTH_CONFIG",
             ]
             .iter()
             .any(|key| {
@@ -250,7 +239,7 @@ impl TryFrom<BTreeMap<String, String>> for Environment {
                     .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
             });
             if credential
-                || matches!(upper.as_str(), "TOKEN" | "AUTH" | "COOKIE")
+                || matches!(upper.as_str(), "AUTH" | "COOKIE")
                 || ["sk-", "ghp_", "hf_", "Bearer ", "-----BEGIN "]
                     .iter()
                     .any(|p| value.starts_with(p))

@@ -156,7 +156,7 @@ pub enum AgentCommand {
     },
     ReadOutput {
         attempt: AttemptId,
-        path: String,
+        path: OutputPath,
         offset: u64,
         limit: u32,
     },
@@ -178,10 +178,34 @@ pub enum AgentCommand {
     },
 }
 
+/// Nonempty slash-separated components under the attempt's output directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+pub struct OutputPath(String);
+
+impl TryFrom<String> for OutputPath {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        if path.contains(['\0', '\\'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err("expected a relative output path");
+        }
+        Ok(Self(path))
+    }
+}
+
+impl OutputPath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OutputFile {
     /// Relative to this attempt's output directory.
-    pub path: String,
+    pub path: OutputPath,
     pub size: u64,
     pub sha256: String,
 }

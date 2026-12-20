@@ -310,7 +310,7 @@ fn disabled_worker_retains_control_and_reads_until_collection() {
         AgentReply::OutputManifest(OutputManifest {
             attempt,
             files: vec![OutputFile {
-                path: "run/data".into(),
+                path: OutputPath::try_from("run/data".to_owned()).unwrap(),
                 size: 3,
                 sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
             }]
@@ -318,7 +318,7 @@ fn disabled_worker_retains_control_and_reads_until_collection() {
     );
     let read = |path: &str, offset, limit| AgentCommand::ReadOutput {
         attempt,
-        path: path.into(),
+        path: OutputPath::try_from(path.to_owned()).unwrap(),
         offset,
         limit,
     };
@@ -339,8 +339,6 @@ fn disabled_worker_retains_control_and_reads_until_collection() {
         matches!(call(read("run/data", 2, MAX_CHUNK_BYTES)), AgentReply::OutputChunk(c) if c.eof && c.bytes == b"c")
     );
     for bad in [
-        read("../file", 0, 1),
-        read("/run/data", 0, 1),
         read("run/data", 0, 0),
         read("run/data", 0, MAX_CHUNK_BYTES + 1),
         read("run/data", u64::MAX, 1),

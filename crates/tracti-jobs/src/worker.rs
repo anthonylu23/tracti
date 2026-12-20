@@ -58,7 +58,7 @@ struct Local {
     accepted: BTreeSet<AttemptId>,
     fenced: BTreeSet<AttemptId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
-    outputs: BTreeMap<AttemptId, BTreeMap<String, Vec<u8>>>,
+    outputs: BTreeMap<AttemptId, BTreeMap<OutputPath, Vec<u8>>>,
     artifacts: BTreeSet<String>,
     uploads: BTreeMap<String, Vec<u8>>,
     lose_stop: bool,
@@ -160,14 +160,14 @@ impl FakeWorker {
     }
 
     pub fn set_output(&self, id: AttemptId, path: &str, data: Vec<u8>) {
-        assert!(output_path(path));
+        let path = OutputPath::try_from(path.to_owned()).expect("invalid fake output path");
         self.state
             .lock()
             .unwrap()
             .outputs
             .entry(id)
             .or_default()
-            .insert(path.into(), data);
+            .insert(path, data);
     }
 
     pub fn starts(&self) -> usize {
@@ -216,10 +216,6 @@ impl Worker for FakeWorker {
         check_frame(&response)?;
         Ok(response)
     }
-}
-
-fn output_path(path: &str) -> bool {
-    !path.contains(['\0', '\\']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn chunk(data: &[u8], offset: u64, limit: u32) -> Option<LogChunk> {
@@ -300,7 +296,11 @@ impl Local {
                     return Ok(AgentReply::NotFound);
                 }
                 let data = self.logs.get(&attempt).map_or(&[][..], Vec::as_slice);
-                chunk(data, offset, limit).map_or(AgentReply::Invalid, AgentReply::Logs)
+                AgentReply::Logs(chunk(data, offset, limit).unwrap_or_else(|| LogChunk {
+                    bytes: Vec::new(),
+                    next_offset: offset,
+                    eof: true,
+                }))
             }
             OutputManifest { attempt } => {
                 if !self.containers.contains_key(&attempt) {
@@ -324,7 +324,7 @@ impl Local {
                 path,
                 offset,
                 limit,
-            } if (1..=MAX_CHUNK_BYTES).contains(&limit) && output_path(&path) => {
+            } if (1..=MAX_CHUNK_BYTES).contains(&limit) => {
                 if !self.containers.contains_key(&attempt) {
                     return Ok(AgentReply::NotFound);
                 }

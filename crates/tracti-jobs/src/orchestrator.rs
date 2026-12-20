@@ -298,6 +298,21 @@ impl Orchestrator {
     }
 }
 
+fn existing_node(
+    db: &crate::store::Db<'_>,
+    input: &JobNodeInput,
+) -> anyhow::Result<Option<JobNode>> {
+    let Some(existing) = db.nodes()?.into_iter().find(|n| n.name == input.name) else {
+        return Ok(None);
+    };
+    if existing.ssh != input.ssh || existing.command != input.command {
+        return Err(
+            ApiError::invalid("node already has a different destination or command").into(),
+        );
+    }
+    Ok(Some(node_status(existing, &db.records()?)))
+}
+
 // Keep the reservation-derived block out of the persisted inspection result.
 // It clears as soon as the last uncertain attempt is resolved.
 fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
@@ -517,6 +532,9 @@ impl JobsApi for Orchestrator {
         if !valid_name(name) {
             return Err(ApiError::invalid("invalid node name"));
         }
+        if let Some(existing) = self.store.read(|db| existing_node(&db, input))? {
+            return Ok(existing);
+        }
         match self.call(name, AgentCommand::Enroll) {
             Ok(AgentReply::Enrolled) => {}
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
@@ -529,14 +547,8 @@ impl JobsApi for Orchestrator {
         }
         let now = (self.clock)();
         self.store.tx(|db| {
-            if let Some(existing) = db.nodes()?.into_iter().find(|n| n.name == name) {
-                if existing.ssh != input.ssh || existing.command != input.command {
-                    return Err(ApiError::invalid(
-                        "node already has a different destination or command",
-                    )
-                    .into());
-                }
-                return Ok(node_status(existing, &db.records()?));
+            if let Some(existing) = existing_node(&db, input)? {
+                return Ok(existing);
             }
             let node = JobNode {
                 name: name.into(),
