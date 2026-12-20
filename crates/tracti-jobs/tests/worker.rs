@@ -108,3 +108,112 @@ fn replay_does_not_restart_an_exited_or_collected_container() {
     assert!(matches!(call(launch), AgentReply::Refused(_)));
     assert_eq!(w.starts(), 1);
 }
+
+#[test]
+fn hello_hides_host_paths_even_when_disabled() {
+    for enabled in [true, false] {
+        let w = FakeWorker::new(
+            WorkerPolicy {
+                enabled,
+                volumes: [(
+                    "data".into(),
+                    WorkerVolume {
+                        path: "/host/private".into(),
+                        read_only: true,
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+            AdmissionEvidence {
+                free_memory: 1,
+                pressured: false,
+                devices: vec![],
+            },
+            clock(),
+        );
+        let AgentReply::Hello(caps) = exchange(&w, AgentCommand::Hello) else {
+            panic!("missing capabilities")
+        };
+        assert_eq!(caps.enabled, enabled);
+        assert!(caps.volumes["data"]);
+        assert!(
+            !serde_json::to_string(&caps)
+                .unwrap()
+                .contains("/host/private")
+        );
+        if !enabled {
+            assert_eq!(
+                exchange(&w, AgentCommand::Enroll),
+                AgentReply::Refused(PendingReason::Disabled)
+            );
+        }
+    }
+}
+
+#[test]
+fn wire_bytes_are_base64_and_reject_invalid_encodings() {
+    let chunk = LogChunk {
+        bytes: vec![0, 255, 128, 42],
+        next_offset: 4,
+        eof: true,
+    };
+    let mut wire = serde_json::to_value(&chunk).unwrap();
+    assert_eq!(wire["bytes"], "AP+AKg==");
+    assert_eq!(
+        serde_json::from_value::<LogChunk>(wire.clone()).unwrap(),
+        chunk
+    );
+    wire["bytes"] = "%%%".into();
+    assert!(serde_json::from_value::<LogChunk>(wire).is_err());
+    let put = AgentCommand::PutArtifact {
+        sha256: "a".repeat(64),
+        offset: 0,
+        bytes: chunk.bytes,
+        last: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&put).unwrap()["put_artifact"]["bytes"],
+        "AP+AKg=="
+    );
+}
+
+#[test]
+fn missing_lifecycle_operations_return_not_found() {
+    let w = worker();
+    exchange(&w, AgentCommand::Enroll);
+    let attempt = AttemptId {
+        job: JobId(1),
+        number: 1,
+    };
+    for cmd in [
+        AgentCommand::Wait {
+            attempt,
+            timeout_ms: 1,
+        },
+        AgentCommand::Collect {
+            attempt,
+            digest: "a".repeat(64),
+        },
+        AgentCommand::Logs(LogQuery {
+            attempt,
+            offset: 0,
+            limit: 1,
+        }),
+    ] {
+        assert_eq!(
+            serde_json::to_value(exchange(&w, cmd)).unwrap(),
+            "not_found"
+        );
+    }
+}
+
+#[test]
+fn output_protocol_is_typed() {
+    let manifest = serde_json::json!({"output_manifest":{"attempt":{"job":1,"number":1}}});
+    let read = serde_json::json!({"read_output":{"attempt":{"job":1,"number":1},"path":"run/data","offset":0,"limit":32}});
+    for message in [manifest, read] {
+        let cmd: AgentCommand = serde_json::from_value(message.clone()).unwrap();
+        assert_eq!(serde_json::to_value(cmd).unwrap(), message);
+    }
+}

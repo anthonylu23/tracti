@@ -932,6 +932,33 @@ mod tests {
     use tracti_model::{PaneInfo, Provider, SessionLaunch, UsageQuery, UsageRow};
 
     #[test]
+    fn schema_command_includes_jobs_and_flat_log_and_output_contracts() {
+        let schemas = schemas();
+        for name in [
+            "JobSpec",
+            "JobNodeInput",
+            "JobDetail",
+            "AgentRequest",
+            "AgentResponse",
+            "OutputManifest",
+            "OutputFile",
+            "OutputChunk",
+            "UsageQuery",
+        ] {
+            assert!(schemas[name].is_object(), "{name}");
+        }
+        assert_eq!(
+            schemas["LogQuery"]["properties"]["attempt"]["type"],
+            "integer"
+        );
+        assert!(schemas["LogQuery"]["properties"].get("job").is_none());
+        for name in ["LogChunk", "OutputChunk"] {
+            assert_eq!(schemas[name]["properties"]["bytes"]["type"], "string");
+        }
+        assert_eq!(schemas["JobSpec"]["additionalProperties"], false);
+    }
+
+    #[test]
     fn tag_and_pane_keys_show_labels_and_placeholders() {
         let names = Names {
             projects: HashMap::new(),

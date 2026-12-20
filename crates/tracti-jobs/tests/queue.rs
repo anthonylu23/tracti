@@ -530,3 +530,305 @@ fn created_is_not_proof_of_start_after_restart() {
     q.tick().unwrap();
     assert_eq!(q.nodes().unwrap()[0].blocked, None);
 }
+
+// No sleeps or scheduler timing assumptions. Pause exactly after the worker's
+// snapshot, letting cancellation commit before reconciliation.
+struct Snapshot {
+    w: Arc<FakeWorker>,
+    armed: std::sync::atomic::AtomicBool,
+    ready: Barrier,
+    resume: Barrier,
+}
+
+impl Worker for Snapshot {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let inspect = matches!(request.command, AgentCommand::Inspect);
+        let result = self.w.call(request);
+        if inspect && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.ready.wait();
+            self.resume.wait();
+        }
+        result
+    }
+}
+
+#[test]
+fn cancelled_after_inspection_does_not_poison_healthy_jobs() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Snapshot {
+        w: worker(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node("node").unwrap();
+    let a = q.submit(&request("a")).unwrap().id;
+    let b = q.submit(&request("b")).unwrap().id;
+    q.tick().unwrap();
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ticking = q.clone();
+    let handle = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    assert_eq!(q.cancel(a).unwrap().state, JobState::Cancelled);
+    gate.resume.wait();
+    handle.join().unwrap();
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
+    let detail = q.get(b).unwrap();
+    assert_eq!(detail.job.state, JobState::Running);
+    assert!(!detail.events.iter().any(|e| e.state == JobState::Uncertain));
+}
+
+#[test]
+fn failed_cancel_of_vanished_container_blocks_plan_and_tick() {
+    let (_dir, w, q) = setup();
+    let a = q.submit(&request("a")).unwrap().id;
+    q.tick().unwrap();
+    w.vanish(attempt(a));
+    q.tick().unwrap();
+    assert_eq!(q.cancel(a).unwrap().state, JobState::CancelRequested);
+    let b = q.submit(&request("b")).unwrap().id;
+    let blocked = Some(PendingReason::InventoryConflict);
+    assert_eq!(q.plan(&request("b")).unwrap().pending, blocked);
+    q.tick().unwrap();
+    assert_eq!(q.get(b).unwrap().job.pending, blocked);
+    assert_eq!(q.nodes().unwrap()[0].blocked, blocked);
+    assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn simultaneous_tick_is_rejected_but_api_remains_available() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Paused {
+        w: worker(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+        after: false,
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node("node").unwrap();
+    let id = q.submit(&request("key")).unwrap().id;
+    let ticking = q.clone();
+    let handle = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    let second = q.tick();
+    let observed = q.get(id).unwrap();
+    gate.resume.wait();
+    handle.join().unwrap();
+    assert_eq!(second.unwrap_err().kind, ApiErrorKind::Unavailable);
+    assert_eq!(observed.job.state, JobState::Dispatching);
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+}
+
+#[test]
+fn queue_uses_wal() {
+    let (dir, _w, _q) = setup();
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    assert_eq!(
+        db.query_one("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+}
+
+#[test]
+fn no_zero_bypass_limit() {
+    let dir = tempdir().unwrap();
+    assert!(
+        Orchestrator::open(
+            dir.path(),
+            OrchestratorSettings {
+                bypass_limit: 0,
+                ..settings()
+            },
+            Default::default(),
+            clock()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn invalid_worker_frames_are_protocol_errors() {
+    struct Bad;
+    impl Worker for Bad {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            match req.command {
+                AgentCommand::Enroll => Ok(AgentResponse {
+                    protocol: JOBS_AGENT_PROTOCOL,
+                    request_id: req.request_id,
+                    reply: AgentReply::Enrolled,
+                }),
+                _ => Err(TransportError::InvalidFrame),
+            }
+        }
+    }
+    let dir = tempdir().unwrap();
+    let q = open(&dir, Arc::new(Bad), settings());
+    q.add_node("node").unwrap();
+    q.tick().unwrap();
+    assert_eq!(
+        q.nodes().unwrap()[0].blocked,
+        Some(PendingReason::ProtocolMismatch)
+    );
+}
+
+fn gpu_evidence(free: u64) -> AdmissionEvidence {
+    AdmissionEvidence {
+        free_memory: 18 << 30,
+        pressured: false,
+        devices: ["GPU-A", "GPU-B"]
+            .map(|uuid| GpuEvidence {
+                uuid: uuid.into(),
+                nvidia_runtime: Some(true),
+                outside_cuda: Some(false),
+                free_vram: Some(free),
+            })
+            .to_vec(),
+    }
+}
+
+fn gpu_worker() -> Arc<FakeWorker> {
+    Arc::new(FakeWorker::new(
+        WorkerPolicy {
+            enabled: true,
+            pool: ResourcePool {
+                cpus: 4,
+                memory: 16 << 30,
+            },
+            allowed_images: ["img".into()].into(),
+            gpu_devices: ["GPU-A".into(), "GPU-B".into()].into(),
+            ..Default::default()
+        },
+        gpu_evidence(24 << 30),
+        clock(),
+    ))
+}
+
+fn gpu_request(key: &str, count: u32) -> SubmitJob {
+    let mut req = request(key);
+    req.spec.resources.gpus = count;
+    req
+}
+
+#[test]
+fn a_late_first_launch_does_not_move_the_second_reservation() {
+    let dir = tempdir().unwrap();
+    let w = gpu_worker();
+    let q = open(&dir, w.clone(), settings());
+    q.add_node("node").unwrap();
+    w.next_launch(LaunchFault::Delay);
+    let a = q.submit(&gpu_request("a", 1)).unwrap().id;
+    let b = q.submit(&gpu_request("b", 1)).unwrap().id;
+    q.tick().unwrap();
+    let detail = q.get(b).unwrap();
+    assert_eq!(detail.attempts[0].reservation.devices, ["GPU-B"]);
+    assert_eq!(detail.job.state, JobState::Running);
+    assert!(matches!(
+        w.deliver_delayed(),
+        Some(AgentReply::Launched { .. })
+    ));
+    q.tick().unwrap();
+    assert_eq!(q.get(a).unwrap().attempts[0].reservation.devices, ["GPU-A"]);
+    assert_eq!(w.starts(), 2);
+}
+
+#[test]
+fn capacity_beats_later_draining_or_offline_node() {
+    let dir = tempdir().unwrap();
+    let a = gpu_worker();
+    let z = worker();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), a.clone() as Arc<dyn Worker>),
+            ("z".into(), z.clone() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    q.add_node("a").unwrap();
+    q.add_node("z").unwrap();
+    q.drain("z").unwrap();
+    q.submit(&gpu_request("a", 2)).unwrap();
+    q.tick().unwrap();
+    let next = gpu_request("b", 1);
+    assert_eq!(q.plan(&next).unwrap().pending, Some(PendingReason::GpuBusy));
+    q.resume("z").unwrap();
+    z.set_online(false);
+    let id = q.submit(&next).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.pending, Some(PendingReason::GpuBusy));
+}
+
+#[test]
+fn minimum_vram_is_recoverable_when_holders_finish() {
+    let dir = tempdir().unwrap();
+    let w = gpu_worker();
+    let q = open(&dir, w.clone(), settings());
+    q.add_node("node").unwrap();
+    let holder = q.submit(&gpu_request("holder", 2)).unwrap().id;
+    q.tick().unwrap();
+    w.set_evidence(gpu_evidence(4 << 30));
+    let mut big = gpu_request("large", 2);
+    big.spec.resources.min_free_vram = 16 << 30;
+    let waiting = q.submit(&big).unwrap().id;
+    q.submit(&request("bypass")).unwrap();
+    let small = q.submit(&request("small")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(waiting).unwrap().job.bypasses, 1);
+    assert_eq!(
+        q.get(small).unwrap().job.pending,
+        Some(PendingReason::BypassLimit)
+    );
+    w.finish(attempt(holder), 0);
+    w.set_evidence(gpu_evidence(24 << 30));
+    q.tick().unwrap();
+    assert_eq!(q.get(waiting).unwrap().job.state, JobState::Running);
+}
+
+// Force a change after planning but before the fake's real worker-side check.
+struct Pressure(Arc<FakeWorker>);
+impl Worker for Pressure {
+    fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+        if matches!(req.command, AgentCommand::Launch(_)) {
+            self.0.set_evidence(AdmissionEvidence {
+                free_memory: 0,
+                pressured: true,
+                devices: vec![],
+            });
+        }
+        self.0.call(req)
+    }
+}
+
+#[test]
+fn fenced_capacity_refusal_keeps_history_across_restart() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(Pressure(w.clone())), settings());
+    q.add_node("node").unwrap();
+    let id = q.submit(&request("a")).unwrap().id;
+    q.tick().unwrap();
+    let first = q.get(id).unwrap();
+    assert_eq!(first.job.state, JobState::Queued);
+    assert_eq!(first.job.pending, Some(PendingReason::Pressured));
+    assert_eq!(first.attempts[0].state, AttemptState::Failed);
+    assert_eq!(w.starts(), 0);
+    drop(q);
+    w.set_evidence(gpu_evidence(0));
+    let q = open(&dir, w.clone(), settings());
+    q.tick().unwrap();
+    let detail = q.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Running);
+    assert_eq!(detail.attempts.len(), 2);
+    assert_eq!(detail.attempts[0], first.attempts[0]);
+    assert_eq!(detail.attempts[1].id.number, 2);
+    assert_eq!(
+        detail.events.last().unwrap().attempt,
+        Some(detail.attempts[1].id)
+    );
+    assert_eq!(w.starts(), 1);
+}

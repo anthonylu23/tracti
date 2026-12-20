@@ -228,3 +228,117 @@ fn gpu_evidence_and_exclusivity() {
         Err(PendingReason::GpuEvidence)
     );
 }
+
+#[test]
+fn public_compute_variables_are_allowed() {
+    let spec = parse_yaml(&format!(
+        "{SPEC}env: {{PAD_TOKEN_ID: '0', TOKEN_BUDGET: '4096', KEY_DIM: '64', CACHE_KEY: v1}}"
+    ))
+    .unwrap();
+    assert_eq!(spec.env.values().len(), 4);
+}
+
+#[test]
+fn credential_errors_name_the_variable_and_never_its_value() {
+    for (key, value) in [
+        ("HF_TOKEN", "test-sentinel"),
+        ("WANDB_API_KEY", "test-sentinel"),
+        ("SERVICE_AUTH_TOKEN", "test-sentinel"),
+        ("AWS_SECRET_ACCESS_KEY", "test-sentinel"),
+        ("PASSWORD", "test-sentinel"),
+        ("PUBLIC", "sk-test-sentinel"),
+    ] {
+        let e = parse_yaml(&format!("{SPEC}env: {{{key}: {value}}}")).unwrap_err();
+        assert!(
+            e.message.contains(key) && e.message.contains("credential"),
+            "{e}"
+        );
+        assert!(!serde_json::to_string(&e).unwrap().contains(value));
+    }
+}
+
+#[test]
+fn invalid_outputs_do_not_contaminate_valid_targets() {
+    let e = parse_yaml(&format!(
+        "{SPEC}outputs: ''\nvolumes: [{{name: data, target: /data}}]"
+    ))
+    .unwrap_err();
+    assert!(e.message.contains("outputs"));
+    assert!(!e.message.contains("volumes"));
+}
+
+#[test]
+fn grace_is_bounded_and_only_worktrees_take_includes() {
+    assert_eq!(parse_yaml(SPEC).unwrap().grace_period, 30);
+    for mode in ["head", "none"] {
+        let e = parse_yaml(&format!(
+            "{SPEC}source: {{mode: {mode}, include: [src/main.rs]}}"
+        ))
+        .unwrap_err();
+        assert!(e.message.contains("source.include"));
+    }
+    assert!(parse_yaml(&format!("{SPEC}grace_period: 300")).is_ok());
+    assert!(
+        parse_yaml(&format!("{SPEC}grace_period: 301"))
+            .unwrap_err()
+            .message
+            .contains("grace_period")
+    );
+}
+
+#[test]
+fn admission_requires_clean_unique_devices_and_read_only_data() {
+    let mut spec = parse_yaml(&format!("{SPEC}volumes: [{{name: data, target: /input}}]")).unwrap();
+    spec.resources.gpus = 1;
+    let mut caps = capabilities();
+    caps.volumes.insert("data".into(), true);
+    let device = GpuEvidence {
+        uuid: "GPU-A".into(),
+        nvidia_runtime: Some(true),
+        outside_cuda: Some(false),
+        free_vram: Some(GIB),
+    };
+    let mut live = AdmissionEvidence {
+        free_memory: 8 * GIB,
+        pressured: false,
+        devices: vec![device.clone()],
+    };
+    let reservation = Reservation {
+        cpus: 1,
+        memory: 8 * GIB,
+        devices: vec![],
+    };
+    let held = [Held {
+        reservation: &reservation,
+        resident: Some(10 * GIB),
+    }];
+    assert!(admit(&spec, &caps, &live, &held).is_ok());
+    live.free_memory -= 1;
+    assert_eq!(
+        admit(&spec, &caps, &live, &held),
+        Err(PendingReason::FreeMemory)
+    );
+    live.free_memory += 1;
+    spec.volumes[0].read_only = false;
+    assert_eq!(
+        admit(&spec, &caps, &live, &held),
+        Err(PendingReason::Policy)
+    );
+    spec.volumes[0].read_only = true;
+    live.devices[0].outside_cuda = Some(true);
+    assert_eq!(
+        admit(&spec, &caps, &live, &held),
+        Err(PendingReason::GpuBusy)
+    );
+    live.devices[0].outside_cuda = Some(false);
+    live.devices[0].nvidia_runtime = Some(false);
+    assert_eq!(
+        admit(&spec, &caps, &live, &held),
+        Err(PendingReason::GpuEvidence)
+    );
+    live.devices = vec![device.clone(), device];
+    assert_eq!(
+        admit(&spec, &caps, &live, &held),
+        Err(PendingReason::GpuEvidence)
+    );
+}
