@@ -35,14 +35,16 @@ collects semantic errors in one `InvalidArgument` with field paths.
   from one another, `/work` and `/run/secrets`.
 - All ordinary fields, including argv and `env`, are public job metadata.
   `secrets` contains only variable names. A mapping, assignment or path is
-  invalid. The worker would supply values locally. The environment type
-  checks specific credential names and suffixes such as `HF_TOKEN`,
-  `*_API_KEY` and `*_PASSWORD`, plus known credential value prefixes.
-  `PAD_TOKEN_ID`, `TOKEN_BUDGET` and `CACHE_KEY` are valid. A credential
-  error identifies the variable and directs the caller to `secrets`.
-  YAML errors omit scalar values. A name may not appear in both fields.
-  These checks cannot recognize arbitrary secrets disguised as ordinary
-  strings. Never put credentials in public fields.
+  invalid. The worker would supply values locally. To guard against
+  accidental disclosure, the environment type checks credential names
+  case-insensitively and checks known credential value prefixes. It rejects
+  `TOKEN`, names ending in `_TOKEN` and credential forms such as
+  `*_API_KEY`, `*_ACCESS_KEY`, `*_SECRET_KEY`, `*_PRIVATE_KEY`, `*_SECRET`,
+  `*_PASSWORD`, `*_CREDENTIALS` and `*_AUTH_CONFIG`. Public parameters
+  including `PAD_TOKEN_ID`, `TOKEN_BUDGET`, `KEY_DIM` and `CACHE_KEY` are valid.
+  Errors identify the variable and direct the caller to `secrets` without
+  quoting its value. A name may not appear in both fields. These checks
+  cannot detect arbitrary secrets. Never put credentials in public fields.
 
 `SubmitJob` includes submitter, machine, project, tags, session, Rex pane,
 an idempotency key and the optional artifact. The in-process caller supplies
@@ -82,20 +84,32 @@ table, including self transitions. A repeated observation needs no transition.
 | From | Allowed destinations |
 | --- | --- |
 | Queued (job only) | Dispatching, cancelled |
-| Dispatching | Running, uncertain, cancel requested, succeeded, failed, queued (job only after a fenced capacity refusal) |
+| Dispatching | Running, uncertain, cancel requested, succeeded, failed, not sent (attempt only), queued (job only after non-delivery or fenced capacity refusal) |
 | Running | Uncertain, cancel requested, succeeded, failed |
-| Uncertain | Running, cancel requested, succeeded, failed, manually lost |
-| Cancel requested | Cancelled, uncertain (attempt only after an unconfirmed stop), manually lost (job only with an uncertain attempt) |
-| Cancelled, succeeded, failed, manually lost | None |
+| Uncertain | Running, cancel requested, succeeded, failed, manually lost, forced lost |
+| Cancel requested | Cancelled, uncertain (attempt only after an unconfirmed stop), manually lost or forced lost (job only with an uncertain attempt) |
+| Not sent, cancelled, succeeded, failed, manually lost, forced lost | None |
 
-One scheduler drives `tick`. An overlapping tick on the same orchestrator
-returns `Unavailable`. Only ticks take this lock. API calls can proceed
-during worker exchanges. No database transaction or connection lock spans
-a worker call. Each tick retries pending stops, inspects workers including
-exited containers, reconciles outstanding attempts and chooses placements
-in stable order. It commits all new attempts and reservations **before
-sending a launch**. A reply applies only to its current dispatch.
+The first handle to tick takes an exclusive OS file lock on
+`jobs.db.scheduler` beside the canonical database path. The handle owns
+scheduling until it closes. Another handle can still use the API, but its
+tick returns `Unavailable` while the owner holds the lock. Overlapping ticks
+on the same handle also return `Unavailable`. An interrupted tick that
+poisons the guard requires closing and reopening that handle. Only ticks
+take the scheduling locks. API calls can proceed during worker exchanges.
+No database transaction or connection lock spans a worker call.
 
+Each tick retries pending stops, inspects workers including exited
+containers, reconciles outstanding attempts and chooses placements in
+stable order. It validates each complete launch envelope before committing
+the batch. It commits reservations **before sending any launch**. A reply
+applies only to its current dispatch.
+
+- If a launch outcome is uncertain, skip remaining sends on that node
+  for the rest of the tick. Other nodes can proceed. A dispatch known
+  never to have been delivered ends as `not_sent`, including local frame
+  rejection. The job returns to the queue with a reason. Its next attempt
+  gets a new number. Non-delivery consumes no worker refusal allowance.
 - Identity includes node, attempt, deterministic name
   `tracti-<job>-a<attempt>`, digest and reservation. Conflicting or orphan
   inventory blocks the node. Adopt a matching running or exited container.
@@ -123,23 +137,43 @@ sending a launch**. A reply applies only to its current dispatch.
   and its attempt uncertain. An accepted container that vanished without
   exit evidence remains unresolved. A node with outstanding reservations
   cannot be removed.
-- Both planning and scheduling read the latest event sequence before
-  inspection. A matching running container for an attempt cancelled after
-  that boundary can be a stale observation. Ignore it for this inspection.
-  A later snapshot still showing it running conflicts. No exception applies
-  to other terminal states, duplicates or mismatched identities.
+- Planning and scheduling read the latest event sequence immediately
+  before inspecting **each node**. A matching running observation can be
+  stale if a stop or fence acknowledgement for that attempt committed
+  after the node's boundary. Ignore it for this inspection. A later snapshot
+  still showing it running conflicts. Duplicates and mismatched identities
+  always conflict.
 
 ### Owner resolution
 
-`JobsApi::resolve_lost(AttemptId)` reserves the owner-only route
-`POST /v1/jobs/{id}/attempts/{number}/resolve-lost`. The in-process caller
-is trusted. A future service must enforce ownership. Before resolving, the
-owner must independently rule out further execution, including delayed
-launches. This operation sends no stop and establishes no worker fence.
-It accepts only the exact current uncertain attempt. It records
-`manually_lost` on the job and attempt and appends the event, releasing
-the reservation in the same transaction. This terminal decision is never
-automatic and never causes a retry.
+Both operations below require the exact current uncertain attempt, even
+when its job is cancel requested. Check it before the worker exchange and
+again inside the commit. The commit releases the reservation and records
+the terminal decision on the job, attempt and event history. Neither
+operation retries the job. The in-process caller is trusted. A future
+service must enforce ownership.
+
+- `JobsApi::resolve_lost(AttemptId)` reserves
+  `POST /v1/jobs/{id}/attempts/{number}/resolve-lost`. Ask the worker to
+  stop the matching container and fence all later launches of this attempt.
+  A matching `Fenced` reply must confirm absence or a stopped container
+  before committing `manually_lost`. A lost, invalid or refused reply
+  leaves the reservation in place.
+- `JobsApi::force_resolve_lost(AttemptId)` reserves
+  `POST /v1/jobs/{id}/attempts/{number}/force-resolve-lost`. It probes the
+  worker with Hello during this call. Only a transport result of
+  `Unreachable` permits `forced_lost`. Any response, a lost reply, a
+  missing worker mapping or an invalid frame precludes the override.
+  Execution may still be in progress. The attempt retains a durable
+  `fence_pending` flag and that node remains blocked for new work.
+
+When the worker returns, a tick sends Fence even if inventory is empty,
+since delivery may be delayed. A matching acknowledgement clears the
+pending flag and the scheduler inspects the node again before placement.
+A lost acknowledgement leaves the flag set for the next tick. If the
+worker later reports a matching live container for a forced loss, restore
+the flag and repeat the fence and stop. These checks survive orchestrator
+restart. Planning never sends a fence.
 
 ## Admission and ordering
 
@@ -168,8 +202,15 @@ In the 16 GiB regression, 5 GiB outside use and 1 GiB resident leave
 growth require 15 GiB. Admission fails even if the managed limits fit.
 CPU burst only relaxes the future CPU ceiling. It still reserves the
 requested CPUs. GPUs default to zero. Each selected UUID must have unique
-evidence of a usable NVIDIA runtime, no outside CUDA process, a free VRAM
-reading meeting the minimum and no existing reservation. VRAM is a filter.
+evidence of a usable NVIDIA runtime, no outside CUDA process, total and
+free VRAM readings and no existing reservation. Free VRAM cannot exceed
+total VRAM and must meet the requested minimum at placement and launch.
+
+Before ranking transient reasons, exclude nodes whose CPU or memory
+pool is too small, that have too few authorized devices, or that have too
+few devices with enough total VRAM. Missing telemetry does not prove
+permanent infeasibility. A request that no node can satisfy reports
+`no_eligible_node` and receives no bypass protection.
 
 Order classes high, normal (default), low, idle. Rotate lexicographically
 among projects after the last dispatch in each class, oldest job id first
@@ -177,14 +218,14 @@ within each project. A skipped job that could fit after existing reservations
 drain counts later placements on those nodes as bypasses. At the positive
 `bypass_limit` it keeps its turn in its class and prevents further bypass
 there. The drain estimate adds back managed resident memory up to the
-reservation and discounts low free VRAM only on GPUs with managed holders
-and a known reading. Total VRAM is unknown, so this estimate can be
-optimistic. Placement and launch always enforce the actual minimum.
+reservation. For a GPU with a managed holder and a known free reading,
+the estimate uses the device's total VRAM as the ceiling after it drains.
 
-Caps apply per submitter across projects. Count dispatching, running,
-uncertain and cancelling attempts toward the running cap. Every queued
-job has a pending reason, initially `awaiting_tick`. An eligible node added
-after the inspection also yields `awaiting_tick`. When several nodes fail,
+Caps apply per submitter across projects. A dispatch keeps its queue slot
+until its outcome commits because it may return to the queue. Dispatching,
+running, uncertain and cancelling attempts count toward the running cap.
+Every queued job has a pending reason, initially `awaiting_tick`. An eligible
+node added after inspection also yields `awaiting_tick`. When several nodes fail,
 a capacity constraint on an eligible node takes precedence over policy,
 draining, unreachability or no eligible node. Ties keep the first reason
 in node name order.
@@ -193,20 +234,25 @@ in node name order.
 
 `JOBS_AGENT_PROTOCOL` is 1, independent of usage sync. Every request carries
 the protocol, request id and controller id. Replies echo protocol and
-request id. A serialized JSON frame is at most 1 MiB. Malformed and
-oversized frames are protocol errors. Fail an oversized inventory or
-manifest as a whole. A future transport must check the frame size before
-decoding. Log, artifact and output byte fields use standard padded base64
-strings. The 64 KiB chunk limit and 50 MiB artifact limit apply to decoded
-bytes. Offsets, file sizes and digests also refer to the original bytes.
+request id. A serialized JSON frame is at most 1 MiB. Controller ids are
+nonblank and at most 1024 UTF-8 bytes. Compact JSON for the resolved
+`[spec, artifact]` digest input is at most 512 KiB. The controller checks
+the exact envelope including escaped strings and the selected GPU UUIDs
+before dispatch. Malformed and oversized frames are protocol errors. Fail
+an oversized inventory or manifest as a whole. A future transport must
+check the frame size before decoding. Log, artifact and output byte fields
+use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
+artifact limit apply to decoded bytes. Offsets, file sizes and digests
+also refer to the original bytes.
 
 - Hello reports capabilities, including whether the worker is enabled.
   Enrollment binds one controller. A disabled worker refuses enrollment and
   new launches. Its enrolled controller can still inspect, wait, stop, read
   logs and outputs, transfer artifacts and collect.
 - `JobsApi::add_node` accepts a `JobNodeInput` with `name`, SSH destination
-  `ssh` and optional `command`. Adding the same mapping is idempotent.
-  A different mapping under an existing name is rejected. This phase
+  `ssh` and optional `command`. An identical mapping returns locally even
+  if the worker is disabled or offline. A different mapping under the same
+  name is rejected. A new enrollment rechecks the mapping at commit. This phase
   uses injected workers by name and executes no command. Removing a
   routing entry never transfers ownership.
 - Launch verifies the spec digest, policy, artifact presence and reservation.
@@ -214,19 +260,26 @@ bytes. Offsets, file sizes and digests also refer to the original bytes.
   evidence and the container observation. A replay cannot restart an exited
   or collected attempt.
 - Inspect returns all owned containers. Wait accepts at most 5 seconds.
-  Stop accepts at most 300 seconds of grace and fences the attempt even if
-  the launch has yet to arrive. The fake keeps these records in memory
+  Stop and Fence accept at most 300 seconds of grace. Both serialize with
+  launch and prevent late starts. Stop refuses to infer an outcome for a
+  vanished, previously started container. Fence can confirm its absence
+  for explicit loss resolution. `Fenced` echoes attempt id and digest, with
+  an exit status for a stopped container. The fake keeps these records in memory
   across orchestrator reopens. A real worker will need durable local records
   across worker restarts.
 - Logs use a flat query, e.g. `GET /v1/jobs/7/logs?attempt=2&offset=0&limit=4096`.
   The worker receives the full attempt id. Log and output reads take a byte
   offset and a limit from 1 through 65536. Replies return bytes, the next
-  offset and an end-of-file flag.
+  offset and an end-of-file flag. At or beyond the end of a log, return an
+  empty chunk with the requested offset unchanged and `eof` set.
 - Artifact presence and sequential upload chunks use SHA-256, verified at
   the final chunk. Tests can stage artifacts directly at the fake.
 - `OutputManifest` lists an attempt's files by relative path, size and
   SHA-256. `ReadOutput` reads one bounded chunk by attempt and relative
-  path. A bulk transport may replace chunk reads later.
+  path. Both use `OutputPath`, which rejects absolute paths, empty or
+  dot components (`.` or `..`), backslashes and NUL at construction and
+  decoding.
+  A bulk transport may replace chunk reads later.
 - Collect acknowledges a retained exited container after the caller has
   durably recorded its outcome. Collect, Wait and Logs on missing or
   already collected attempts return `not_found` without changing state.
