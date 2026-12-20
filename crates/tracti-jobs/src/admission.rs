@@ -7,14 +7,12 @@ pub struct Held<'a> {
     pub resident: Option<u64>,
 }
 
-/// Choose exclusive devices and check live headroom and the managed pool.
-/// The scheduler uses this for planning. The worker repeats it under its lock.
-pub fn admit(
+fn check_limits<'a>(
     spec: &JobSpec,
     caps: &Capabilities,
     live: &AdmissionEvidence,
-    held: &[Held<'_>],
-) -> Result<Reservation, PendingReason> {
+    held: &[Held<'a>],
+) -> Result<BTreeSet<&'a String>, PendingReason> {
     use PendingReason::*;
     if !caps.enabled || !caps.docker {
         return Err(Disabled);
@@ -51,36 +49,58 @@ pub fn admit(
     if required > u128::from(live.free_memory) {
         return Err(FreeMemory);
     }
+    Ok(busy)
+}
+
+fn check_device(
+    uuid: &str,
+    live: &AdmissionEvidence,
+    busy: &BTreeSet<&String>,
+    min_free: u64,
+) -> Result<(), PendingReason> {
+    use PendingReason::*;
+    let mut matching = live.devices.iter().filter(|d| d.uuid == uuid);
+    let d = matching.next().ok_or(GpuEvidence)?;
+    if uuid.is_empty()
+        || matching.next().is_some()
+        || d.nvidia_runtime != Some(true)
+        || d.outside_cuda.is_none()
+        || d.free_vram.is_none()
+    {
+        return Err(GpuEvidence);
+    }
+    if busy.contains(&d.uuid) || d.outside_cuda != Some(false) || d.free_vram < Some(min_free) {
+        return Err(GpuBusy);
+    }
+    Ok(())
+}
+
+/// The scheduler chooses devices in stable order.
+pub fn admit(
+    spec: &JobSpec,
+    caps: &Capabilities,
+    live: &AdmissionEvidence,
+    held: &[Held<'_>],
+) -> Result<Reservation, PendingReason> {
+    let busy = check_limits(spec, caps, live, held)?;
+    let r = &spec.resources;
     let mut devices = Vec::new();
-    let mut missing = false;
+    let mut missing = caps.gpu_devices.len() < r.gpus as usize;
     for uuid in &caps.gpu_devices {
         if devices.len() == r.gpus as usize {
             break;
         }
-        if busy.contains(uuid) {
-            continue;
-        }
-        let mut matches = live.devices.iter().filter(|d| &d.uuid == uuid);
-        let Some(d) = matches.next() else {
-            missing = true;
-            continue;
-        };
-        if uuid.is_empty()
-            || matches.next().is_some()
-            || d.nvidia_runtime != Some(true)
-            || d.outside_cuda.is_none()
-            || d.free_vram.is_none()
-        {
-            missing = true;
-        } else if d.outside_cuda == Some(false) && d.free_vram >= Some(r.min_free_vram) {
-            devices.push(uuid.clone());
+        match check_device(uuid, live, &busy, r.min_free_vram) {
+            Ok(()) => devices.push(uuid.clone()),
+            Err(PendingReason::GpuEvidence) => missing = true,
+            Err(_) => {}
         }
     }
     if devices.len() < r.gpus as usize {
-        return Err(if missing || caps.gpu_devices.len() < r.gpus as usize {
-            GpuEvidence
+        return Err(if missing {
+            PendingReason::GpuEvidence
         } else {
-            GpuBusy
+            PendingReason::GpuBusy
         });
     }
     Ok(Reservation {
@@ -88,4 +108,30 @@ pub fn admit(
         memory: r.memory,
         devices,
     })
+}
+
+/// Under the launch lock, check only the UUIDs in the committed reservation.
+/// Availability of a different device cannot change that reservation.
+pub(crate) fn validate_reservation(
+    spec: &JobSpec,
+    reservation: &Reservation,
+    caps: &Capabilities,
+    live: &AdmissionEvidence,
+    held: &[Held<'_>],
+) -> Result<(), PendingReason> {
+    let r = &spec.resources;
+    let devices = &reservation.devices;
+    if reservation.cpus != r.cpus
+        || reservation.memory != r.memory
+        || devices.len() != r.gpus as usize
+        || devices.iter().collect::<BTreeSet<_>>().len() != devices.len()
+        || devices.iter().any(|id| !caps.gpu_devices.contains(id))
+    {
+        return Err(PendingReason::Policy);
+    }
+    let busy = check_limits(spec, caps, live, held)?;
+    for uuid in devices {
+        check_device(uuid, live, &busy, r.min_free_vram)?;
+    }
+    Ok(())
 }

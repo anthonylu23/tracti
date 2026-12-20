@@ -832,3 +832,51 @@ fn fenced_capacity_refusal_keeps_history_across_restart() {
     );
     assert_eq!(w.starts(), 1);
 }
+
+#[test]
+fn worker_checks_each_reserved_uuid_and_enforces_exclusivity() {
+    let w = gpu_worker();
+    let call = |command| {
+        w.call(AgentRequest {
+            protocol: JOBS_AGENT_PROTOCOL,
+            controller_id: "owner".into(),
+            request_id: 1,
+            command,
+        })
+        .unwrap()
+        .reply
+    };
+    call(AgentCommand::Enroll);
+    let launch = |id, devices: Vec<String>| {
+        let req = gpu_request("gpu", devices.len() as u32);
+        call(AgentCommand::Launch(Box::new(Launch {
+            attempt: attempt(JobId(id)),
+            resolved: resolve(&req).unwrap(),
+            reservation: Reservation {
+                cpus: 1,
+                memory: 4 << 30,
+                devices,
+            },
+        })))
+    };
+    let policy = AgentReply::Refused(PendingReason::Policy);
+    assert_eq!(launch(1, vec!["GPU-X".into()]), policy);
+    assert_eq!(launch(2, vec!["GPU-B".into(), "GPU-B".into()]), policy);
+    let mut evidence = gpu_evidence(16 << 30);
+    evidence.devices[1].outside_cuda = None;
+    w.set_evidence(evidence);
+    assert_eq!(
+        launch(3, vec!["GPU-B".into()]),
+        AgentReply::Refused(PendingReason::GpuEvidence)
+    );
+    w.set_evidence(gpu_evidence(16 << 30));
+    assert!(matches!(
+        launch(4, vec!["GPU-B".into(), "GPU-A".into()]),
+        AgentReply::Launched { .. }
+    ));
+    assert_eq!(
+        launch(5, vec!["GPU-A".into()]),
+        AgentReply::Refused(PendingReason::GpuBusy)
+    );
+    assert_eq!(w.starts(), 1);
+}

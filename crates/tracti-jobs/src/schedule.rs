@@ -46,6 +46,25 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    // Prefer an actionable reason on a viable node over the status of
+    // another machine. Equal priorities retain the first node's reason.
+    fn consider(&mut self, reason: PendingReason) {
+        fn rank(reason: PendingReason) -> u8 {
+            use PendingReason::*;
+            match reason {
+                NoEligibleNode => 0,
+                Unreachable | Draining | Disabled | ControllerMismatch | ProtocolMismatch => 1,
+                AwaitingTick | Policy | ArtifactMissing => 2,
+                GpuEvidence | InventoryConflict => 3,
+                CpuPool | MemoryPool | FreeMemory | GpuBusy | Pressured => 4,
+                SubmitterLimit | BypassLimit => 5,
+            }
+        }
+        if rank(reason) > rank(self.reason) {
+            self.reason = reason;
+        }
+    }
+
     pub fn pending(&self) -> Option<PendingReason> {
         self.fits.is_empty().then_some(self.reason)
     }
@@ -68,16 +87,17 @@ pub(crate) fn options(
             continue;
         }
         if node.draining {
-            out.reason = PendingReason::Draining;
+            out.consider(PendingReason::Draining);
             continue;
         }
         let Some(sample) = fleet.get(name) else {
+            out.consider(PendingReason::AwaitingTick);
             continue;
         };
         let inv = match sample {
             Ok(i) => i,
             Err(reason) => {
-                out.reason = *reason;
+                out.consider(*reason);
                 continue;
             }
         };
@@ -100,12 +120,23 @@ pub(crate) fn options(
         match admit(spec, &inv.capabilities, &inv.evidence, &held) {
             Ok(reservation) => out.fits.push((name.clone(), reservation)),
             Err(reason) => {
-                out.reason = reason;
+                out.consider(reason);
                 let mut drained = inv.evidence.clone();
                 for h in &held {
                     drained.free_memory = drained
                         .free_memory
                         .saturating_add(h.resident.unwrap_or(0).min(h.reservation.memory));
+                }
+                // For bypass protection alone, discount VRAM occupied by
+                // a managed holder. Never manufacture missing device evidence.
+                for device in &mut drained.devices {
+                    if device.free_vram.is_some()
+                        && held
+                            .iter()
+                            .any(|h| h.reservation.devices.contains(&device.uuid))
+                    {
+                        device.free_vram = Some(u64::MAX);
+                    }
                 }
                 if admit(spec, &inv.capabilities, &drained, &[]).is_ok() {
                     out.can_drain.push(name.clone());

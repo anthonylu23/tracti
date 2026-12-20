@@ -1,6 +1,7 @@
 //! A single exchange makes lost responses distinct from authoritative refusals.
 use crate::{
-    Held, admit,
+    Held,
+    admission::validate_reservation,
     input::{digest, sha256, valid_digest},
 };
 use chrono::{DateTime, Utc};
@@ -378,12 +379,9 @@ impl Local {
                 resident: c.resident,
             })
             .collect::<Vec<_>>();
-        match admit(spec, &self.caps, &evidence, &held) {
-            Err(reason) => return AgentReply::Refused(reason),
-            Ok(actual) if actual != reservation => {
-                return AgentReply::Refused(PendingReason::Policy);
-            }
-            Ok(_) => {}
+        if let Err(reason) = validate_reservation(spec, &reservation, &self.caps, &evidence, &held)
+        {
+            return AgentReply::Refused(reason);
         }
         let container = Container {
             attempt,
