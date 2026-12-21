@@ -12,13 +12,15 @@ use std::{
 };
 use tracti_model::jobs::*;
 
+const FORMAT_VERSION: u32 = 1;
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Journal {
+    version: u32,
     pub worker_id: String,
     pub controller: Option<String>,
     pub attempts: BTreeMap<String, Record>,
     // Retire the container without erasing the protection of files it left behind.
-    #[serde(default)]
     retired: BTreeMap<String, Protection>,
 }
 
@@ -39,7 +41,6 @@ pub(super) enum Record {
         #[serde(flatten)]
         protection: Protection,
         stopped: bool,
-        #[serde(default)]
         stopping: bool,
     },
     Collecting {
@@ -92,6 +93,7 @@ impl Journal {
                 let mut bytes = [0; 16];
                 File::open("/dev/urandom")?.read_exact(&mut bytes)?;
                 let state = Self {
+                    version: FORMAT_VERSION,
                     worker_id: format!("{:032x}", u128::from_be_bytes(bytes)),
                     controller: None,
                     attempts: BTreeMap::new(),
@@ -102,6 +104,10 @@ impl Journal {
             }
             Err(e) => return Err(e.into()),
         };
+        ensure!(
+            state.version == FORMAT_VERSION,
+            "unsupported worker journal format"
+        );
         Ok((lock, state))
     }
 

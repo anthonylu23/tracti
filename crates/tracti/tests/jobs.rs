@@ -1498,3 +1498,33 @@ fn canonical_home_is_protected_before_ssh_exists() {
         serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
     assert_eq!(reply.reply, AgentReply::Refused(PendingReason::Policy));
 }
+
+#[test]
+fn worker_refuses_unversioned_and_unknown_journals() {
+    let a = Agent::enrolled();
+    let path = a.path("state/journal.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for version in [None, Some(999)] {
+        let mut changed = original.clone();
+        changed.as_object_mut().unwrap().remove("version");
+        if let Some(v) = version {
+            changed["version"] = v.into();
+        }
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            a.call(AgentCommand::Inspect),
+            AgentReply::Refused(PendingReason::Unreachable)
+        );
+        assert!(
+            !a.cmd()
+                .args(["worker", "--json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    assert_eq!(original["version"], 1);
+}
