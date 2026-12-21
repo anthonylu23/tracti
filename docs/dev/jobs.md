@@ -249,8 +249,18 @@ Aggregate spool quotas and upload reservations remain open.
 `tracti_client::jobs_config` resolves config and state paths, reads the
 shared `JobClientSettings` table, opens the pinned remote and atomically
 saves credentials on Unix. Linux hosts deserialize the same strict table
-as part of their full settings validation. The desktop reads the client
-table alone. Only a missing file at credential open gives `NotFound`.
+as part of their full settings validation. The desktop and remote CLI
+read only the client table. Both trim the configured orchestrator URL
+and treat a blank value as absent. An explicit CLI URL takes precedence.
+
+Saves lock the trusted parent directory while removing abandoned private
+`.jobs-token-` temporary files with six alphanumeric suffix characters.
+Set mode 0600 on the open file, write, sync, rename, then sync the
+directory. An I/O failure before publication returns `Unavailable`.
+A directory sync failure returns `Internal` and says the credential is
+in place with uncertain durability.
+
+Only a missing file at credential open gives `NotFound`.
 Unsafe file metadata and malformed contents still fail separately.
 Callers never need to stat the credential to decide what to display.
 `tracti_model::jobs::text` holds the I/O-free streaming and single-line

@@ -303,20 +303,21 @@ pub fn run(
         };
     }
     if !matches!(action, Action::Agent { .. } | Action::Worker { .. }) {
-        let local = LocalJobs::load(root, &config)?;
-        if !matches!(action, Action::Run { .. })
-            && let Some(url) = local.client_settings().endpoint(remote)
-        {
-            let api = jobs_config::open_remote(&config, url, local.client_settings())?;
-            if !json {
-                eprintln!("tracti jobs: orchestrator {}", api.base_url());
+        if !matches!(action, Action::Run { .. }) {
+            let settings = jobs_config::load(&config)?;
+            if let Some(url) = settings.endpoint(remote) {
+                let api = jobs_config::open_remote(&config, url, &settings)?;
+                if !json {
+                    eprintln!("tracti jobs: orchestrator {}", api.base_url());
+                }
+                return client(None, &api, action, json, Some(&api));
             }
-            return client(&local, &api, action, json, Some(&api));
         }
+        let local = LocalJobs::load(root, &config)?;
         if !json || matches!(action, Action::Run { .. }) {
             eprintln!("tracti jobs: local orchestrator");
         }
-        return client(&local, &local.open()?, action, json, None);
+        return client(Some(&local), &local.open()?, action, json, None);
     }
     let worker = DockerWorker::new(root, config);
     match action {
@@ -703,7 +704,7 @@ fn confirm(api: &dyn JobsApi, a: AttemptId, force: bool) -> Result<Option<LossEv
 }
 
 fn client(
-    local: &LocalJobs,
+    local: Option<&LocalJobs>,
     api: &dyn JobsApi,
     action: &Action,
     json: bool,
@@ -738,7 +739,9 @@ fn client(
             let request = input.prepare(api, true, Some(&name), None)?;
             let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
-            let host = local.foreground()?;
+            let host = local
+                .context("foreground jobs require the local queue")?
+                .foreground()?;
             let j = api.submit(&request)?;
             eprintln!("tracti jobs: following job {}", j.id.0);
             return follow::run(api, j.id, json, &interrupted, host);

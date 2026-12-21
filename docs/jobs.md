@@ -470,7 +470,9 @@ tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
 
 This stores a mode 0600 file beside `jobs.toml`, keyed by scheme, host
 and port. Equivalent IPv6 spellings use one file. Omit the final dot
-from DNS names. Keep the directory private. The old shared `jobs.token` file
+from DNS names. Keep the directory private. If directory sync fails
+after replacement, the command reports that the new credential is in
+place. A crash could still undo that change. The old shared `jobs.token` file
 is ignored. Never paste a token into an argument. Set the default
 orchestrator in the client's `jobs.toml`.
 
@@ -485,8 +487,10 @@ tracti jobs submit -f job.yaml --node build --idempotency-key example-001
 tracti jobs list
 ```
 
-`--remote URL` overrides this setting. Without either setting the CLI
-opens the local queue. An unregistered URL fails before a request.
+`--remote URL` overrides this setting. Both clients treat a blank
+configured URL as unset. Remote commands read only the client table.
+Without a remote URL the CLI opens the local queue and validates host
+settings. An unregistered URL fails before a request.
 The client connects directly to loopback or to an address that local
 Tailscale reports for another device of the same owner. It checks the
 exact address it will dial. Human output names the orchestrator on

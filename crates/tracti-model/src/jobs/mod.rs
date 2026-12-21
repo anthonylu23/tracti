@@ -24,7 +24,13 @@ pub struct JobClientSettings {
 
 impl JobClientSettings {
     pub fn endpoint<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
-        selected.or(self.orchestrator.as_deref())
+        // An explicit invalid URL must fail, never fall back to another queue.
+        selected.or_else(|| {
+            self.orchestrator
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+        })
     }
 }
 

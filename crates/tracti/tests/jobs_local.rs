@@ -940,3 +940,51 @@ fn fetch_applies_the_total_limit_before_creating_the_destination() {
     f.call(&["fetch", "1", "--to", "limit"], 1);
     assert!(!f.path("code/limit").exists());
 }
+
+#[test]
+fn remote_selection_ignores_invalid_local_host_and_blank_config_stays_local() {
+    let f = Fixture::new(false);
+    let url = "http://127.0.0.1:1234";
+    f.write(
+        "jobs.toml",
+        &format!("[client]\norchestrator='  {url}  '\n[orchestrator]\ntick_ms=0"),
+    );
+    for args in [&["list"][..], &["list", "--remote", url]] {
+        let out = f.call(args, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no credential saved"),
+            "{out:?}"
+        );
+    }
+    let local = f.call(&["run", "--local", "-f", "image.yaml"], 1);
+    assert!(String::from_utf8_lossy(&local.stderr).contains("tick_ms"));
+    assert!(!f.path("state").exists());
+    f.write(
+        "jobs.toml",
+        "[client]\norchestrator='   '\n[orchestrator]\ncontroller_id='owner'",
+    );
+    assert_eq!(f.json(&["list"]), serde_json::json!([]));
+}
+
+#[test]
+fn credential_save_corrects_restrictive_umask() {
+    let f = Fixture::new(false);
+    let url = "http://127.0.0.1:1234";
+    let out = f
+        .env(Command::new("/bin/sh"))
+        .args([
+            "-c",
+            r#"umask 0777; printf "%064d" 0 | "$1" jobs remote add "$2""#,
+            "test",
+            CLI,
+            url,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let path = tracti_client::JobsClient::token_path(url, &f.path("jobs.toml")).unwrap();
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+}

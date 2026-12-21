@@ -681,6 +681,11 @@ try:
     call('remote', 'add', url, stdin=token + b'\n')
     credential = client / ('jobs-' + hashlib.sha256(url.encode()).hexdigest() + '.token')
     assert credential.stat().st_mode & 0o777 == 0o600
+    if scenario == 'fake':
+        (client / 'jobs.toml').write_text(f"[client]\norchestrator='  {url}  '\n[orchestrator]\ntick_ms=0\n")
+        assert not api('list')
+        assert not api('list', '--remote', url)
+        (client / 'jobs.toml').write_text(f"[client]\norchestrator='{url}'\n")
     assert url.encode() in call('list', trace=True).stderr
     # Even with a remote selected, foreground runs look up the local
     # queue. This client has no local controller and must never enqueue.
