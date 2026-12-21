@@ -288,7 +288,7 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
         .contains("tracti jobs key")
     );
     assert!(
-        String::from_utf8_lossy(&f.call(&["list", "--remote", "http://localhost"], 1).stderr)
+        String::from_utf8_lossy(&f.call(&["list", "--remote", "https://localhost"], 1).stderr)
             .contains("no credential saved for this endpoint")
     );
     f.write("code/data", "dirty\n");
@@ -1166,7 +1166,7 @@ fn fetch_applies_the_total_limit_before_creating_the_destination() {
 #[test]
 fn remote_selection_ignores_invalid_local_host_and_blank_config_stays_local() {
     let f = Fixture::new(false);
-    let url = "http://127.0.0.1:1234";
+    let url = "https://127.0.0.1:1234";
     f.write(
         "jobs.toml",
         &format!("[client]\norchestrator='  {url}  '\n[orchestrator]\ntick_ms=0"),
@@ -1193,12 +1193,12 @@ fn remote_selection_ignores_invalid_local_host_and_blank_config_stays_local() {
 #[test]
 fn credential_save_corrects_restrictive_umask() {
     let f = Fixture::new(false);
-    let url = "http://127.0.0.1:1234";
+    let url = "https://127.0.0.1:1234";
     let out = f
         .env(Command::new("/bin/sh"))
         .args([
             "-c",
-            r#"umask 0777; printf "%064d" 0 | "$1" jobs remote add "$2""#,
+            r#"umask 0777; printf "tj1.%064d.%064d" 0 0 | "$1" jobs remote add "$2""#,
             "test",
             CLI,
             url,

@@ -1260,8 +1260,8 @@ fn a_credential_is_saved_privately_and_never_kept_or_shown() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("jobs.toml");
     let save = |u: &str, t: &str| crate::backend::save_credential_at(&config, u, t);
-    let url = "http://127.0.0.1:7878";
-    let token = "fedcba9876543210".repeat(4);
+    let url = "https://127.0.0.1:7879";
+    let token = format!("tj1.{}.{}", "fedcba9876543210".repeat(4), "a".repeat(64));
 
     let (_d, mut s) = state();
     s.jobs.configure(Some(url.into()), "");
@@ -1269,14 +1269,14 @@ fn a_credential_is_saved_privately_and_never_kept_or_shown() {
     // Opens only once the credential exists, as the real opener does.
     let (cfg, api) = (config.clone(), sample.clone());
     s.jobs.use_link(Link::new(Box::new(move || {
-        if tracti_client::JobsClient::token_path("http://127.0.0.1:7878", &cfg)
+        if tracti_client::JobsClient::token_path("https://127.0.0.1:7879", &cfg)
             .unwrap()
             .exists()
         {
             Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
         } else {
             Err(Problem::NoCredential {
-                url: "http://127.0.0.1:7878".into(),
+                url: "https://127.0.0.1:7879".into(),
             })
         }
     })));

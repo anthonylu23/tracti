@@ -448,7 +448,7 @@ fn jobs_rows(s: &State, p: Paint) -> Vec<El> {
             text_input(&j.field, theme::BODY)
                 .key("jobs-orchestrator-input")
                 .label("Orchestrator")
-                .placeholder("http://host:7878", p.muted)
+                .placeholder("https://host:7879", p.muted)
                 .single_line()
                 .color(p.text)
                 .grow(1.0)

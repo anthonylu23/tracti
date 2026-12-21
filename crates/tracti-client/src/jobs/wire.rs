@@ -31,44 +31,51 @@ impl Write for Deadline {
         self.0.flush()
     }
 }
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
-
 pub(super) struct Peer {
     pub authority: String,
-    pub host: String,
     pub addr: SocketAddr,
-    pub tls: bool,
+    pub pin: [u8; 32],
 }
 impl Peer {
-    fn dial(&self, end: Instant) -> io::Result<Box<dyn Stream>> {
-        self.dial_with_roots(end, || {
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-        })
-    }
-
-    fn dial_with_roots(
+    fn dial(
         &self,
         end: Instant,
-        roots: impl FnOnce() -> rustls::RootCertStore,
-    ) -> io::Result<Box<dyn Stream>> {
+    ) -> ApiResult<rustls::StreamOwned<rustls::ClientConnection, Deadline>> {
+        let unreachable = |_: io::Error| {
+            ApiError::unavailable("jobs server unreachable or handshake interrupted")
+        };
+        let rejected = || {
+            ApiError::forbidden(format!(
+                "TLS authentication failed for https://{}. Verify the orchestrator before re-registering with `tracti jobs remote add https://{}`",
+                self.authority, self.authority
+            ))
+        };
         let socket = TcpStream::connect_timeout(
             &self.addr,
             CONNECT_TIMEOUT.min(end.saturating_duration_since(Instant::now())),
-        )?;
-        socket.set_nodelay(true)?;
-        let timed = Deadline(socket, end);
-        if !self.tls {
-            return Ok(Box::new(timed));
+        )
+        .map_err(unreachable)?;
+        socket.set_nodelay(true).map_err(unreachable)?;
+        let mut timed = Deadline(socket, end.min(Instant::now() + Duration::from_secs(5)));
+        let mut tls = rustls::ClientConnection::new(
+            pin::config(self.pin).map_err(|_| rejected())?,
+            pin::name(),
+        )
+        .map_err(|_| rejected())?;
+        // Never queue application data in a handshaking connection, even
+        // on an automatic replay. complete_io verifies CertificateVerify
+        // and Finished before this stream becomes available to HTTP.
+        while tls.is_handshaking() {
+            tls.complete_io(&mut timed).map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    rejected()
+                } else {
+                    unreachable(e)
+                }
+            })?;
         }
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots())
-            .with_no_client_auth();
-        let name =
-            rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
-        let tls = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
-            .map_err(io::Error::other)?;
-        Ok(Box::new(rustls::StreamOwned::new(tls, timed)))
+        timed.1 = end;
+        Ok(rustls::StreamOwned::new(tls, timed))
     }
 }
 
@@ -121,7 +128,7 @@ impl JobsClient {
         if path.bytes().any(|b| b <= 32 || b >= 127) {
             return Err(ApiError::invalid("invalid job path"));
         }
-        let mut socket = self.peer.dial(end).map_err(interrupted)?;
+        let mut socket = self.peer.dial(end)?;
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\nAuthorization: Bearer ",
@@ -357,94 +364,5 @@ mod tests {
             20
         );
         assert_eq!(limit(&Method::GET, routes::OUTPUT), 128 * 1024);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn tls_uses_the_pinned_socket_and_verifies_the_url_name_before_sending() {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        use std::{net::TcpListener, sync::Arc};
-        let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("openssl")
-            .current_dir(dir.path())
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-                "-days",
-                "1",
-                "-subj",
-                "/CN=queue.invalid",
-                "-addext",
-                "subjectAltName=DNS:queue.invalid",
-                "-addext",
-                "basicConstraints=critical,CA:FALSE",
-                "-out",
-                "cert.pem",
-                "-keyout",
-                "key.pem",
-            ])
-            .output()
-            .unwrap();
-        assert!(status.status.success());
-        let cert = CertificateDer::from_pem_file(dir.path().join("cert.pem")).unwrap();
-        let key = PrivateKeyDer::from_pem_file(dir.path().join("key.pem")).unwrap();
-        let server = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key)
-                .unwrap(),
-        );
-        for (name, trust, accepted) in [
-            ("queue.invalid", true, true),
-            ("other.invalid", true, false),
-            ("queue.invalid", false, false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let peer = Peer {
-                authority: format!("{name}:{}", addr.port()),
-                host: name.into(),
-                addr,
-                tls: true,
-            };
-            let cfg = server.clone();
-            let end = Instant::now() + Duration::from_secs(5);
-            let reader = std::thread::spawn(move || {
-                let socket = listener.accept().unwrap().0;
-                let conn = rustls::ServerConnection::new(cfg).unwrap();
-                let mut tls = rustls::StreamOwned::new(conn, Deadline(socket, end));
-                let mut data = [0; 12];
-                if accepted {
-                    tls.read_exact(&mut data).unwrap();
-                    assert_eq!(&data, b"Bearer dummy");
-                } else {
-                    assert!(tls.read(&mut data).is_err());
-                }
-            });
-            let mut stream = if trust {
-                peer.dial_with_roots(end, || {
-                    let mut roots = rustls::RootCertStore::empty();
-                    roots.add(cert.clone()).unwrap();
-                    roots
-                })
-            } else {
-                peer.dial(end)
-            }
-            .unwrap();
-            assert_eq!(
-                stream
-                    .write_all(b"Bearer dummy")
-                    .and_then(|_| stream.flush())
-                    .is_ok(),
-                accepted
-            );
-            drop(stream);
-            reader.join().unwrap();
-        }
     }
 }

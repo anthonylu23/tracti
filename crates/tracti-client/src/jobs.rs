@@ -1,4 +1,5 @@
 //! A jobs client never falls back to another queue or follows a redirect.
+mod pin;
 mod wire;
 use super::{CONNECT_TIMEOUT, JobToken, encode_segment, normalize_base};
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,7 +19,7 @@ pub struct JobsClient {
 }
 
 fn endpoint(url: &str) -> ApiResult<(String, String, u16)> {
-    let invalid = || ApiError::invalid("invalid orchestrator URL, expected http://host:port");
+    let invalid = || ApiError::invalid("invalid orchestrator URL, expected https://host:port");
     let base = normalize_base(url).map_err(|_| invalid())?;
     let uri = base.parse::<Uri>().map_err(|_| invalid())?;
     let authority = uri.authority().ok_or_else(invalid)?;
@@ -63,11 +64,27 @@ fn endpoint(url: &str) -> ApiResult<(String, String, u16)> {
     } else {
         host.clone()
     };
-    Ok((
-        format!("{}://{name}:{port}", uri.scheme_str().unwrap()),
-        host,
-        port,
-    ))
+    if !tls {
+        return Err(ApiError::invalid(format!(
+            "jobs endpoint {base} requires HTTPS. Confirm the jobs port and register with `tracti jobs remote add https://{name}:7879`"
+        )));
+    }
+    Ok((format!("https://{name}:{port}"), host, port))
+}
+
+pub(crate) fn registration_error(url: &str, mut error: ApiError) -> ApiError {
+    // Only quote a validated authority, never the unparsed input or the credential.
+    if let Ok((base, _, _)) = endpoint(url) {
+        error.message = format!(
+            "{} ({base}). Register with `tracti jobs remote add {base}`",
+            error.message
+        );
+    }
+    error
+}
+
+pub(crate) fn registration(url: &str, path: &Path) -> ApiResult<crate::token::Registration> {
+    crate::token::Registration::read(path).map_err(|e| registration_error(url, e))
 }
 
 fn checked_ip(host: &str, allow: bool, program: Option<&Path>) -> ApiResult<IpAddr> {
@@ -141,25 +158,17 @@ impl JobsClient {
         program: Option<&Path>,
     ) -> ApiResult<Self> {
         let (base, host, port) = endpoint(url)?;
-        let token = JobToken::read(&Self::token_path(url, config)?).map_err(|e| {
-            if e.kind == ApiErrorKind::NotFound {
-                ApiError::not_found(format!(
-                    "no credential saved for this endpoint {base}. Register it with `tracti jobs remote add {base}`"
-                ))
-            } else {
-                e
-            }
-        })?;
+        let crate::token::Registration { token, pin } =
+            registration(&base, &Self::token_path(url, config)?)?;
         let allowed = allow
             .iter()
             .any(|u| endpoint(u).is_ok_and(|(b, _, _)| b == base));
         let addr = SocketAddr::new(checked_ip(&host, allowed, program)?, port);
-        let (scheme, authority) = base.split_once("://").unwrap();
+        let (_, authority) = base.split_once("://").unwrap();
         let peer = wire::Peer {
             authority: authority.to_owned(),
-            host,
             addr,
-            tls: scheme == "https",
+            pin,
         };
         Ok(Self { base, peer, token })
     }
@@ -414,11 +423,14 @@ mod tests {
     fn explicit_exception_and_endpoint_credentials() {
         let cfg = Path::new("jobs.toml");
         let token = |u| JobsClient::token_path(u, cfg).unwrap();
-        assert_eq!(token("http://PEER"), token("http://peer:80"));
-        assert_eq!(token("http://[::1]"), token("http://[0:0:0:0:0:0:0:1]:80"));
-        assert!(endpoint("http://peer.:80").is_err());
-        for url in ["https://peer", "http://peer:81", "http://another"] {
-            assert_ne!(token("http://peer"), token(url));
+        assert_eq!(token("https://PEER"), token("https://peer:443"));
+        assert_eq!(
+            token("https://[::1]"),
+            token("https://[0:0:0:0:0:0:0:1]:443")
+        );
+        assert!(endpoint("https://peer.:443").is_err());
+        for url in ["https://peer:80", "https://peer:81", "https://another"] {
+            assert_ne!(token("https://peer"), token(url));
         }
         assert!(checked_ip("192.0.2.1", false, None).is_err());
         assert_eq!(
@@ -435,20 +447,20 @@ mod tests {
 fn client_settings_distinguish_missing_credentials_and_refuse_unsafe_files() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("jobs.toml");
-    let url = "http://127.0.0.1:7878";
-    std::fs::write(&config,format!("[client]\norchestrator='{url}'\nallow_unverified=['http://other:1234']\n[worker]\nenabled=false\n")).unwrap();
+    let url = "https://127.0.0.1:7878";
+    std::fs::write(&config,format!("[client]\norchestrator='{url}'\nallow_unverified=['https://other:1234']\n[worker]\nenabled=false\n")).unwrap();
     let settings = crate::jobs_config::load(&config).unwrap();
     assert_eq!(settings.orchestrator.as_deref(), Some(url));
     assert_eq!(settings.endpoint(None), Some(url));
     assert_eq!(
-        settings.endpoint(Some("http://explicit")),
-        Some("http://explicit")
+        settings.endpoint(Some("https://explicit")),
+        Some("https://explicit")
     );
-    assert_eq!(settings.allow_unverified, ["http://other:1234"]);
+    assert_eq!(settings.allow_unverified, ["https://other:1234"]);
     assert!(
         matches!(crate::jobs_config::open_remote(&config,url,&settings),Err(e) if e.kind==ApiErrorKind::NotFound)
     );
-    let token = "a".repeat(64);
+    let token = crate::token::synthetic("a");
     crate::jobs_config::save_remote(&config, url, token.as_bytes()).unwrap();
     assert!(crate::jobs_config::save_remote(&config, url, b"short".as_slice()).is_err());
     assert!(crate::jobs_config::open_remote(&config, url, &settings).is_ok());
@@ -469,11 +481,7 @@ fn client_settings_distinguish_missing_credentials_and_refuse_unsafe_files() {
 fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("jobs.toml");
-    crate::jobs_config::save_remote(&config, &url, "a".repeat(64).as_bytes()).unwrap();
-    let client = JobsClient::new(&url, &config).unwrap();
+    let (client, config) = transport_tests::fixture(&listener);
     let server = std::thread::spawn(move || {
         for (bytes, total, next) in [
             ("", 2, u64::MAX),
@@ -481,8 +489,8 @@ fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
             ("", 1, 2),
             ("Yw==", 2, 3),
         ] {
-            let (mut stream, _) = listener.accept().unwrap();
-            for line in BufReader::new(&stream).lines() {
+            let mut stream = transport_tests::accept(&listener, &config);
+            for line in BufReader::new(&mut stream).lines() {
                 if line.unwrap().is_empty() {
                     break;
                 }
@@ -517,11 +525,7 @@ fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
 fn client_rejects_bad_output_chunks() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("jobs.toml");
-    crate::jobs_config::save_remote(&config, &url, "a".repeat(64).as_bytes()).unwrap();
-    let client = JobsClient::new(&url, &config).unwrap();
+    let (client, config) = transport_tests::fixture(&listener);
     let server = std::thread::spawn(move || {
         for (bytes, next, eof) in [
             ("YQ==", 3, true),
@@ -531,8 +535,8 @@ fn client_rejects_bad_output_chunks() {
             ("YQ==", 0, true),
             ("", 2, true),
         ] {
-            let (mut s, _) = listener.accept().unwrap();
-            for line in BufReader::new(&s).lines() {
+            let mut s = transport_tests::accept(&listener, &config);
+            for line in BufReader::new(&mut s).lines() {
                 if line.unwrap().is_empty() {
                     break;
                 }
@@ -559,3 +563,37 @@ fn client_rejects_bad_output_chunks() {
     server.join().unwrap();
     assert_eq!(results, [true, false, false, false, false, true]);
 }
+
+#[test]
+fn rejects_downgrade_and_legacy_credentials_before_dial() {
+    use crate::jobs_config::{credential_saved, save_remote};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("jobs.toml");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("https://{addr}");
+    let http = format!("http://{addr}");
+    let old = "b".repeat(64);
+    let file = JobsClient::token_path(&url, &cfg).unwrap();
+    std::fs::write(&file, &old).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for bad in [&url, &http] {
+        let e = JobsClient::configured(bad, &cfg, std::slice::from_ref(bad), None)
+            .err()
+            .expect("refuse insecure jobs endpoint");
+        assert!(e.message.contains(bad) && e.message.contains("tracti jobs remote add https://"));
+        assert!(!e.message.contains(&old));
+        assert!(credential_saved(&cfg, bad).is_err());
+        assert!(save_remote(&cfg, bad, old.as_bytes()).is_err());
+    }
+    assert!(save_remote(&cfg, &http, format!("tj1.{old}.{old}").as_bytes()).is_err());
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(test)]
+mod transport_tests;

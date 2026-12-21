@@ -63,7 +63,7 @@ pub fn load(config: &Path) -> ApiResult<JobClientSettings> {
 #[cfg(unix)]
 pub fn credential_saved(config: &Path, url: &str) -> ApiResult<bool> {
     let path = crate::JobsClient::token_path(url, config)?;
-    match crate::JobToken::read(&path) {
+    match crate::jobs::registration(url, &path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind == tracti_model::ApiErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -106,7 +106,8 @@ fn save_with_sync(
         os::unix::fs::{DirBuilderExt, PermissionsExt},
     };
     let dest = crate::JobsClient::token_path(url, config)?;
-    let token = crate::JobToken::from_reader(input)?;
+    let line = crate::token::Registration::parse(input)
+        .map_err(|e| crate::jobs::registration_error(url, e))?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -127,7 +128,7 @@ fn save_with_sync(
             .tempfile_in(parent)?;
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        writeln!(file, "{}", token.expose())?;
+        writeln!(file, "tj1.{}.{}", line.token.expose(), line.pin_hex())?;
         sync(file.as_file())?;
         file.persist(&dest)?;
         Ok(directory)
@@ -142,7 +143,8 @@ fn save_with_sync(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    const URL: &str = "http://127.0.0.1:1234";
+    use crate::token::{Registration, synthetic};
+    const URL: &str = "https://127.0.0.1:1234";
 
     #[test]
     fn unrelated_private_config_matching_old_temp_pattern_survives() {
@@ -152,7 +154,7 @@ mod tests {
         let other = dir.path().join(".jobs-token-aB12cD");
         fs::write(&other, b"[client]\n").unwrap();
         fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
-        save_remote(&config, URL, "b".repeat(64).as_bytes()).unwrap();
+        save_remote(&config, URL, synthetic("b").as_bytes()).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"[client]\n");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
@@ -167,12 +169,15 @@ mod tests {
                 let (start, config) = (&start, &config);
                 scope.spawn(move || {
                     start.wait();
-                    save_remote(config, URL, ch.repeat(64).as_bytes()).unwrap();
+                    save_remote(config, URL, synthetic(ch).as_bytes()).unwrap();
                     let path = crate::JobsClient::token_path(URL, config).unwrap();
                     let bytes = fs::read(path).unwrap();
-                    assert_eq!(bytes.len(), 65);
-                    assert_eq!(bytes[64], b'\n');
-                    assert!(bytes[..64].iter().all(|b| *b == bytes[0]));
+                    assert_eq!(bytes.len(), 134);
+                    assert_eq!(bytes[133], b'\n');
+                    assert!(
+                        bytes[4..68].iter().all(|b| *b == bytes[4])
+                            && Registration::parse(bytes.as_slice()).is_ok()
+                    );
                 });
             }
         });
@@ -183,8 +188,8 @@ mod tests {
     fn file_sync_failure_keeps_old_credential_and_removes_temp() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("jobs.toml");
-        save_remote(&config, URL, "a".repeat(64).as_bytes()).unwrap();
-        let err = save_with_sync(&config, URL, "b".repeat(64).as_bytes(), |file| {
+        save_remote(&config, URL, synthetic("a").as_bytes()).unwrap();
+        let err = save_with_sync(&config, URL, synthetic("b").as_bytes(), |file| {
             if file.metadata()?.is_file() {
                 return Err(std::io::Error::other("injected"));
             }
@@ -193,7 +198,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, tracti_model::ApiErrorKind::Unavailable);
         let path = crate::JobsClient::token_path(URL, &config).unwrap();
-        assert!(crate::JobToken::read(&path).unwrap().expose() == "a".repeat(64));
+        assert!(Registration::read(&path).unwrap().token.expose() == "a".repeat(64));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -201,9 +206,9 @@ mod tests {
     fn directory_sync_failure_reports_published_credential() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("jobs.toml");
-        save_remote(&config, URL, "a".repeat(64).as_bytes()).unwrap();
+        save_remote(&config, URL, synthetic("a").as_bytes()).unwrap();
         let token = "b".repeat(64);
-        let err = save_with_sync(&config, URL, token.as_bytes(), |file| {
+        let err = save_with_sync(&config, URL, synthetic("b").as_bytes(), |file| {
             if file.metadata()?.is_dir() {
                 return Err(std::io::Error::other("injected"));
             }
@@ -211,7 +216,7 @@ mod tests {
         })
         .unwrap_err();
         let path = crate::JobsClient::token_path(URL, &config).unwrap();
-        assert!(crate::JobToken::read(&path).unwrap().expose() == token);
+        assert!(Registration::read(&path).unwrap().token.expose() == token);
         assert_eq!(err.kind, tracti_model::ApiErrorKind::Internal);
         assert!(err.message.contains("in place"));
     }
@@ -228,7 +233,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(!invalid.message.contains("stdin"));
-        save_remote(&config, url, "a".repeat(64).as_bytes()).unwrap();
+        save_remote(&config, url, synthetic("a").as_bytes()).unwrap();
         assert!(credential_saved(&config, "https://unresolvable.invalid").unwrap());
         assert!(!credential_saved(&config, "https://unresolvable.invalid:444").unwrap());
         let path = crate::JobsClient::token_path(url, &config).unwrap();

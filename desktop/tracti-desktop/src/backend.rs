@@ -277,8 +277,8 @@ mod tests {
         // command that saves one, for the URL as typed.
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("jobs.toml");
-        match open_jobs_at("http://127.0.0.1:7878", &config) {
-            Err(Problem::NoCredential { url }) => assert_eq!(url, "http://127.0.0.1:7878"),
+        match open_jobs_at("https://127.0.0.1:7879", &config) {
+            Err(Problem::NoCredential { url }) => assert_eq!(url, "https://127.0.0.1:7879"),
             Err(other) => panic!("{other:?}"),
             Ok(_) => panic!("opened without a credential"),
         }
@@ -295,8 +295,8 @@ mod tests {
         use tracti_view::jobs::Problem;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sub").join("jobs.toml");
-        let url = "http://127.0.0.1:7878";
-        let token = "0123456789abcdef".repeat(4);
+        let url = "https://127.0.0.1:7879";
+        let token = format!("tj1.{}.{}", "0123456789abcdef".repeat(4), "a".repeat(64));
         // Refused by the library's validation: nothing written, and the
         // error (escaped) does not repeat what was typed.
         for bad in ["short", "\u{202e}secret", &token.to_uppercase()] {
