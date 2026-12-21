@@ -603,8 +603,11 @@ fn plain_serve(f: &Fixture, delay_ms: u64, hold_scan: Option<fs::File>) {
     use rustix::process::{Pid, Signal, kill_process};
     use std::time::Instant;
 
+    let home = tempfile::tempdir().unwrap();
     let mut child = f
         .env(Command::new(CLI))
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", f.path(".claude"))
         .args([
             "serve",
             "--listen",
@@ -712,9 +715,10 @@ fn shutdown_during_scan(enabled: bool) {
     }
     symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
-    // The server's first account discovery reads this synthetic profile
-    // under the engine lock. A pipe keeps it there without a test hook.
-    let path = f.path(".claude.json");
+    // Block account discovery under the engine lock without populating
+    // the server's temporary HOME. Only the synthetic config has a pipe.
+    fs::create_dir(f.path(".claude")).unwrap();
+    let path = f.path(".claude/.credentials.json");
     mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
     let gate = fs::File::options()
         .read(true)
@@ -853,8 +857,11 @@ fn serve_case(case: &str) {
         "disabled" => f.write("jobs.toml", "[orchestrator]\nenabled=false"),
         _ => (),
     }
+    let home = tempfile::tempdir().unwrap();
     let mut child = f
         .env(Command::new(CLI))
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", f.path(".claude"))
         .args([
             "serve",
             "--listen",
