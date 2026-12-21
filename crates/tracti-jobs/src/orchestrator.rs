@@ -45,6 +45,8 @@ pub struct Queue {
     clock: Clock,
     next_request: AtomicU64,
     tick_guard: Mutex<bool>,
+    serving: bool,
+    waiting: Mutex<BTreeMap<String, usize>>,
     scheduler: File,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) directory: std::path::PathBuf,
@@ -139,6 +141,8 @@ impl Orchestrator {
             remote: Default::default(),
             clock,
             tick_guard: Mutex::new(false),
+            serving: false,
+            waiting: Mutex::default(),
             scheduler,
             shutdown: Arc::default(),
             directory: directory.canonicalize().map_err(ApiError::internal)?,
@@ -146,6 +150,15 @@ impl Orchestrator {
             local: None,
             next_request: AtomicU64::new(u64::from(generation) << 32),
         })))
+    }
+
+    /// HTTP handles leave durable worker actions for the scheduler.
+    /// CLI handles can still perform them without a scheduler.
+    pub fn serving(mut self) -> Self {
+        let q = Arc::get_mut(&mut self.0).unwrap();
+        q.serving = true;
+        q.store.1 = true;
+        self
     }
 
     /// Enable collection after the terminal observation has been retained
@@ -314,6 +327,7 @@ impl Orchestrator {
         let nodes = self.store.read(|db| db.nodes())?;
         Ok(self
             .for_nodes(nodes, |node| {
+                let _slot = self.worker_slot(&node.ssh)?;
                 let sample = self.inspect_node(&node)?;
                 Ok((node.name, sample))
             })?
@@ -411,7 +425,9 @@ impl Orchestrator {
                     .iter_mut()
                     .filter(|r| r.active().is_some_and(|a| a.node == node.name))
                 {
-                    if record.job.state == JobState::CancelRequested {
+                    if record.job.state == JobState::CancelRequested
+                        || db.resolving(record.job.id)?.is_some()
+                    {
                         continue;
                     }
                     let observation = sample.usable().and_then(|inv| {
@@ -516,17 +532,41 @@ impl Orchestrator {
     }
 
     fn retry_stops(&self, node: Option<&JobNode>) -> ApiResult<()> {
-        for record in self.store.read(|db| db.records())? {
+        let tasks = self.store.read(|db| {
+            let nodes = db.nodes()?;
+            let mut tasks = Vec::new();
+            for record in db.records()? {
+                let Some(a) = record.active() else { continue };
+                let resolve = db.resolving(a.id.job)? == Some(a.id);
+                if !resolve && record.job.state != JobState::CancelRequested {
+                    continue;
+                }
+                let Some(route) = nodes
+                    .iter()
+                    .find(|n| n.worker_id == a.worker_id && n.name == a.node)
+                else {
+                    continue;
+                };
+                if node.is_some_and(|n| n.generation != route.generation) {
+                    continue;
+                }
+                tasks.push((record, node.unwrap_or(route).clone(), resolve));
+            }
+            Ok(tasks)
+        })?;
+        for (record, route, resolve) in tasks {
             if self.stopping() {
                 break;
             }
-            if record.job.state == JobState::CancelRequested
-                && node.is_none_or(|n| record.active().is_some_and(|a| a.worker_id == n.worker_id))
-            {
-                if node.is_some_and(|n| !self.current(n)) {
-                    break;
+            if resolve {
+                let attempt = record.active().unwrap();
+                // A missing acknowledgement leaves the same intent durable.
+                if let Ok(exit) = self.fence(&route, attempt, record.job.resolved.spec.grace_period)
+                {
+                    self.finish_resolution(attempt.id, &route, false, exit)?;
                 }
-                self.stop(record)?;
+            } else {
+                self.stop(record, &route)?;
             }
         }
         Ok(())
@@ -656,13 +696,15 @@ impl Orchestrator {
         Ok(())
     }
 
-    fn stop(&self, record: Record) -> ApiResult<Job> {
+    fn stop(&self, record: Record, route: &JobNode) -> ApiResult<Job> {
         let attempt = record
             .active()
             .ok_or_else(|| ApiError::internal("missing cancel attempt"))?;
-        let route = self.enrolled(&attempt.node, &attempt.worker_id)?;
+        if !self.current(route) {
+            return Err(ApiError::unavailable("obsolete stop enrollment"));
+        }
         let response = self.call(
-            &route,
+            route,
             AgentCommand::Stop {
                 attempt: attempt.id,
                 digest: attempt.digest.clone(),
@@ -671,7 +713,13 @@ impl Orchestrator {
         );
         let now = (self.clock)();
         self.store.tx(|db| {
+            if !db.current(route)? {
+                return Err(ApiError::unavailable("obsolete stop reply").into());
+            }
             let mut current = db.get(record.job.id)?;
+            if db.resolving(record.job.id)?.is_some() {
+                return Ok(current.job);
+            }
             if current.job.state != JobState::CancelRequested
                 || current.active().map(|a| a.id) != Some(attempt.id)
             {
@@ -735,6 +783,7 @@ impl Orchestrator {
         let snapshot = self.store.read(|db| db.get(id.job))?;
         let attempt = current_uncertain(&snapshot, id)?;
         let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
+        let _slot = self.worker_slot(&node.ssh)?;
         let exit = if force {
             // Only a transport report of unreachability counts. A lost
             // reply, invalid frame, unknown route or refusal proves nothing.
@@ -753,11 +802,21 @@ impl Orchestrator {
         } else {
             self.fence(&node, attempt, snapshot.job.resolved.spec.grace_period)?
         };
+        self.finish_resolution(id, &node, force, exit)
+    }
+
+    fn finish_resolution(
+        &self,
+        id: AttemptId,
+        node: &JobNode,
+        force: bool,
+        exit: Option<ExitStatus>,
+    ) -> ApiResult<Job> {
         let now = (self.clock)();
         self.store.tx(|db| {
             let mut record = db.get(id.job)?;
             current_uncertain(&record, id)?;
-            if !db.current(&node)? {
+            if !db.current(node)? {
                 return Err(ApiError::unavailable("enrollment changed").into());
             }
             if force {
@@ -962,6 +1021,7 @@ fn observe(
 
 impl Orchestrator {
     fn list_nodes(&self, probe: bool) -> ApiResult<Vec<JobNode>> {
+        self.evict_retired();
         let nodes = self.store.read(|db| {
             let records = db.records()?;
             Ok(db
@@ -972,6 +1032,7 @@ impl Orchestrator {
         })?;
         if probe && self.local.is_some() {
             return self.for_nodes(nodes, |mut node| {
+                let _slot = self.worker_slot(&node.ssh)?;
                 self.probe(&mut node)?;
                 Ok(node)
             });
@@ -1002,6 +1063,9 @@ impl JobsApi for Orchestrator {
         self.output(attempt, query)
     }
     fn remove(&self, id: JobId) -> ApiResult<()> {
+        if self.serving {
+            return self.changed(self.store.tx(|db| db.request_removal(id)));
+        }
         self.collect_job(id)?;
         self.changed(self.store.tx(|db| db.remove(id)))
     }
@@ -1119,15 +1183,18 @@ impl JobsApi for Orchestrator {
 
     fn cancel(&self, id: JobId) -> ApiResult<Job> {
         let now = (self.clock)();
-        let record = self.store.tx(|db| {
+        let (record, changed) = self.store.tx(|db| {
             let mut record = db.get(id)?;
+            if db.resolving(id)?.is_some() {
+                return Err(ApiError::invalid("loss resolution pending").into());
+            }
             match record.job.state {
                 JobState::Queued => {
                     record.job.state = job_transition(record.job.state, JobState::Cancelled)?;
                     record.job.pending = None;
                 }
                 state if terminal(state) || state == JobState::CancelRequested => {
-                    return Ok(record);
+                    return Ok((record, false));
                 }
                 JobState::Uncertain => {
                     record.job.state =
@@ -1136,16 +1203,31 @@ impl JobsApi for Orchestrator {
                 _ => record.change(JobState::CancelRequested, AttemptState::CancelRequested)?,
             }
             db.save(&record, now, None)?;
-            Ok(record)
+            Ok((record, true))
         })?;
-        self.changed(if record.job.state == JobState::CancelRequested {
-            self.stop(record)
-        } else {
-            Ok(record.job)
-        })
+        if !changed {
+            return Ok(record.job);
+        }
+        self.changed(
+            if !self.serving && record.job.state == JobState::CancelRequested {
+                let a = record.active().unwrap();
+                let route = self.enrolled(&a.node, &a.worker_id)?;
+                self.stop(record, &route)
+            } else {
+                Ok(record.job)
+            },
+        )
     }
 
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
+        if self.serving {
+            return self.changed(self.store.tx(|db| {
+                let record = db.get(attempt.job)?;
+                current_uncertain(&record, attempt)?;
+                db.request_resolution(attempt)?;
+                Ok(record.job)
+            }));
+        }
         self.changed(self.resolve_attempt(attempt, false))
     }
 
@@ -1164,6 +1246,7 @@ impl JobsApi for Orchestrator {
             .find(|a| a.id.number == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
         let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
+        let _slot = self.worker_slot(&node.ssh)?;
         match self.call(
             &node,
             AgentCommand::Logs {
@@ -1229,6 +1312,7 @@ impl JobsApi for Orchestrator {
                 ));
             }
         }
+        let _slot = self.worker_slot(&input.ssh)?;
         let worker = self
             .connection(name, &input.ssh, None)
             .ok_or_else(|| ApiError::unavailable("worker unavailable"))?;
@@ -1294,7 +1378,9 @@ impl JobsApi for Orchestrator {
     }
 
     fn remove_node(&self, name: &str) -> ApiResult<()> {
-        self.changed(self.store.tx(|db| db.remove_node(name)))
+        self.changed(self.store.tx(|db| db.remove_node(name)))?;
+        self.evict_retired();
+        Ok(())
     }
     fn drain(&self, name: &str) -> ApiResult<JobNode> {
         self.changed(self.set_drain(name, true))

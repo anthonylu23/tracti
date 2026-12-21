@@ -20,6 +20,7 @@ impl Orchestrator {
                 .find(|n| n.worker_id == a.worker_id)
                 .ok_or_else(|| ApiError::unavailable("worker is no longer enrolled").into())
         })?;
+        let _slot = self.worker_slot(&node.ssh)?;
         self.call(&node, command)
             .map_err(|_| ApiError::unavailable("worker request failed"))
     }
@@ -79,7 +80,7 @@ impl Orchestrator {
                 .last()
                 .and_then(|a| nodes.into_iter().find(|n| n.worker_id == a.worker_id));
             if let Some(n) = expected
-                && !db.current(n)?
+                && (!db.current(n)? || node.as_ref().is_none_or(|r| r.generation != n.generation))
             {
                 return Err(ApiError::unavailable("collection enrollment changed").into());
             }
@@ -122,7 +123,11 @@ impl Orchestrator {
             {
                 return Err(ApiError::unavailable("obsolete collection reply").into());
             }
-            db.set_collection(id, result)
+            db.set_collection(id, result)?;
+            if result == Collection::Collected && db.removing(id)? {
+                db.remove(id)?;
+            }
+            Ok(())
         })?;
         if result != Collection::Collected {
             return Err(ApiError::unavailable(

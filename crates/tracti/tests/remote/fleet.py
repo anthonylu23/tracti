@@ -132,6 +132,12 @@ def until(job, allowed):
         time.sleep(.05)
 
 
+def remove(job):
+    assert api('rm',job) is None
+    while any(str(j['id']) == job for j in api('list')):
+        time.sleep(.05)
+
+
 def marker(file):
     while not file.exists():
         assert serving.poll() is None
@@ -338,12 +344,12 @@ def lifecycle():
         assert not (code / 'corrupt/result').exists()
         (one / 'corrupt').unlink()
         (state / 'fault').unlink()
-    assert api('rm', '1') is None
+    remove('1')
     api('submit', '-f', 'sleep.yaml')
     until(2, ['running'])
-    assert api('cancel', '2')['state'] == 'cancelled'
+    assert api('cancel', '2')['state'] == 'cancel_requested'
     call('wait', '2', status=130)
-    api('rm', '2')
+    remove('2')
     assert api('drain', 'main')['draining']
     job = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner')
     if not real:
@@ -384,12 +390,16 @@ def faults():
         (one / 'failure').unlink()
         call('resolve-lost', job + '.1', '--force', '--yes', status=1)
         if fault == 'garbage':
-            assert api('resolve-lost', job + '.1', '--yes')['state'] == 'manually_lost'
+            assert api('resolve-lost', job + '.1', '--yes')['state'] == 'uncertain'
+            assert api('show',job)['resolution_requested']['number']==1
         (one / 'hold').unlink()
-        if fault != 'garbage':
+        if fault == 'garbage':
+            call('wait',job,status=126)
+        else:
             assert len(until(job, ['running'])['attempts']) == 1
-            assert api('cancel', job)['state'] == 'cancelled'
-        api('rm', job)
+            assert api('cancel', job)['state'] == 'cancel_requested'
+            call('wait',job,status=130)
+        remove(job)
     starts = (state / 'starts').read_text().splitlines()
     assert starts == [f'{job:056x}00000001' for job in range(1, 4)], starts
     (two / 'hold').unlink()
@@ -414,8 +424,9 @@ def prewrite():
     key.chmod(0o600)
     attempts = until(job, ['running'])['attempts']
     assert [(a['id']['number'], a['state']) for a in attempts] == [(1, 'not_sent'), (2, 'running')]
-    assert api('cancel', job)['state'] == 'cancelled'
-    api('rm', job)
+    assert api('cancel', job)['state'] == 'cancel_requested'
+    call('wait',job,status=130)
+    remove(job)
     starts = (state / 'starts').read_text().splitlines()
     calls = [json.loads(line) for line in (state / 'calls').read_text().splitlines()]
     expected = f'{int(job):056x}00000002'
@@ -433,7 +444,7 @@ def waiting(op, count=1):
 def healthy():
     job = str(api('submit','-f','sleep.yaml','--node','other')['id'])
     assert len(until(job,['running'])['attempts']) == 1
-    assert api('cancel',job)['state'] == 'cancelled'
+    assert api('cancel',job)['state'] == 'cancel_requested'
     call('wait',job,status=130)
 
 
@@ -443,25 +454,40 @@ def stalls():
     until(job,['running'])
     (one / 'stall-stop').touch()
     (one / 'stall-collect').touch()
-    cancel = subprocess.Popen([exe,'jobs','cancel',job,'--json'],env=environment(client),
-                              cwd=code,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    try:
-        # Both the foreground call and the scheduler retry must be pending.
-        waiting('stop',2)
-        assert api('show',job)['job']['state'] == 'cancel_requested'
-        healthy()
-        assert cancel.poll() is None
-        (one / 'stall-stop').unlink()
-        out, _ = cancel.communicate()
-        assert cancel.returncode == 0 and json.loads(out)['state'] == 'cancelled'
-    finally:
-        (one / 'stall-stop').unlink(missing_ok=True)
-        if cancel.poll() is None:
-            cancel.terminate()
-            cancel.wait()
+    # Two stalled manifests occupy the per-destination budget. Saturating
+    # it must leave admission on a different node and queue control live.
+    def manifest():
+        conn=http.client.HTTPConnection('127.0.0.1',port)
+        conn.request('GET',f'/v1/jobs/{job}/attempts/1/outputs',headers={'Authorization':'Bearer '+token.decode()})
+        reply=conn.getresponse()
+        reply.read()
+        conn.close()
+        return reply.status
+    (one/'stall-output_manifest').touch()
+    readers=[threading.Thread(target=manifest,daemon=True) for _ in range(2)]
+    for r in readers:
+        r.start()
+    waiting('output_manifest',2)
+    assert manifest()==503
+    assert api('list') and api('nodes')
+    assert api('cancel',job)['state']=='cancel_requested'
+    waiting('stop')
+    before=api('show',job)
+    for _ in range(3):
+        assert api('cancel',job)['state']=='cancel_requested'
+    assert api('show',job)==before
+    healthy()
+    assert (one/'requests').read_text().count(' stop ')==1
+    (one/'stall-output_manifest').unlink()
+    for r in readers:
+        r.join()
+    (one/'stall-stop').unlink()
+    call('wait',job,status=130)
+    api('rm',job)
     waiting('collect')
     healthy()
     assert api('show',job)['collection'] == 'retained'
+    assert api('show',job)['removal_requested']
     (one / 'stall-collect').unlink()
     (one / 'stall-put_artifact').touch()
     j = str(api('submit','-f','job.yaml')['id'])
@@ -536,7 +562,7 @@ def deadline():
     api('nodes','add','main','--ssh','user@one')
     while api('show',job)['attempts'][0]['fence_pending']:
         time.sleep(.05)
-    api('rm',job)
+    remove(job)
 
 
 def locked_defaults():

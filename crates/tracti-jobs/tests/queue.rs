@@ -386,3 +386,89 @@ fn bounded_device_list_and_large_spec_fit_the_launch_frame() {
     assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
     assert_eq!(w.starts(), 1);
 }
+
+#[test]
+fn serving_intents_survive_reopen_and_keep_reservations() {
+    let (dir, w, q) = setup();
+    let q = q.serving();
+    let a = q.submit(&request("a")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.cancel(a).unwrap().state, JobState::CancelRequested);
+    let original = q.get(a).unwrap();
+    q.cancel(a).unwrap();
+    assert_eq!(q.get(a).unwrap(), original);
+    drop(q);
+    let q = open(&dir, w.clone(), settings()).with_retention(3600);
+    q.tick().unwrap();
+    assert_eq!(q.get(a).unwrap().job.state, JobState::Cancelled);
+    w.next_launch(LaunchFault::LoseAfter);
+    let b = q.submit(&request("b")).unwrap().id;
+    q.tick().unwrap();
+    drop(q);
+    let client = open(&dir, w.clone(), settings()).serving();
+    client.remove(a).unwrap();
+    assert!(client.get(a).unwrap().removal_requested);
+    assert_eq!(
+        client.resolve_lost(attempt(b)).unwrap().state,
+        JobState::Uncertain
+    );
+    assert_eq!(
+        client.get(b).unwrap().resolution_requested,
+        Some(attempt(b))
+    );
+    assert!(client.remove_node("node").is_err());
+    drop(client);
+    let q = open(&dir, w, settings()).with_retention(3600);
+    q.tick().unwrap();
+    assert_eq!(q.get(a).unwrap_err().kind, ApiErrorKind::NotFound);
+    assert_eq!(q.get(b).unwrap().job.state, JobState::ManuallyLost);
+    assert_eq!(q.get(b).unwrap().resolution_requested, None);
+}
+
+#[test]
+fn historical_principals_conflicting_keys_and_tombstones_share_owner_limits() {
+    let (dir, w, q) = setup();
+    let submit = |key: &str, user: &str| {
+        let mut r = request(key);
+        r.context.submitter = user.into();
+        q.submit(&r).unwrap().id
+    };
+    let running = submit("running", "former-login");
+    q.tick().unwrap();
+    let gone = submit("gone", "former-login");
+    q.cancel(gone).unwrap();
+    q.remove(gone).unwrap();
+    let clash = submit("clash", "former-login");
+    q.cancel(clash).unwrap();
+    q.remove(clash).unwrap();
+    let next = submit("clash", "another-login");
+    drop(q);
+    let q = open(
+        &dir,
+        w,
+        OrchestratorSettings {
+            max_running_per_submitter: 1,
+            max_queued_per_submitter: 1,
+            ..settings()
+        },
+    )
+    .serving();
+    assert_eq!(q.submit(&request("running")).unwrap().id, running);
+    for (key, reason) in [
+        ("gone", "removed"),
+        ("clash", "ambiguous"),
+        ("other", "queue limit"),
+    ] {
+        assert!(
+            q.preflight(&request(key))
+                .unwrap_err()
+                .message
+                .contains(reason)
+        );
+    }
+    q.tick().unwrap();
+    assert_eq!(
+        q.get(next).unwrap().job.pending,
+        Some(PendingReason::SubmitterLimit)
+    );
+}

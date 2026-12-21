@@ -50,6 +50,8 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
      UPDATE nodes SET generation=rowid;
      ALTER TABLE queue ADD COLUMN enrollment INTEGER NOT NULL DEFAULT 0;
      UPDATE queue SET enrollment=coalesce((SELECT max(generation) FROM nodes),0);",
+    "ALTER TABLE jobs ADD COLUMN remove_requested INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE jobs ADD COLUMN resolve_number INTEGER;",
 ];
 
 #[derive(Clone)]
@@ -384,7 +386,52 @@ impl Db<'_> {
             attempts: record.attempts,
             events,
             collection: self.collection(id)?,
+            removal_requested: self.removing(id)?,
+            resolution_requested: self.resolving(id)?,
         })
+    }
+
+    pub fn resolving(&self, job: JobId) -> Result<Option<AttemptId>> {
+        let number: Option<u32> = self.0.query_one(
+            "SELECT resolve_number FROM jobs WHERE id=?",
+            [i64::try_from(job.0)?],
+            |r| r.get(0),
+        )?;
+        Ok(number.map(|number| AttemptId { job, number }))
+    }
+    pub fn request_resolution(&self, id: AttemptId) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET resolve_number=? WHERE id=?",
+            params![id.number, i64::try_from(id.job.0)?],
+        )?;
+        Ok(())
+    }
+    pub fn removing(&self, id: JobId) -> Result<bool> {
+        Ok(self.0.query_one(
+            "SELECT remove_requested FROM jobs WHERE id=?",
+            [i64::try_from(id.0)?],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn request_removal(&self, id: JobId) -> Result<()> {
+        let record = self.get(id)?;
+        if !terminal(record.job.state) || record.attempts.iter().any(|a| a.fence_pending) {
+            return Err(ApiError::invalid("job has not finished or has a pending fence").into());
+        }
+        if self.collection(id)? == Collection::Collected
+            || record
+                .attempts
+                .last()
+                .is_none_or(|a| a.refusal.is_some() || a.state == AttemptState::NotSent)
+        {
+            self.set_collection(id, Collection::Collected)?;
+            return self.remove(id);
+        }
+        self.0.execute(
+            "UPDATE jobs SET remove_requested=1 WHERE id=?",
+            [i64::try_from(id.0)?],
+        )?;
+        Ok(())
     }
 
     pub fn collection(&self, id: JobId) -> Result<Collection> {
@@ -413,7 +460,7 @@ impl Db<'_> {
             "SELECT id FROM jobs WHERE removed=0 AND collection<>?
              AND state IN (?,?,?,?,?) AND
              NOT EXISTS (SELECT 1 FROM attempts WHERE job=jobs.id AND fence_pending=1)
-             AND (collection<>? OR (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?)",
+             AND (remove_requested=1 OR collection<>? OR (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?)",
         )?;
         let rows = stmt.query_map(
             params![
@@ -472,6 +519,12 @@ impl Db<'_> {
                 params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
                     a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
                     a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending, a.worker_id,json(&a.exit.as_ref().map(|e|e.oom_evidence).unwrap_or_default())?])?;
+        }
+        if terminal(job.state) {
+            self.0.execute(
+                "UPDATE jobs SET resolve_number=NULL WHERE id=?",
+                [i64::try_from(job.id.0)?],
+            )?;
         }
         self.event(record, now, reason)
     }

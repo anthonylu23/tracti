@@ -50,6 +50,7 @@ impl Worker for Observed {
             }
             AgentCommand::PutArtifact { .. } => "put",
             AgentCommand::Launch(_) => "launch",
+            AgentCommand::Stop { .. } => "stop",
             AgentCommand::Inspect => "inspect",
             AgentCommand::Collect { .. } if self.1.missing.load(SeqCst) => {
                 return Ok(AgentResponse {
@@ -749,4 +750,28 @@ fn archive_reuse_requires_current_screening_and_the_spool_lock() {
     next.idempotency_key = "new".into();
     assert!(q.submit_screened(&next, &|_| false).is_err());
     assert_eq!(q.list().unwrap().len(), 1);
+}
+
+#[test]
+fn maintenance_discards_stop_after_enrollment_changes() {
+    let (dir, _, f, q) = setup();
+    let q = q.serving();
+    let id = q.submit(&request("active")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.cancel(id).unwrap().state, JobState::CancelRequested);
+    let (rx, tx) = pause(&f, "stop");
+    std::thread::scope(|scope| {
+        let tick = scope.spawn(|| q.tick());
+        rx.recv().unwrap();
+        // Simulate identical re-enrollment just before the reply commits.
+        rusqlite::Connection::open(dir.path().join("jobs.db"))
+            .unwrap()
+            .execute("UPDATE nodes SET generation=generation+1", [])
+            .unwrap();
+        tx.send(()).unwrap();
+        assert!(tick.join().unwrap().is_err());
+    });
+    assert_eq!(q.get(id).unwrap().job.state, JobState::CancelRequested);
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Cancelled);
 }

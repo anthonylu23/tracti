@@ -196,7 +196,7 @@ fn companion(
         return Ok(());
     }
     let token = local.private_directory()?.join(credentials::TOKEN);
-    let api = Arc::new(local.open_with_shutdown(stop.clone())?);
+    let api = Arc::new(local.open_with_shutdown(stop.clone())?.serving());
     if !routes.enable(
         api,
         move || {
@@ -535,6 +535,12 @@ fn show(detail: &JobDetail) {
         ),
     };
     println!("Collection  {collection}");
+    if detail.removal_requested {
+        println!("Removal pending worker cleanup");
+    }
+    if detail.resolution_requested.is_some() {
+        println!("Loss resolution pending worker fence");
+    }
     for a in &detail.attempts {
         println!(
             "Attempt {}.{}  {}  {:?}",
@@ -683,7 +689,15 @@ fn client(
         }
         Action::List => print(true, &api.list()?, |_| {})?,
         Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
-        Action::Cancel { id } => job(api.cancel(JobId(*id))?)?,
+        Action::Cancel { id } => {
+            let result = api.cancel(JobId(*id))?;
+            if !json && result.state == JobState::CancelRequested {
+                println!(
+                    "Cancellation pending. Run the scheduler and check jobs wait {id} or jobs show {id}."
+                );
+            }
+            job(result)?;
+        }
         Action::Wait { id } => return follow::wait(api, JobId(*id), json),
         Action::Logs { id, follow, raw } => follow::logs(api, JobId(*id), json, *follow, *raw)?,
         Action::Fetch {
@@ -702,7 +716,15 @@ fn client(
         }
         Action::Rm { id } => {
             api.remove(JobId(*id))?;
-            print(json, &(), |_| println!("Removed job {id}"))?;
+            print(json, &(), |_| {
+                if remote.is_some() {
+                    println!(
+                        "Removal requested. Check jobs show {id} for pending cleanup. The entry disappears after confirmation."
+                    )
+                } else {
+                    println!("Removed job {id}")
+                }
+            })?;
         }
         Action::Drain { node: name } => node(api.drain(name)?)?,
         Action::Resume { node: name } => node(api.resume(name)?)?,
@@ -731,11 +753,15 @@ fn client(
             if !yes {
                 confirm(*attempt, *force)?;
             }
-            job(if *force {
+            let result = if *force {
                 api.force_resolve_lost(*attempt)?
             } else {
                 api.resolve_lost(*attempt)?
-            })?;
+            };
+            if !json && remote.is_some() && !*force {
+                println!("Loss resolution pending worker fence. Check jobs wait or jobs show.");
+            }
+            job(result)?;
         }
         Action::Agent { .. }
         | Action::Worker { .. }

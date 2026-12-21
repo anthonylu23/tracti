@@ -24,7 +24,44 @@ struct InFlight {
     handle: std::thread::JoinHandle<ApiResult<()>>,
 }
 
+pub(super) struct Slot<'a>(&'a Mutex<BTreeMap<String, usize>>, String);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.0.lock().unwrap();
+        let count = counts.get_mut(&self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.1);
+        }
+    }
+}
 impl Orchestrator {
+    pub(super) fn worker_slot(&self, destination: &str) -> ApiResult<Option<Slot<'_>>> {
+        if !self.serving {
+            return Ok(None);
+        }
+        let mut counts = self.waiting.lock().unwrap();
+        let count = counts.entry(destination.into()).or_default();
+        if *count >= 2 {
+            return Err(ApiError::unavailable("worker busy"));
+        }
+        *count += 1;
+        Ok(Some(Slot(&self.waiting, destination.to_owned())))
+    }
+
+    pub(super) fn evict_retired(&self) {
+        #[cfg(target_os = "linux")]
+        if self.serving
+            && let Ok(nodes) = self.store.read(|db| db.nodes())
+        {
+            self.remote
+                .links
+                .lock()
+                .unwrap()
+                .retain(|g, _| nodes.iter().any(|n| n.generation == *g));
+        }
+    }
+
     pub(super) fn route(&self, node: &JobNode) -> Option<Arc<dyn Worker>> {
         self.connection(&node.name, &node.ssh, Some(node))
     }
@@ -59,6 +96,7 @@ impl Orchestrator {
                 let Some(node) = node else {
                     return Some(make());
                 };
+                self.evict_retired();
                 let mut links = self.remote.links.lock().unwrap();
                 let link = links.entry(node.generation).or_insert_with(make);
                 return Some(link.clone());

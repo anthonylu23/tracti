@@ -174,6 +174,10 @@ pub struct JobDetail {
     pub events: Vec<JobEvent>,
     #[serde(default)]
     pub collection: Collection,
+    #[serde(default)]
+    pub removal_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_requested: Option<AttemptId>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
