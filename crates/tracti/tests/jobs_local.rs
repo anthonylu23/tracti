@@ -842,7 +842,14 @@ fn serve_case(case: &str) {
         _ => None,
     };
     match case {
-        "no-token" | "no-token-body" => f.enroll(),
+        "no-token" | "no-token-body" => {
+            f.enroll();
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&config).unwrap(),
+                "listen=['127.0.0.1:0']"
+            )
+            .unwrap();
+        }
         "stalled" => {
             f.enroll();
             f.write("fault", "stall-inventory");
@@ -917,21 +924,17 @@ fn serve_case(case: &str) {
     }
     let no_token = case.starts_with("no-token");
     if no_token {
-        // Routes are published before token creation. Wait for the
-        // handoff instead of relying on a particular startup delay.
-        loop {
-            let mut probe = std::net::TcpStream::connect(&addr).unwrap();
-            probe
-                .write_all(b"GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut reply = String::new();
-            probe.read_to_string(&mut reply).unwrap();
-            if reply.starts_with("HTTP/1.1 403") {
-                break;
-            }
-            assert!(reply.starts_with("HTTP/1.1 404"));
-            std::thread::sleep(Duration::from_millis(25));
+        while !log.contains("tracti jobs token") {
+            assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{log}");
         }
+        let mut probe = std::net::TcpStream::connect(&addr).unwrap();
+        probe
+            .write_all(b"GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        probe.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404"));
+        assert!(!f.path("state/orchestrator/tls").exists());
         assert!(!f.path("state/orchestrator/jobs.token").exists());
         if case == "no-token-body" {
             s = std::net::TcpStream::connect(&addr).unwrap();
@@ -951,6 +954,9 @@ fn serve_case(case: &str) {
     let stalled = (case == "stalled").then(|| await_stall(&f));
     let started = std::time::Instant::now();
     kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    if case == "no-token-body" {
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+    }
     if case == "disabled" {
         while !log.contains("shutting down") {
             assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{log}");
@@ -993,7 +999,7 @@ fn serve_case(case: &str) {
     if case != "stalled" {
         assert_eq!(
             log.matches("tracti jobs:").count(),
-            usize::from(case != "disabled" && !no_token),
+            usize::from(case != "disabled"),
             "{case} {log}"
         );
     }

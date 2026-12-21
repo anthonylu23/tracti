@@ -199,7 +199,7 @@ impl Drop for Companion {
 fn companion(
     stop: Arc<JobShutdown>,
     wake: std::sync::mpsc::Receiver<()>,
-    routes: tracti_server::JobRoutes,
+    routes: tracti_server::JobPublisher,
 ) -> Result<()> {
     let (root, config) = (state_path()?, config_path()?);
     if !config.try_exists()? {
@@ -210,18 +210,23 @@ fn companion(
     if !local.enabled() {
         return Ok(());
     }
-    let token = local.private_directory()?.join(credentials::TOKEN);
-    let api = Arc::new(local.open_with_shutdown(stop.clone())?.serving());
-    if !routes.enable(
-        api,
-        move || {
-            tracti_client::JobToken::read(&token)
-                .ok()
-                .map(|t| *t.as_bytes())
-        },
-        local.allow_unspecified_listen(),
-    ) {
-        eprintln!("tracti jobs: routes disabled on unspecified listen address");
+    let dir = local.private_directory()?;
+    let addresses = routes.addresses(local.listen(), local.allow_unspecified_listen());
+    if !addresses.is_empty() && !stop.is_stopped() {
+        match tls::load(&dir) {
+            Ok(identity) => {
+                let token = dir.join(credentials::TOKEN);
+                let api = Arc::new(local.open_with_shutdown(stop.clone())?.serving());
+                routes.publish(addresses, identity, api, move || {
+                    tracti_client::JobToken::read(&token)
+                        .ok()
+                        .map(|t| *t.as_bytes())
+                });
+            }
+            Err(_) => eprintln!(
+                "tracti jobs: missing or invalid TLS identity. Check private state and run tracti jobs token, then restart serve"
+            ),
+        }
     }
     let mut host = local.foreground_with_shutdown(stop.clone())?;
     if !host.owns_queue() {
@@ -247,7 +252,7 @@ fn companion(
     Ok(())
 }
 
-pub fn scheduler(routes: tracti_server::JobRoutes) -> Result<Option<Companion>> {
+pub fn scheduler(routes: tracti_server::JobPublisher) -> Result<Option<Companion>> {
     let stop = Arc::new(JobShutdown::default());
     let (wake, receive) = std::sync::mpsc::channel();
     let stopped = stop.clone();

@@ -37,7 +37,6 @@ tracti-view = { version = "0.1.0", path = "../tracti-view" }
 [target.'cfg(target_os = "linux")'.dependencies]
 rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs"] }
 time = "0.3.55"
-rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 tracti-jobs = { version = "0.1.0", path = "../tracti-jobs" }
 
 rustix = { version = "1.1.6", features = ["fs", "process"] }
@@ -51,6 +50,7 @@ tar = { version = "0.4.46", default-features = false }
 tracti-jobs = { version = "0.1.0", path = "../tracti-jobs", features = ["test-deadlines"] }
 
 [dev-dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 tempfile = "3.27.0"
 
 [lints]

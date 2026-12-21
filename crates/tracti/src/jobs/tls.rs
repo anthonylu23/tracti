@@ -2,11 +2,6 @@
 //! The caller holds the orchestrator directory lock through publication.
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
-use rustls::{
-    RootCertStore, ServerConfig,
-    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
-};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -15,6 +10,7 @@ use std::{
     path::Path,
 };
 use tracti_model::jobs::JOBS_TLS_NAME;
+use tracti_server::JobIdentity;
 
 const DIR: &str = "tls";
 const KEY: &str = "key.der";
@@ -56,24 +52,23 @@ fn read(dir: &File, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn config(dir: &File) -> Result<(ServerConfig, String)> {
-    let cert = CertificateDer::from(read(dir, CERT)?);
-    let key = PrivatePkcs8KeyDer::from(read(dir, KEY)?);
+fn config(dir: &File) -> Result<(JobIdentity, String)> {
+    let cert = read(dir, CERT)?;
     let pin = format!("{:x}", Sha256::digest(&cert));
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.clone())?;
-    WebPkiServerVerifier::builder_with_provider(roots.into(), provider.clone())
-        .build()?
-        .verify_server_cert(&cert, &[], &JOBS_TLS_NAME.try_into()?, &[], UnixTime::now())?;
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key.into())?;
-    config.send_tls13_tickets = 0;
-    config.session_storage = std::sync::Arc::new(rustls::server::NoServerSessionStorage {});
-    config.max_early_data_size = 0;
-    Ok((config, pin))
+    Ok((
+        JobIdentity::new(cert, read(dir, KEY)?, dir.try_clone()?)?,
+        pin,
+    ))
+}
+
+/// Open and lock the same directory that rotation exchanges, before
+/// releasing the parent lock. A listener never provisions its own key.
+pub(super) fn load(root: &Path) -> Result<JobIdentity> {
+    let parent = File::open(root)?;
+    parent.lock_shared()?;
+    let dir = directory(&parent, DIR)?;
+    dir.lock_shared()?;
+    config(&dir).map(|(identity, _)| identity)
 }
 
 fn generate(path: &Path) -> Result<()> {

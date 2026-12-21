@@ -18,7 +18,9 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
-use tower::ServiceExt;
+mod listener;
+pub(crate) use listener::channel;
+pub use listener::{JobIdentity, JobPublisher};
 use tracti_engine::tailnet::{self, Caller};
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
@@ -37,20 +39,20 @@ struct Service {
     token: Mutex<(Instant, Option<[u8; 64]>)>,
 }
 #[derive(Clone)]
-pub struct JobRoutes(Arc<Inner>);
+struct JobRoutes(Arc<Inner>);
 struct Inner {
     service: OnceLock<Service>,
     dns_name: OnceLock<String>,
     #[cfg(unix)]
     dns_lookup: tracti_tailnet::Lookup,
-    unspecified: bool,
+    #[cfg(unix)]
+    active: Mutex<Option<Vec<std::sync::Weak<tracti_tailnet::Lookup>>>>,
     local: String,
-    identify_owner: Identify,
+    identify_owner: Option<Identify>,
     callers: Mutex<HashMap<IpAddr, Attempts>>,
     permits: Arc<Semaphore>,
     workers: Arc<Semaphore>,
     delayed: Semaphore,
-    enabled: tokio::sync::watch::Sender<bool>,
 }
 struct Attempts {
     start: Instant,
@@ -59,36 +61,30 @@ struct Attempts {
 }
 
 impl JobRoutes {
-    pub(crate) fn production(listen: &[SocketAddr], local: String) -> Self {
-        Self::new(listen, local, Arc::new(identify_owner))
-    }
-    fn new(listen: &[SocketAddr], local: String, identify_owner: Identify) -> Self {
+    fn new(local: String, identify_owner: Option<Identify>) -> Self {
         Self(Arc::new(Inner {
             service: OnceLock::new(),
             dns_name: OnceLock::new(),
             #[cfg(unix)]
             dns_lookup: Default::default(),
-            unspecified: listen
-                .iter()
-                .any(|a| a.ip().to_canonical().is_unspecified()),
+            #[cfg(unix)]
+            active: Mutex::new(Some(Vec::new())),
             local,
             identify_owner,
             callers: Mutex::default(),
             permits: Arc::new(Semaphore::new(32)),
             workers: Arc::new(Semaphore::new(WORKERS)),
             delayed: Semaphore::new(DELAYS),
-            enabled: tokio::sync::watch::channel(false).0,
         }))
     }
     /// Called only by the enabled companion. Refresh the credential on
     /// one dedicated thread, independent of incoming traffic.
-    pub fn enable(
+    fn enable(
         &self,
         api: Arc<Api>,
         token: impl Fn() -> Option<[u8; 64]> + Send + Sync + 'static,
-        allow_unspecified: bool,
     ) -> bool {
-        if (self.0.unspecified && !allow_unspecified) || self.0.service.get().is_some() {
+        if self.0.service.get().is_some() {
             return false;
         }
         self.0.learn_dns_name(|| {});
@@ -133,26 +129,23 @@ impl JobRoutes {
         {
             return false;
         }
-        self.0.enabled.send_replace(true);
         true
     }
 
-    pub(crate) fn published(&self) -> bool {
-        self.0.service.get().is_some()
+    fn stop_lookup(&self) {
+        #[cfg(unix)]
+        {
+            self.0.dns_lookup.stop();
+            let active = self.0.active.lock().unwrap().take().unwrap_or_default();
+            for lookup in active.iter().filter_map(std::sync::Weak::upgrade) {
+                lookup.stop();
+            }
+        }
     }
 
-    #[cfg(unix)]
-    pub(crate) fn stop_lookup(&self) {
-        self.0.dns_lookup.stop();
-    }
-
-    pub(crate) fn activation(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.0.enabled.subscribe()
-    }
-
-    pub(crate) fn router(self, usage: Router, hosts: Arc<Vec<String>>) -> Router {
+    fn router(self, hosts: Arc<Vec<String>>) -> Router {
         use routes::*;
-        let jobs = Router::new()
+        Router::new()
             .route(JOBS, any(handle))
             .route(STATS, any(handle))
             .route(PLAN, any(handle))
@@ -171,19 +164,9 @@ impl JobRoutes {
             .route(NODE, any(handle))
             .route(DRAIN, any(handle))
             .route(RESUME, any(handle))
-            .route_layer(axum::middleware::map_response(close_denials))
-            .with_state((self.clone(), hosts))
-            .fallback_service(usage.clone());
-        // Do not even match the verbs while disabled. Unknown paths go
-        // through the existing usage browser, method and identity checks.
-        Router::new().fallback(move |req: Request| {
-            let app = if self.0.service.get().is_some() {
-                jobs.clone()
-            } else {
-                usage.clone()
-            };
-            app.oneshot(req)
-        })
+            .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+            .layer(axum::middleware::map_response(close_denials))
+            .with_state((self, hosts))
     }
 }
 
@@ -256,8 +239,11 @@ impl Inner {
         {
             return Some(caller);
         }
-        let caller = (self.identify_owner)(ip)
-            .filter(|c| !c.machine.is_empty() && c.login.as_ref().is_some_and(|s| !s.is_empty()));
+        let caller = match &self.identify_owner {
+            Some(identify) => identify(ip),
+            None => identify_owner(self, ip),
+        }
+        .filter(|c| !c.machine.is_empty() && c.login.as_ref().is_some_and(|s| !s.is_empty()));
         let mut callers = self.callers.lock().ok()?;
         if callers.len() < 4096 || callers.contains_key(&ip) {
             let e = callers.entry(ip).or_insert(Attempts {
@@ -301,7 +287,7 @@ fn forbidden() -> Failure {
 type Params = HashMap<String, String>;
 
 async fn close_denials(mut reply: Response) -> Response {
-    if reply.status().is_client_error() {
+    if !reply.status().is_success() {
         reply.headers_mut().insert(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
@@ -628,14 +614,21 @@ fn dispatch(
 }
 
 #[cfg(unix)]
-fn identify_owner(ip: IpAddr) -> Option<Caller> {
-    use tracti_tailnet::{deadline, read};
+fn identify_owner(inner: &Inner, ip: IpAddr) -> Option<Caller> {
+    use tracti_tailnet::{Lookup, deadline};
+    let lookup = Arc::new(Lookup::default());
+    {
+        let mut active = inner.active.lock().ok()?;
+        let entries = active.as_mut()?;
+        entries.retain(|x| x.strong_count() > 0);
+        entries.push(Arc::downgrade(&lookup));
+    }
     let program = tailnet::tailscale_bin()?;
     let end = deadline();
     owner(
         ip,
-        &read(&program, &["status", "--json"], end)?,
-        &read(&program, &["whois", "--json", &ip.to_string()], end)?,
+        &lookup.read(&program, &["status", "--json"], end, || {})?,
+        &lookup.read(&program, &["whois", "--json", &ip.to_string()], end, || {})?,
     )
 }
 #[cfg(unix)]
@@ -647,28 +640,11 @@ fn owner(ip: IpAddr, status: &serde_json::Value, who: &serde_json::Value) -> Opt
     })
 }
 #[cfg(not(unix))]
-fn identify_owner(_: IpAddr) -> Option<Caller> {
+fn identify_owner(_: &Inner, _: IpAddr) -> Option<Caller> {
     None
 }
 #[cfg(test)]
 mod tests;
-
-// Axum's default HTTP/1 builder installs no header timer. Only switch
-// accept loops once the companion has actually published its API.
-pub(crate) async fn serve(
-    listener: tokio::net::TcpListener,
-    app: Router,
-    stopped: impl Future<Output = ()>,
-) -> std::io::Result<()> {
-    serve_limited(
-        listener,
-        app,
-        stopped,
-        Arc::new(Semaphore::new(CONNECTIONS)),
-        peer_key,
-    )
-    .await
-}
 
 fn peer_key(ip: IpAddr) -> IpAddr {
     let ip = ip.to_canonical();
@@ -681,85 +657,28 @@ fn peer_key(ip: IpAddr) -> IpAddr {
 
 // Keep the existing extractors and size limits. Do not buffer a body
 // before authentication or impose an execution deadline on the handler.
-async fn limit_body(req: Request, next: axum::middleware::Next) -> Response {
+async fn limit_body(
+    State(stopped): State<tokio::sync::watch::Receiver<bool>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
     use axum::body::HttpBody;
     use futures_util::{StreamExt, stream};
     if req.body().is_end_stream() {
         return next.run(req).await;
     }
-    // An event stream never polls a request body or finishes its response.
-    // Do not start one with an outstanding upload.
-    if req.uri().path() == tracti_model::api::routes::EVENTS {
-        return close_denials(axum::http::StatusCode::BAD_REQUEST.into_response()).await;
-    }
     let deadline = tokio::time::Instant::now() + BODY;
     let req = req.map(|body| {
         axum::body::Body::from_stream(stream::try_unfold(
-            body.into_data_stream(),
-            move |mut stream| async move {
-                let part = tokio::time::timeout_at(deadline, stream.next())
-                    .await
-                    .map_err(axum::Error::new)?;
-                Ok::<_, axum::Error>(part.transpose()?.map(|bytes| (bytes, stream)))
+            (body.into_data_stream(),stopped),
+            move |(mut stream,mut stopped)| async move {
+                let part = tokio::select!{
+                    _=stopped.wait_for(|s|*s)=>return Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::Interrupted))),
+                    part=tokio::time::timeout_at(deadline,stream.next())=>part.map_err(axum::Error::new)?,
+                };
+                Ok::<_, axum::Error>(part.transpose()?.map(|bytes| (bytes, (stream,stopped))))
             },
         ))
     });
-    close_denials(next.run(req).await).await
-}
-
-async fn serve_limited(
-    listener: tokio::net::TcpListener,
-    app: Router,
-    stopped: impl Future<Output = ()>,
-    slots: Arc<Semaphore>,
-    key: fn(IpAddr) -> IpAddr,
-) -> std::io::Result<()> {
-    use hyper_util::{
-        rt::{TokioIo, TokioTimer},
-        server::graceful::GracefulShutdown,
-        service::TowerToHyperService,
-    };
-    let app = app.layer(axum::middleware::from_fn(limit_body));
-    let mut peers = HashMap::<IpAddr, Arc<Semaphore>>::new();
-    let drain = GracefulShutdown::new();
-    tokio::pin!(stopped);
-    loop {
-        let accepted = tokio::select! {
-            _=&mut stopped => break,
-            result=listener.accept()=>result,
-        };
-        let Ok((socket, addr)) = accepted else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
-        // Only this accept loop inserts entries. Retire inactive peers
-        // before the table could grow past the global connection limit.
-        if peers.len() >= CONNECTIONS {
-            peers.retain(|_, s| s.available_permits() < PER_PEER);
-        }
-        let Ok(peer_slot) = peers
-            .entry(key(addr.ip()))
-            .or_insert_with(|| Arc::new(Semaphore::new(PER_PEER)))
-            .clone()
-            .try_acquire_owned()
-        else {
-            continue;
-        };
-        let service =
-            TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(addr))));
-        let conn = hyper::server::conn::http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(HEADERS)
-            .serve_connection(TokioIo::new(socket), service);
-        let connection = drain.watch(conn);
-        tokio::spawn(async move {
-            let _slots = (slot, peer_slot);
-            let _ = connection.await;
-        });
-    }
-    drain.shutdown().await;
-    Ok(())
+    next.run(req).await
 }

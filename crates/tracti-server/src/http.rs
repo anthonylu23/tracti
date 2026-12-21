@@ -39,7 +39,6 @@ const EVENT_BACKLOG: usize = 256;
 #[derive(Clone)]
 pub struct ServerState {
     engine: SharedEngine,
-    jobs: Option<crate::JobRoutes>,
     gate: Arc<Gate>,
     /// Host names (besides IP literals and `localhost`) requests may be
     /// addressed to; lowercase, without port. Guards against DNS rebinding.
@@ -52,7 +51,6 @@ impl ServerState {
     pub fn new(engine: SharedEngine, gate: Gate) -> ServerState {
         ServerState {
             engine,
-            jobs: None,
             gate: Arc::new(gate),
             hosts: Arc::new(Vec::new()),
             events: broadcast::channel(EVENT_BACKLOG).0,
@@ -65,15 +63,6 @@ impl ServerState {
     pub fn with_hosts(mut self, hosts: Vec<String>) -> ServerState {
         self.hosts = Arc::new(hosts.into_iter().map(|h| h.to_lowercase()).collect());
         self
-    }
-
-    pub fn with_jobs(mut self, jobs: crate::JobRoutes) -> Self {
-        self.jobs = Some(jobs);
-        self
-    }
-
-    pub(crate) fn jobs_published(&self) -> bool {
-        self.jobs.as_ref().is_some_and(crate::JobRoutes::published)
     }
 
     pub fn engine(&self) -> &SharedEngine {
@@ -93,10 +82,6 @@ impl ServerState {
 
     /// Ask every server, event stream and the scanner to stop.
     pub fn shutdown(&self) {
-        #[cfg(unix)]
-        if let Some(jobs) = &self.jobs {
-            jobs.stop_lookup();
-        }
         self.shutdown.send_replace(true);
     }
 
@@ -124,7 +109,7 @@ impl ServerState {
 
 /// The API routes, with caller admission on every one of them.
 pub fn router(state: ServerState) -> Router {
-    let usage = Router::new()
+    Router::new()
         .route(routes::USAGE, get(usage))
         .route(routes::SESSIONS, get(sessions))
         .route(routes::SESSION, get(session))
@@ -152,11 +137,7 @@ pub fn router(state: ServerState) -> Router {
         .route(routes::EVENTS, get(events))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), admit))
-        .with_state(state.clone());
-    match state.jobs {
-        Some(jobs) => jobs.router(usage, state.hosts),
-        None => usage,
-    }
+        .with_state(state)
 }
 
 /// Serve the server's routes on an already-bound listener until
@@ -166,91 +147,10 @@ pub async fn serve_on(
     state: ServerState,
 ) -> std::io::Result<()> {
     let stopped = state.stopped();
-    let Some(jobs) = state.jobs.as_ref() else {
-        let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
-        return axum::serve(listener, app)
-            .with_graceful_shutdown(stopped)
-            .await;
-    };
-    let listeners = serve_listeners(listener, state.clone(), jobs.activation());
-    tokio::pin!(listeners);
-    tokio::select! {
-        result = &mut listeners => return result,
-        _ = stopped => {}
-    }
-    // A slot exists even for disabled jobs. Limit both accept loops
-    // together only once the companion has actually published routes.
-    if state.jobs_published() {
-        tokio::time::timeout(crate::DRAIN, listeners)
-            .await
-            .unwrap_or(Ok(()))
-    } else {
-        listeners.await
-    }
-}
-
-async fn serve_listeners(
-    listener: tokio::net::TcpListener,
-    state: ServerState,
-    activation: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let stopped = state.stopped();
-    let mut usage = state.clone();
-    usage.jobs = None;
-    let app = router(usage).into_make_service_with_connect_info::<SocketAddr>();
-    // Hand over the listener, never an accepted connection. Existing usage
-    // connections drain normally and cannot enter jobs without ingress limits.
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let startup = StartupListener {
-        listener: Some(listener),
-        enabled: activation,
-        send: Some(send),
-    };
-    // TapIo supplies Axum's standard SocketAddr ConnectInfo implementation.
-    use axum::serve::ListenerExt;
-    let original = axum::serve(startup.tap_io(|_| {}), app)
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(stopped)
-        .into_future();
-    let enabled = async move {
-        tokio::select! {
-            biased;
-            _ = state.stopped() => {}
-            listener = receive => {
-                if let Ok(listener) = listener {
-                    crate::jobs::serve(listener, router(state.clone()), state.stopped()).await?;
-                }
-            }
-        }
-        Ok(())
-    };
-    let (old, new) = tokio::join!(original, enabled);
-    old.and(new)
-}
-
-struct StartupListener {
-    listener: Option<tokio::net::TcpListener>,
-    enabled: watch::Receiver<bool>,
-    send: Option<tokio::sync::oneshot::Sender<tokio::net::TcpListener>>,
-}
-impl axum::serve::Listener for StartupListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = SocketAddr;
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener
-            .as_ref()
-            .ok_or(std::io::ErrorKind::NotConnected)?
-            .local_addr()
-    }
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        tokio::select! {
-            biased;
-            _=self.enabled.wait_for(|v|*v)=>{
-                let _=self.send.take().unwrap().send(self.listener.take().unwrap());
-            }
-            pair=axum::serve::Listener::accept(self.listener.as_mut().unwrap())=>return pair,
-        }
-        std::future::pending().await
-    }
+        .await
 }
 
 /// An [`ApiError`] with its HTTP status.
@@ -393,7 +293,7 @@ pub fn browser_guard(req: &Request, hosts: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub(crate) fn host_allowed(host: &str, hosts: &[String]) -> bool {
+fn host_allowed(host: &str, hosts: &[String]) -> bool {
     // Strip the port: `[v6]:port`, `name:port`, `v4:port`.
     let name = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")

@@ -17,7 +17,7 @@
 mod auth;
 mod http;
 mod jobs;
-pub use jobs::JobRoutes;
+pub use jobs::{JobIdentity, JobPublisher};
 
 pub use auth::{Access, Gate, Identify, decide, is_loopback};
 pub use http::{Failure, Qs, SSE_KEEP_ALIVE, ServerState, router, serve_on, status_of};
@@ -81,11 +81,10 @@ pub fn serve_with_background<G>(
     serve_with_jobs(opts, |_| start())
 }
 
-/// Give the optional companion a publication slot after bind. It can take
-/// its time opening jobs.db without delaying any usage endpoint.
+/// Start the optional companion independently after binding usage sockets.
 pub fn serve_with_jobs<G>(
     opts: ServeOptions,
-    start: impl FnOnce(JobRoutes) -> anyhow::Result<G>,
+    start: impl FnOnce(JobPublisher) -> anyhow::Result<G>,
 ) -> anyhow::Result<()> {
     let me = tailnet::self_node();
     // Without explicit addresses the server is for the tailnet: if
@@ -129,10 +128,9 @@ pub fn serve_with_jobs<G>(
     let db = engine.db_path().display().to_string();
     let mut hosts: Vec<String> = me.iter().map(|n| n.name.clone()).collect();
     hosts.push(engine_host.clone());
-    let jobs = JobRoutes::production(&listen, engine_host.clone());
+    let (publisher, jobs) = jobs::channel(engine_host, hosts.clone());
     let state = ServerState::new(SharedEngine::new(engine), Gate::tailscale(allowed.clone()))
-        .with_hosts(hosts)
-        .with_jobs(jobs.clone());
+        .with_hosts(hosts);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -146,7 +144,8 @@ pub fn serve_with_jobs<G>(
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(l);
         }
-        let background = start(jobs)?;
+        let background = start(publisher)?;
+        let job_server = tokio::spawn(jobs.run(state.stopped()));
         let addrs: Vec<String> = listeners
             .iter()
             .zip(&listen)
@@ -204,10 +203,10 @@ pub fn serve_with_jobs<G>(
             result = &mut serving => Some(result),
         };
         state.shutdown();
+        // Jobs stop concurrently with usage. A blocked usage scan or
+        // slow allocation update retains its original unbounded join.
         drop(background);
-        // serve_on bounds the drain of published job listeners. Usage
-        // tasks can still be finishing the initial scan or waiting for
-        // its engine lock. Always join them before stopping the runtime.
+        let _ = job_server.await;
         let result = match served {
             Some(result) => result,
             None => serving.await,

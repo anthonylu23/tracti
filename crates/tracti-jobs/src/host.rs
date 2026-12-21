@@ -53,6 +53,7 @@ impl Settings {
 struct HostSettings {
     enabled: bool,
     allow_unspecified_listen: bool,
+    listen: Vec<String>,
     controller_id: String,
     max_queued_per_submitter: u32,
     max_running_per_submitter: u32,
@@ -67,6 +68,7 @@ impl Default for HostSettings {
         Self {
             enabled: false,
             allow_unspecified_listen: false,
+            listen: Vec::new(),
             controller_id: String::new(),
             max_queued_per_submitter: 32,
             max_running_per_submitter: 4,
@@ -140,6 +142,10 @@ impl LocalJobs {
     }
     pub fn remote(&self) -> Option<&str> {
         self.client.orchestrator.as_deref()
+    }
+
+    pub fn listen(&self) -> &[String] {
+        &self.settings.listen
     }
 
     pub fn allow_unspecified_listen(&self) -> bool {
