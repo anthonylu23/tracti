@@ -207,10 +207,30 @@ mod tests {
     #[test]
     fn direct_peer_pins_status_address_and_checks_whois() {
         let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/identity.sh");
-        for name in ["peer", "peer.test", "100.64.1.2"] {
+        for name in ["peer", "peer.test", "PEER.TeSt", "100.64.1.2"] {
             assert_eq!(destination(&cli, name), Some("100.64.1.2".parse().unwrap()));
         }
-        for name in ["peer.foreign", "100.64.1.3", "other.test"] {
+        for (name, ip) in [
+            ("fd7a:115c:a1e0::2", "fd7a:115c:a1e0::2"),
+            ("same.first", "100.64.1.7"),
+            ("Same.Second", "100.64.1.8"),
+        ] {
+            assert_eq!(destination(&cli, name), Some(ip.parse().unwrap()));
+        }
+        for name in [
+            "self",
+            "self.test",
+            "100.64.1.1",
+            "shared",
+            "100.64.1.5",
+            "tagged.test",
+            "100.64.1.6",
+            "same",
+            "PEER.test.",
+            "peer.foreign",
+            "100.64.1.3",
+            "other.test",
+        ] {
             assert_eq!(destination(&cli, name), None);
         }
     }

@@ -23,8 +23,9 @@ fn reaper() {
         while pending.is_empty() {
             pending = WAKE.wait(pending).unwrap();
         }
+        // Only Ok(None) means the child is still waiting for an exit.
         pending.retain_mut(|child| {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if !matches!(child.try_wait(), Ok(None)) {
                 LIVE.fetch_sub(1, Ordering::Relaxed);
                 false
             } else {
@@ -56,7 +57,7 @@ impl DerefMut for ManagedChild {
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         let mut child = self.0.take().unwrap();
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if !matches!(child.try_wait(), Ok(None)) {
             LIVE.fetch_sub(1, Ordering::Relaxed);
             return;
         }
@@ -111,4 +112,21 @@ fn no_child_without_reaper_capacity() {
     assert!(reserve(&live, true).is_err());
     live.fetch_sub(1, Ordering::Relaxed);
     reserve(&live, true).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn already_reaped_child_leaves_pending_set() {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let c = Command::new("/bin/true").spawn_managed().unwrap();
+    let id = c.id();
+    waitpid(Pid::from_raw(id as i32), WaitOptions::empty()).unwrap();
+    drop(c);
+    for _ in 0..100 {
+        if !PENDING.lock().unwrap().iter().any(|child| child.id() == id) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("reaper retained child after ECHILD");
 }
