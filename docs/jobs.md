@@ -1,19 +1,32 @@
 # CPU jobs on Linux
 
-Run commands in Docker under a local worker policy. Start on one
-machine with the same Unix user for all steps. The scheduler and worker
-are independently opt-in. GPU launches are unavailable. See
-[More than one machine](#more-than-one-machine) for the remote candidate.
+Tracti can run commands for you in Docker containers on Linux. Each
+machine that runs containers decides what jobs may do there through its
+own local worker policy.
+
+Two parts are involved, and you turn each one on separately. The
+*scheduler* keeps the queue and decides where and when each job runs; the
+machine that holds the queue is the *orchestrator*. The *worker* starts
+and stops containers on its own machine, within its policy. A worker that
+has joined a queue appears in it as a *node*. Start on one machine and
+run every step as the same Unix user. GPU launches are not available.
+
+Jobs can also run on other machines. Remote workers are implemented and
+reviewed, but so far they have been tested only against stand-ins for
+SSH and Tailscale, not on a real second machine. See
+[More than one machine](#more-than-one-machine).
 
 ## Set up
 
-Install Docker with the local socket at `/var/run/docker.sock`, runc, init
-and CPU, memory, swap and PID limits. The worker needs access to the
-daemon. Treat that access as privileged. Choose trusted images already
-installed locally. The worker never pulls images.
+Install Docker with its local socket at `/var/run/docker.sock`. Docker
+must provide runc, init, and CPU, memory, swap and PID limits. The worker
+needs access to the Docker daemon, and you should treat that access as
+privileged. Use only trusted images that are already installed locally:
+the worker never pulls images.
 
-Create `~/.config/tracti/jobs.toml`. Choose a unique, permanent
-`controller_id` for this queue. Replace the example before enrollment.
+Create `~/.config/tracti/jobs.toml`. The `controller_id` identifies this
+queue. Choose a value that is unique and that you will never change, and
+replace the example value before you enroll a worker (see below).
 
 ```toml
 [orchestrator]
@@ -38,12 +51,15 @@ allowed_images = ["busybox"]
 # read_only = true
 ```
 
-All policy sizes in TOML are bytes. The pool caps jobs in aggregate.
-Reserve leaves memory for other work. The numbers shown for the
-orchestrator are its defaults. Both `enabled` flags default to false.
-Set a positive tick interval and bypass limit. Unknown keys fail.
-Restart the scheduler after upgrading Tracti or editing its settings.
-The worker reloads its own policy for every request.
+All policy sizes in this file are in bytes. `pool` is the most CPU and
+memory that all jobs on the worker may use together. `reserve` is memory
+the worker leaves free for other work on the machine. `tick_ms` is how
+often, in milliseconds, the scheduler makes a pass over the queue; each
+pass is a *tick*. The `[orchestrator]` values shown are the defaults.
+Both `enabled` flags default to false. `tick_ms` and `bypass_limit` must
+be positive. Unknown keys are an error. Restart the scheduler after you
+upgrade Tracti or change its settings. The worker rereads its own policy
+for every request.
 
 ```sh
 tracti jobs worker
@@ -51,39 +67,53 @@ tracti jobs nodes add local
 tracti jobs nodes
 ```
 
-The first command reports policy, identity and runtime checks. Adding a
-node enrolls the local worker with this controller. An enrolled worker
-cannot be shared between queues. Keeping the same mapping makes repeated
-adds harmless. A disabled worker still accepts management requests from
-its enrolled controller.
+`tracti jobs worker` checks the worker's policy, identity and Docker
+runtime and reports the results. `tracti jobs nodes add local` enrolls
+the local worker with this controller. *Enrollment* registers a worker
+with one queue under a node name, and an enrolled worker cannot be shared
+with another queue. Adding the same node again with the same mapping
+changes nothing, so repeating the command is harmless. `tracti jobs
+nodes` lists the enrolled nodes. A worker whose `enabled` flag is false
+still accepts management requests from the controller it is enrolled
+with.
 
 For unattended dispatch, start or restart `tracti serve` with your usual
-usage settings. For a loopback-only usage server you can run
-`tracti serve --listen 127.0.0.1:7878`. It still runs the usage service.
-Enabling the scheduler also publishes job routes on eligible listeners.
-Without a token file they deny access. See the [network and credential
-requirements](#more-than-one-machine) before creating one.
-On SIGTERM or Ctrl-C the server allows up to two seconds for the jobs
-companion to stop and, with job routes published, up to two seconds for
-connections to drain. Without published routes, usage requests drain
-to completion. In both cases, the server finishes ongoing usage work
-before the runtime's two-second shutdown wait. A first scan of a large
-log history can take longer, even with `--no-scan` on `serve`.
+usage settings. If you want a usage server that listens on loopback
+only, you can run `tracti serve --listen 127.0.0.1:7878`; it still runs
+the usage service. When the scheduler is enabled, the server also
+publishes the job HTTP routes on every eligible listener. Until you
+create a token file, those routes deny every request. Read the [network
+and credential requirements](#more-than-one-machine) before you create
+one.
 
-Shutdown stops local agent and SSH processes. Containers can keep
-running until the scheduler reconciles them after restart. Check job
-state before retrying an interrupted operation.
-A missing, unreadable or invalid jobs configuration produces one jobs
-diagnostic. Usage stays available. If a foreground run owns the queue,
-the server keeps trying
-to take over after the owner exits. Local queue commands work
-without the service. Jobs stay queued until a scheduler runs. A foreground
-`run --local` can drive the queue itself.
+When the server receives SIGTERM or Ctrl-C, it gives the jobs companion
+(the part of the server that opens the queue and runs the scheduler) up
+to two seconds to stop. If job routes are published, it also gives open
+connections up to two seconds to drain. If they are not, usage requests
+drain to completion. In both cases the server finishes ongoing usage
+work before the runtime's own two-second shutdown wait. The first scan of
+a large log history can make this take longer, and that scan runs even
+when you start `serve` with `--no-scan`.
+
+Shutdown stops local agent and SSH processes, but containers can keep
+running. The scheduler reconciles them after it restarts, matching its
+records against what the worker reports. Check the job's state before
+you retry an interrupted operation.
+
+If the jobs configuration is missing, unreadable or invalid, the server
+prints one jobs diagnostic and usage stays available. If a foreground
+run (`run --local`, below) owns the queue, the server keeps trying to
+take over and does so after that run exits. Local queue commands work
+without the server. Jobs stay queued until a scheduler runs, and a
+foreground `run --local` can drive the queue itself.
 
 ## Write a job
 
-Inside a Git repository, create `job.yaml`. This example lists the
-snapshot, prints a line and saves the listing.
+Inside a Git repository, create `job.yaml`. This example lists the files
+in its snapshot, prints a line and saves the listing as an output. The
+*snapshot* is the copy of your files that Tracti packages when you submit
+a job; it is mounted read-only at `/work` in the container (see [What
+goes into /work](#what-goes-into-work)).
 
 ```yaml
 name: inspect-source
@@ -101,55 +131,70 @@ network: none
 grace_period: 5
 ```
 
-- Supply a name, image, command argument list, positive integer CPUs and
-  memory. Use a shell explicitly for pipelines or redirection. The container
-  runs as your uid and gid with capabilities dropped and a PID limit.
-- Sizes accept bytes and integer binary units like `256MiB` or `4Gi`.
-  Shared memory (`resources.shm`) defaults to a quarter of memory, up to
-  2 GiB. `resources.burst: true` allows spare CPU time while retaining the
-  CPU reservation. Omit GPU settings.
-- Network defaults to `on` (Docker bridge). Set `none` for isolation.
-  The stop grace period defaults to 30 seconds and accepts 0 through 300.
-- `project` defaults to the job file's directory name. Optional `tags`
-  merge with `TRACTI_TAG`. Priority is `high`, `normal` (default), `low`
-  or `idle`. Omit placement to allow any enrolled node.
-- `outputs` defaults to `/outputs`. For a configured volume, add
-  `volumes: [{name: data, target: /data}]`. Write access requires
-  `read_only: false` on both sides. Use separate absolute mount targets
-  that do not overlap each other, `/work` or `/run/secrets`.
-- Treat the YAML, argv and `env` mapping as public metadata. For a secret
-  use a name, for example `secrets: [HF_TOKEN]`. Put the value in a flat
-  TOML map in `secrets.toml` in the worker state directory, owned by you
-  with mode 0600. Only give secrets to trusted code. Docker stores them
-  in container configuration. The worker screens literal matches in
-  logs and outputs, but transformed values can escape. Replacing the
-  store can make old logs and outputs unreadable.
+- Every job needs a name, an image, a command given as a list of
+  arguments, a positive whole number of CPUs and an amount of memory.
+  The command does not go through a shell, so call a shell explicitly,
+  as the example does, if you need pipelines or redirection. The
+  container runs as your uid and gid, with capabilities dropped and a
+  limit on the number of processes.
+- Sizes accept bytes or whole numbers with binary units, such as `256MiB`
+  or `4Gi`. Shared memory (`resources.shm`) defaults to a quarter of the
+  job's memory, up to 2 GiB. `resources.burst: true` lets the job use
+  spare CPU time while still reserving its CPUs. Leave out GPU settings.
+- Networking defaults to `on`, which uses the Docker bridge network. Set
+  `network: none` to isolate the job. `grace_period` is how many seconds
+  a stopping job has to exit. It defaults to 30 and accepts 0 through 300.
+- `project` defaults to the name of the directory that contains the job
+  file. Any `tags` you set are merged with those in `TRACTI_TAG`.
+  `priority` is `high`, `normal` (the default), `low` or `idle`. Without
+  `placement`, the job can run on any enrolled node.
+- The output directory, `outputs`, defaults to `/outputs`. To mount a
+  volume configured in the worker policy, add
+  `volumes: [{name: data, target: /data}]`. A volume is writable only if
+  both the policy and the job set `read_only: false`. Mount targets must
+  be separate absolute paths that do not overlap each other, `/work` or
+  `/run/secrets`.
+- Everything in the YAML, including the command arguments and the `env`
+  mapping, is public metadata. To pass a secret, list only its name, for
+  example `secrets: [HF_TOKEN]`. Put the value in `secrets.toml` in the
+  worker state directory, as a flat TOML map of names to values. The file
+  must be owned by you and have mode 0600. Give secrets only to code you
+  trust, because Docker stores their values in the container's
+  configuration. The worker screens logs and outputs for literal copies
+  of a secret, but a value the job has transformed can get through.
+  Replacing the secret store can make older logs and outputs unreadable.
 
 ### What goes into /work
 
-Snapshot packaging uses `/usr/bin/git`. If Git is installed elsewhere,
-set `TRACTI_GIT` to the trusted executable's absolute path.
+Tracti packages the snapshot with `/usr/bin/git`. If Git is installed
+elsewhere, set `TRACTI_GIT` to the absolute path of a Git executable you
+trust.
 
-By default the submitter packages Git-tracked files from the repository
-containing the job file. It includes current modifications, omits deleted
-files and skips untracked files. To add specific untracked files use
-`source: {mode: worktree, include: [scripts/new.py, params.json]}`.
-Use explicit file names relative to the repository root. Outside Git an
-include list is required, relative to the job file's directory.
+By default, the command that submits the job packages the Git-tracked
+files of the repository that contains the job file. It includes your
+uncommitted changes to those files, leaves out tracked files you have
+deleted and skips untracked files. To add particular untracked files,
+list them: `source: {mode: worktree, include: [scripts/new.py, params.json]}`.
+Give explicit file names relative to the repository root. Outside a Git
+repository an include list is required, and its paths are relative to the
+job file's directory.
 
-`source: {mode: head}` uses the exact committed blobs and executable bits.
-`--head` overrides YAML source settings, including extra paths. It fails
-without a reproducible commit. With `source: {mode: none}`, the job runs
-from the image alone. Snapshots mount read-only at the working directory
-`/work`. Review inputs before submitting. Suspected credential files produce
-a warning and are **still included**.
+`source: {mode: head}` packages exactly the committed file contents and
+executable bits instead. The `--head` flag overrides the source settings
+in the YAML, including any extra paths, and fails if there is no
+reproducible commit. With `source: {mode: none}`, the job runs from the
+image alone. A snapshot is mounted read-only at `/work`, which is also
+the working directory. Review your inputs before you submit. Files that
+look like credentials produce a warning and are **still included**.
 
-Snapshots accept UTF-8 regular files with ustar-compatible names, at most
-64 path components, 16,384 entries and 50 MiB including tar padding.
-Links, special files, submodules and `.git` paths are rejected. The
-recorded SHA-256 identifies the archive. The dirty flag compares the
-packaged files with the pinned commit. Trees without a commit are dirty
-and show `unborn` or `no-git` in the commit field.
+A snapshot may contain only UTF-8 regular files with ustar-compatible
+names. It is limited to 64 path components per name, 16,384 entries and
+50 MiB including tar padding. Links, special files, submodules and paths
+inside `.git` are rejected. The recorded SHA-256 identifies the archive.
+The dirty flag records whether the packaged files differ from the commit
+they were packaged from. A tree without a commit is always dirty, and its
+commit field shows `unborn` (a repository with no commits yet) or
+`no-git` (no repository).
 
 ## Submit and follow
 
@@ -164,83 +209,118 @@ tracti jobs wait 1
 tracti jobs fetch 1 --to results
 ```
 
-Use the job ID returned by submit. `plan` packages locally and shows
-the resolved input, hashes, eligible nodes and exclusion reasons. It
-makes no reservation or upload. A plan pinned with `--node` contacts
-only that worker. When a worker is busy or offline, an unpinned plan
-can still show candidates elsewhere. Check the `excluded` entries for
-`unreachable`. Before uploading, `submit` checks your
-key and queue limit. It checks them again when enqueueing.
-Reuse the same key to retry a submission. A different resolved job under
-the same key fails. Without a key each invocation generates a fresh one.
+Use the job ID that `submit` returns. `plan` packages your files locally
+and shows the resolved input, its hashes, the nodes that could run the
+job and the reason each other node is excluded. It makes no reservation
+and uploads nothing. A plan pinned to a node with `--node` contacts only
+that worker. When a worker is busy or offline, a plan without `--node`
+can still show candidates elsewhere, so check the `excluded` entries for
+`unreachable`.
+
+The idempotency key identifies one submission. Before uploading
+anything, `submit` checks your key and your queue limit, and it checks
+both again when it adds the job to the queue. To retry a submission,
+reuse the same key. Submitting a different resolved job under a key that
+is already used fails. Without a key, each invocation generates a fresh
+one.
 
 `plan`, `submit` and `run` accept `--name`, `--project`, `--priority`,
-`--cpus`, `--memory`, `--node`, `--head` and `--idempotency-key`.
-Overrides apply before resource defaults. To run in the foreground use
+`--cpus`, `--memory`, `--node`, `--head` and `--idempotency-key`. These
+overrides apply before resource defaults are filled in. To run a job in
+the foreground, use
 
 ```sh
 tracti jobs run -f job.yaml --local
 ```
 
-This pins placement to the enrolled local node and streams logs. Ctrl-C
-requests cancellation. If the queue is temporarily busy, the command
-keeps trying to record the request. If the scheduler has no owner,
-`run --local` drives the **whole queue** until the job finishes. Otherwise
-it follows the existing owner and can take over when that owner stops.
-When the followed job finishes, the foreground owner stops scheduling
-before reading the last logs. Shutting down the server or foreground
-scheduler interrupts its worker calls. Other running containers continue.
-The next scheduler reconciles interrupted launches. Queued jobs
-wait for another owner. Start `tracti serve` to continue dispatch and
-reconcile any jobs that finished in the meantime.
+This pins placement to the enrolled local node and streams the logs to
+your terminal. Ctrl-C requests cancellation. If the queue is briefly
+busy, the command keeps trying until the request is recorded. If no
+scheduler owns the queue, `run --local` becomes its owner and drives the
+**whole queue**, not only your job, until your job finishes. Otherwise it
+follows the existing owner and can take over when that owner stops. When
+your job finishes, the foreground owner stops scheduling before it reads
+the last of the logs.
 
-`list` shows state, node, exit code and pending reason in one queue read.
-Repeat `--state` for multiple states. `--finished-limit N` keeps the N most
-recent completions among matches, including failures and cancellations.
-Completion is when the queue first records a terminal outcome. A later
-confirmed exit stays on the attempt.
-Use zero to see only unfinished jobs. `--newest-first` sorts by submission
-time. Without flags the list contains every visible job in ID order.
-Each JSON row includes the last attempt if any, its reservation, timestamps
-and exit evidence, and pending cancellation, removal and resolution flags.
-An older server may omit this summary.
+Shutting down the server or a foreground scheduler interrupts its calls
+to workers, but other running containers continue. The next scheduler
+reconciles any launches that were interrupted. Queued jobs wait for
+another owner. Start `tracti serve` to continue dispatch and to reconcile
+any jobs that finished in the meantime.
 
-`show ID` adds
-attempts, recent events, inputs and collection status. Use `show ID --json`
-for the full detail. `logs ID` reads retained logs.
-On a terminal, logs preserve printable text, newlines and tabs. They
-escape other controls, invalid bytes, line and paragraph separators and all Unicode format characters,
-including direction marks and zero-width characters. Human-readable job
-fields and errors also escape format characters. Redirection and pipes preserve the
-original bytes. Use `logs ID --raw` only if you trust everything that
-could have written to the log. It allows terminal control sequences.
-Add `--follow` to poll until terminal. Docker rotates logs, so offsets
-can shift. `cancel ID` cancels a queued job immediately or requests a
-fenced stop. A remote request returns once the queue records the change.
-Repeating `cancel` while the job is `cancel_requested` leaves the pending
-stop alone. The scheduler retries unconfirmed stops. Use `show ID` for
-progress or `wait ID` to poll for the outcome. Neither drives the queue.
-Both `wait` and `run` return the container status. Cancellation returns 130, launch
-failure without a container exit returns 125 and a resolved loss returns
-126. An OOM with exit code zero returns 137. Check the job state to
-distinguish a container that returned the same number.
+`list` shows each job's state, node, exit code and pending reason, all
+from one read of the queue. Repeat `--state` to include several states.
+A job is `uncertain` when the queue cannot confirm what happened to it on
+the worker, for example because the reply to its launch was lost or its
+container is missing. The queue then keeps its reservation and places no
+new jobs on that node until the question is settled (see [Manage the
+node and resolve uncertainty](#manage-the-node-and-resolve-uncertainty)).
 
-Out-of-memory detection is best effort. Docker can publish the flag
-late or miss it. For exit 137 without the flag, the worker checks for
-an OOM event for that container, then rechecks the flag if needed. The same code can result from
-a forced stop. Without positive evidence, `show` reports `OOM unknown`.
-In JSON, `oom_evidence` is `inspect`, `event` or `unknown`. The legacy
-`oom` boolean is true for a confirmed OOM. False is inconclusive.
+`--finished-limit N` keeps only the N most recent completions among the
+matching jobs, counting failures and cancellations as completions. A job
+completes when the queue first records a terminal (final) outcome for
+it. An exit that the worker confirms later is kept on the attempt and
+does not change that time. Use `--finished-limit 0` to see only
+unfinished jobs. `--newest-first` sorts by submission time. Without
+flags, the list contains every visible job in ID order.
 
-All commands except the protocol endpoint support `--json`. The token,
-public key and authorization line print as JSON strings. The CLI
-prints the API response. `logs` emits one compact JSON object per chunk
-with base64 bytes. Its optional `total` gives the length of one worker
-read for a bounded tail request. A session can reuse that read. Rotation
-can change the bytes at an offset even if the length stays the same.
-Jobs with secrets omit the length. `run --json` streams logs on stderr
-and prints the final job detail on stdout. An accepted removal prints JSON `null`,
-including when remote cleanup is still pending.
+Each time the scheduler sends a job to a worker is an *attempt*. Attempts
+are numbered from 1 and written `JOB.NUMBER`, so `7.1` is the first
+attempt of job 7. A job gets a new attempt when, for example, a worker
+refuses the previous one for lack of capacity. Each JSON row from `list`
+includes the job's last attempt, if there is one, with its reservation,
+timestamps and exit evidence. It also includes flags for a pending
+cancellation, removal or resolution. An older server may leave this
+summary out.
+
+`show ID` adds the job's attempts, recent events, inputs and collection
+status. Use `show ID --json` for the full detail. `logs ID` reads the
+logs the worker has retained.
+
+On a terminal, `logs` preserves printable text, newlines and tabs. It
+escapes other control characters, invalid bytes, line and paragraph
+separators and all Unicode format characters, including direction marks
+and zero-width characters. Human-readable job fields and errors also
+escape format characters. When you redirect or pipe the output, `logs`
+writes the original bytes. Use `logs ID --raw` only if you trust
+everything that could have written to the log, because it lets terminal
+control sequences through. Add `--follow` to keep polling until the job
+reaches a terminal state. Docker rotates logs, so offsets can shift.
+
+`cancel ID` cancels a queued job immediately. For a job that has been
+sent to a worker, it requests a fenced stop. A *fence* is a lasting
+record on the worker that an attempt must never start, so a launch
+request that arrives late cannot start it after the stop. A remote
+`cancel` returns once the queue has recorded the change. While the job is
+`cancel_requested`, running `cancel` again leaves the pending stop alone.
+The scheduler retries stops that the worker has not confirmed. Use
+`show ID` to follow progress or `wait ID` to poll for the outcome;
+neither of them drives the queue.
+
+Both `wait` and `run` return the container's exit status. Cancellation
+returns 130, a launch failure without a container exit returns 125, and
+a resolved loss returns 126. An out-of-memory kill with exit code zero
+returns 137. A container can exit with one of these numbers itself, so
+check the job's state to tell the cases apart.
+
+Out-of-memory (OOM) detection is best effort, because Docker can set its
+OOM flag late or not at all. For exit 137 without the flag, the worker
+looks for an OOM event for that container, then checks the flag again if
+needed. A forced stop can also produce exit 137. Without positive
+evidence, `show` reports `OOM unknown`. In JSON, `oom_evidence` is
+`inspect`, `event` or `unknown`. The older `oom` boolean is true for a
+confirmed OOM; false is inconclusive.
+
+Every command except the protocol endpoint (`jobs agent`) supports
+`--json`, and the CLI prints the API response. The token, the public key
+and the authorization line print as JSON strings. `logs` emits one
+compact JSON object per chunk, with the bytes in base64. Its optional
+`total` gives the log length seen by one worker read, for a bounded tail
+request, and a session can reuse that read. Rotation can change the bytes
+at an offset even if the length stays the same. Jobs with secrets leave
+the length out. `run --json` streams logs on stderr and prints the final
+job detail on stdout. An accepted removal prints JSON `null`, including
+when cleanup on a remote worker is still pending.
 
 ## Compute by project and node
 
@@ -249,272 +329,309 @@ tracti jobs stats --since 24h
 tracti jobs stats --since all --json
 ```
 
-The default is seven days. The same durations as `tracti usage --since`
-work here, including `today`. Each group shows job and attempt counts by
-latest outcome, queue wait and reserved core-hours, memory GiB-hours and
-GPU-hours. A retry adds an attempt. A job counts once per project and
-once on each node it used. A worker that never received a queued job
-gets no share of that job's unassigned wait.
+The default range is seven days. The same durations as `tracti usage
+--since` work here, including `today`. Each group shows job and attempt
+counts by latest outcome, queue wait, and reserved core-hours, memory
+GiB-hours and GPU-hours. A retry adds an attempt. A job counts once per
+project and once on each node it used. A worker that never received a
+queued job gets no share of the time that job waited before it was
+assigned.
 
-Time is split at the range boundary. Two cores reserved for half an hour
-in range contribute one core-hour regardless of CPU utilization. A running
-attempt with a confirmed start counts through the current time. Finished
-compute requires a confirmed start and end. Uncertain and lost attempts
-have separate counts and contribute no estimated runtime. Reconciliation
-can replace an uncertain result with a confirmed one. If a worker later
-confirms both times for a lost attempt, the report includes its runtime.
-The job stays lost and keeps its original finish order.
+Time is split at the edges of the range. The figures measure
+reservations, not utilization: two cores reserved for half an hour within
+the range contribute one core-hour however busy the CPUs were. A running
+attempt with a confirmed start counts up to the current time. A finished
+attempt counts only if both its start and its end are confirmed.
+Uncertain and lost attempts are counted separately and contribute no
+estimated runtime. Reconciliation can later replace an uncertain result
+with a confirmed one. If a worker later confirms both times for a lost
+attempt, the report includes its runtime, but the job stays lost and
+keeps its original place in the finish order.
 
-Stats use the same fixed start and end as the queue display. During
-cancellation or loss resolution, a worker can confirm those times
-before the scheduler can release the reservation.
-Each time can be off by the delay of the reply carrying it, or by the
-full interval between its lower bound and receipt if the worker clock
-steps before the reply or an older worker omits its clock sample.
+Stats use the same fixed start and end times that the queue displays.
+During cancellation or loss resolution, a worker can confirm those times
+before the scheduler is able to release the reservation. Each time can be
+off by the delay of the reply that carried it. It can be off by the whole
+interval between its lower bound and the reply's arrival if the worker's
+clock jumps before the reply, or if an older worker leaves out its clock
+sample.
 
-The queue keeps accounting history across output expiry and `jobs rm`.
-The report stays separate from usage, plan meters and sync.
-Pre-release draft databases are incompatible and require fresh jobs state.
+The queue keeps accounting history after outputs expire and after
+`jobs rm`. The report is separate from usage, plan meters and sync.
+Pre-release draft databases are incompatible and require fresh jobs
+state.
 
 ## Retrieve and clean up
 
-Wait for a stable result before fetching. `fetch ID` defaults to
-`job-ID/`. Use `--to DIR` to choose a directory and `--force` to replace
-regular files. **Use a destination only you can write to**, including
-its subdirectories. Keep the tree in place while downloading. The CLI
-creates new directories privately and refuses links. It checks the total
-logical size before creating the destination. The default is 10 GiB.
-To raise it, use `tracti jobs fetch 1 --to results --max-size 20GiB`.
-Allow space for sparse files to expand. The CLI checks
-file sizes and available SHA-256 digests before publishing each file.
-A truncated manifest fails. A late error can leave earlier verified files
-in place. Large files or manifests can exceed the worker's hash budget.
+Wait for a stable result before you fetch. `fetch ID` writes to
+`job-ID/` by default. Use `--to DIR` to choose the directory and `--force`
+to replace existing regular files. **Use a destination only you can write
+to**, including its subdirectories, and keep the tree in place while the
+download runs. The CLI creates new directories privately and refuses
+links. Before it creates the destination, it checks the total logical
+size of the outputs against a limit, 10 GiB by default. To raise it, use
+`tracti jobs fetch 1 --to results --max-size 20GiB`. Allow space for
+sparse files to expand. Before publishing each file, the CLI checks its
+size and its SHA-256 digest, where one is available. A truncated manifest
+(the worker's list of output files) makes the fetch fail. An error late
+in a fetch can leave earlier verified files in place. Large files or
+manifests can exceed the worker's hashing budget.
 
-The last attempt's container, logs and shared output tree expire together
-after the scheduler observes completion. The default is seven days.
-Collection runs while the scheduler is active. Remote `rm ID` records a
-request to remove a finished job. If the worker needs to clean up, the
-scheduler collects the data and removes the entry after confirmation.
-Check `show ID` for pending cleanup or errors. Fix any filesystem problem
-and let the scheduler retry. A missing container requires a recorded exit
-or a worker fence. The job disappears after removal. Its ID and key stay
-reserved.
+The last attempt's container, its logs and the shared output tree expire
+together, by default seven days after the scheduler observes that the job
+has completed. Collection, which removes them from the worker, runs while
+the scheduler is active. On a remote client, `rm ID` records a request to
+remove a finished job. If the worker needs to clean up, the scheduler
+collects the data and removes the job's entry once the worker confirms.
+Check `show ID` for pending cleanup or errors. If there is a filesystem
+problem, fix it and let the scheduler retry. If the container is missing,
+cleanup needs a recorded exit or a fence on the worker. After removal the
+job disappears, but its ID and idempotency key stay reserved.
 
-Without a remote URL the CLI can issue a new stop, fence or cleanup
-itself, even with the scheduler stopped. Run the scheduler to retry a
-pending stop or complete an earlier remote request. After a failed local
-cleanup, retry `rm` to remove the entry.
+Without a remote URL, the CLI can issue a new stop, fence or cleanup
+itself, even while the scheduler is stopped. You need a running scheduler
+to retry a pending stop or to complete a request made earlier from a
+remote client. After a failed local cleanup, run `rm` again to remove the
+entry.
 
-Unreferenced archives and worker snapshots age out under the retention
-setting. Cleanup runs on scheduler ticks and worker inventory checks.
-Active jobs keep their snapshots. Published archives, worker trees and
-partial uploads all get at least one minute of grace, even with
-`retention_secs = 0`. If the worker loses a staged snapshot before
-creating the container, the scheduler stages it again. These retries
-share `max_launch_refusals` with capacity refusals. There is no aggregate
-disk quota. The fence journal persists.
+Snapshot archives that no job references, and the snapshot trees unpacked
+on workers, age out under the retention setting. Cleanup runs on
+scheduler ticks and when the worker checks its inventory. Active jobs keep
+their snapshots. Published archives, worker trees and partial uploads all
+get at least one minute of grace, even with `retention_secs = 0`. If the
+worker loses a staged snapshot (one already copied to it) before it
+creates the container, the scheduler stages it again. These retries count
+against `max_launch_refusals`, together with capacity refusals. There is
+no overall disk quota. The worker's journal of fences is kept
+permanently.
 
 ## Manage the node and resolve uncertainty
 
-- `drain NODE` pauses new placements. Existing jobs continue.
-  `resume NODE` allows placement again when the node is healthy.
-- `nodes` compares reservations with the last reported CPU, memory and
-  GPU pools. A question mark means unknown. A pending fence is shown
-  separately from other inventory conflicts. JSON includes device names
-  when reported and `in_pool` for each GPU. A visible GPU alone does
-  not enable GPU jobs. Use `nodes probe` to contact workers. Check each
-  result separately. A worker with both remote request slots occupied
+Prefix each command in this section with `tracti jobs`.
+
+- `drain NODE` stops new jobs from being placed on a node. Jobs already
+  there continue. `resume NODE` allows placement again once the node is
+  healthy.
+- `nodes` compares reservations with the CPU, memory and GPU pools each
+  worker last reported. A question mark means a value is unknown. A
+  pending fence is shown separately from other inventory conflicts. In
+  JSON, the output includes device names when the worker reports them and
+  `in_pool` for each GPU. A visible GPU alone does not enable GPU jobs.
+  Use `nodes probe` to contact the workers, and check each result
+  separately. A worker whose two remote request slots are both in use
   reports `unreachable` for that probe.
-- `nodes remove NODE` requires all active reservations to clear. Fetch or
-  remove finished jobs first if possible. An SSH route can be retired
-  with a pending forced-loss fence. Re-enrolling the same worker restores
-  access to retained logs and outputs even under a new node name. The
-  same fence is still required. Local routes
-  require all fences to clear before removal.
-- A missing, unconfirmed or ambiguous launch blocks placement on the node.
-  A matching later observation can restore progress. Use `show ID` to find
-  the current attempt, written as `JOB.NUMBER`.
-- `resolve-lost 7.1` asks the worker to stop and permanently fence that
-  exact uncertain attempt. A remote call saves the request for the
-  scheduler. The job keeps its reservation until the worker confirms
-  the fence. Confirmation marks the job lost without retry. Use `show`
-  to check the pending request and `wait` for the result.
+- `nodes remove NODE` requires all active reservations on the node to
+  clear, so fetch or remove finished jobs first if you can. A node reached
+  over SSH can be removed while a forced-loss fence is still pending. A
+  *forced loss* is an attempt you have declared lost without the worker's
+  confirmation, described below. If you enroll the same worker again,
+  even under a new node name, you regain access to its retained logs and
+  outputs, and the same fence is still required. A local node can be
+  removed only after all its fences have cleared.
+- A launch that is missing, unconfirmed or ambiguous blocks new placements
+  on its node. A matching observation later can restore progress. Use
+  `show ID` to find the current attempt, written as `JOB.NUMBER`.
+- `resolve-lost 7.1` asks the worker to stop that exact uncertain attempt
+  and fence it permanently. From a remote client, the request is saved
+  for the scheduler to carry out. The job keeps its reservation until the
+  worker confirms the fence. Confirmation marks the job lost, and it is
+  not retried. Use `show` to check the pending request and `wait` for the
+  result.
 - Use `resolve-lost 7.1 --force` only if you accept that **the container
   may still be running** and writing outputs. A fresh SSH check must
   establish one of the following.
-  - The orchestrator cannot resolve the name or its TCP connection
-    is refused, unreachable or times out on every address. If any address
-    would have less than 500 ms to connect, the check stops without evidence.
+  - The orchestrator cannot resolve the worker's name, or its TCP
+    connection is refused, unreachable or times out on every address. If
+    any address would have less than 500 ms to connect, the check stops
+    without evidence.
   - TCP connects and OpenSSH reports a changed host key for that exact
-    destination host. A missing known-host entry does not qualify.
-    Investigate key changes independently.
-  - SSH authenticates and the probe receives no answer by its deadline.
+    destination host. A missing known-hosts entry does not qualify.
+    Investigate a key change separately.
+  - SSH authenticates and the probe receives no answer before its
+    deadline.
 
   A timeout proves only that no answer arrived. An unusable local key,
-  failed authentication, any worker reply or an unclassified exit cannot
-  authorize the override. The confirmation names the evidence. The
-  orchestrator checks again before committing and refuses changed evidence.
-  Both variants accept `--yes` to skip the prompt. Forced loss still needs
-  a fresh check and records the evidence in the job history. It releases
-  the reservation without retry. The worker stays blocked until it
-  confirms the fence, including after re-enrollment.
-
-Prefix each command above with `tracti jobs`.
+  failed authentication, any reply from the worker or an unclassified
+  exit cannot authorize the override. The confirmation prompt names the
+  evidence. The orchestrator checks again before committing and refuses
+  if the evidence has changed. Both forms of `resolve-lost` accept
+  `--yes` to skip the prompt. A forced loss still needs a fresh check,
+  and it records the evidence in the job's history. It releases the
+  reservation, and the job is not retried. The worker stays blocked until
+  it confirms the fence, including after you enroll it again.
 
 ## More than one machine
 
-**Keep remote execution disabled pending a decision on listener
-authentication and independent review.** These setup instructions
-describe the candidate for Linux CPU jobs. The orchestrator owns the
-queue. A client packages files locally and talks
-to the orchestrator over HTTP. The orchestrator alone connects to workers
-over SSH. None of these roles needs a usage sync peer.
+Remote workers are implemented and reviewed. They have been tested only
+against stand-ins for SSH and Tailscale and have not yet run on a real
+second machine. **Keep remote execution disabled pending a decision on
+listener authentication**, described below. These instructions describe
+the setup for Linux CPU jobs. The orchestrator owns the queue. A client
+packages files locally and talks to the orchestrator over HTTP. Only the
+orchestrator connects to workers, over SSH. None of these roles needs a
+usage sync peer.
 
 **Plain HTTP cannot verify which process holds the port.** The tailnet
-encrypts the connection and authenticates the machine. The client has
+encrypts the connection and authenticates the machine, but the client has
 no proof that `tracti serve` accepted it. While the service is down,
-another local account can bind the port, capture the bearer and submitted
-data, and reuse the bearer against the real service when it returns.
-Loopback has the same risk. The endpoint checks and the examples below
-do not prevent this. Keep remote credentials off such a listener.
+another local account can bind the port, capture the bearer token and the
+submitted data, and reuse the token against the real service when it
+returns. Loopback has the same risk. The endpoint checks and the examples
+below do not prevent this. Keep remote credentials off such a listener.
 
-Use only machines and accounts you trust with your Docker access and
+Use only machines and accounts that you trust with your Docker access and
 the data you send. **Exactly-once launch and fencing rely on honest
 workers.** A lying worker could start a job, claim it refused the launch
-and hide the container. Another worker could then run a duplicate. A false
-stop or fence acknowledgement could leave a job writing outputs after
-the queue has released its capacity.
+and hide the container, and another worker could then run a duplicate. A
+false acknowledgement of a stop or fence could leave a job writing
+outputs after the queue has released its capacity.
 
 ### Orchestrator
 
-Use the `[orchestrator]` settings above on one machine. Only enable
-`[worker]` there if you want to run containers there too. Protect the
-state directory and keep it out of your source repositories. Install
-the same build of Tracti on all three machines.
+Use the `[orchestrator]` settings shown above on one machine. Enable
+`[worker]` there only if you also want to run containers on it. Protect
+its state directory and keep it out of your source repositories. Install
+the same build of Tracti on all three machines: the orchestrator, the
+worker and the client.
 
-Generate the HTTP credential and the separate worker SSH key on the
-orchestrator. Run the first command privately. Its output grants access
-to job submission, logs, outputs and worker administration when combined
-with an admitted network identity.
+On the orchestrator, generate the HTTP credential (a bearer token) and
+the separate SSH key that the orchestrator uses to reach workers. Run the
+first command where no one else can see its output. Combined with an
+admitted network identity, the token grants access to job submission,
+logs, outputs and worker administration.
 
 ```sh
 tracti jobs token
 tracti jobs key
 ```
 
-Both commands reuse the existing files in private orchestrator state.
-The key command prints only the public SSH key. Keep the private key on
-the orchestrator. Share the token **only with trusted submitting clients**.
-Keep it out of job files, mounted data, snapshots, worker secret stores,
-shell arguments and logs. Use `tracti jobs token --rotate` to replace it.
-Repeat `jobs remote add` on each trusted client after rotation. The server
-refreshes its token about every 100 ms and rejects cached credentials at
-one second of age. Work already accepted can finish. Rotate any credential
-exposed in a trace.
+Both commands reuse their existing files in the orchestrator's private
+state. `jobs key` prints only the public SSH key; keep the private key on
+the orchestrator. Share the token **only with trusted submitting
+clients**. Keep it out of job files, mounted data, snapshots, worker
+secret stores, shell arguments and logs. To replace it, run
+`tracti jobs token --rotate`, then repeat `jobs remote add` on each
+trusted client. The server rereads its token about every 100 ms and stops
+accepting a cached copy once it is one second old. Work it has already
+accepted can finish. Rotate any credential that has appeared in a trace.
 
-Once the transport is settled and reviewed, run `tracti serve` on the
-orchestrator. Use the default tailnet and loopback addresses. Binding
-beyond these networks exposes the routes on that network too. HTTP itself is unencrypted. Connect
-directly over the tailnet or loopback, never through a proxy. A wildcard
-listen address (`0.0.0.0` or `::`) disables job routes on **all**
-listeners unless `[orchestrator] allow_unspecified_listen = true`.
-Usage and scheduling continue independently. On each listener publishing
-job routes the server allows 256 concurrent connections, up to 32 per
-peer address. All loopback addresses share one allowance. Each new request
-has ten seconds for headers, including idle time after the last response,
-and ten seconds for the body. These limits also apply to new usage
-connections there. With job routes disabled the usual usage listener applies.
+Once the listener question is settled and reviewed, run `tracti serve`
+on the orchestrator with the default tailnet and loopback addresses. If
+you bind beyond these networks, the job routes are exposed on those
+networks too. HTTP itself is unencrypted, so connect directly over the
+tailnet or loopback, never through a proxy. A wildcard listen address
+(`0.0.0.0` or `::`) disables job routes on **all** listeners unless you
+set `[orchestrator] allow_unspecified_listen = true`. Usage and
+scheduling continue either way.
 
-Job routes require the token even on direct loopback. Otherwise the
-calling tailnet device must belong to the same login as the orchestrator.
-Shared and tagged devices are refused. Usage `--allow-login` and
-`allow_logins` grant no job rights. A job with networking can reach tailnet
-services as its worker machine, including this server's usage API and
-allocation writes. It cannot access job routes without the jobs token.
-A local relay that strips proxy headers leaves the token as the only
-evidence of who sent the request. A wrong token skips the identity query
-and may get a faster denial than a valid token from an ineligible peer.
+On each listener that publishes job routes, the server accepts at most
+256 concurrent connections, and at most 32 from one peer address. All
+loopback addresses share one allowance. Each new request has ten seconds
+to send its headers, counting idle time after the previous response on
+the same connection, and then ten seconds to send its body. These limits
+also apply to new usage connections on that listener. Where job routes
+are disabled, the usual usage listener applies.
+
+Job routes require the token, even over direct loopback. For a request
+that does not come over loopback, the calling tailnet device must also
+belong to the same Tailscale login as the orchestrator. Shared and tagged
+devices are refused. The usage settings `--allow-login` and
+`allow_logins` grant no job rights. A job with networking can reach
+tailnet services as its worker machine, including this server's usage API
+and allocation writes, but it cannot use the job routes without the jobs
+token. A local relay that strips proxy headers leaves the token as the
+only evidence of who sent a request. A wrong token skips the identity
+query, so it may be denied faster than a valid token from a peer that is
+not eligible.
 
 ### Worker
 
-Set up the worker policy above on the Docker machine. The forced agent
-uses `~/.config/tracti/jobs.toml` and `~/.local/share/tracti/worker`
-under the account's home directory. It uses `/usr/bin/docker`.
-Run this on the worker with the single public line from `jobs key`
-in place of the example.
+Set up the worker policy shown above on the machine that runs Docker.
+When the orchestrator connects over SSH, the worker runs as a *forced
+agent*: the command that SSH runs for the orchestrator's key, whatever
+the connection asks for. The forced agent uses
+`~/.config/tracti/jobs.toml` and `~/.local/share/tracti/worker` under the
+account's home directory, and it uses `/usr/bin/docker`. Run this on the
+worker, replacing the example with the single public-key line that
+`jobs key` printed.
 
 ```sh
 tracti jobs worker authorize 'ssh-ed25519 AAAA… tracti-jobs'
 ```
 
-If you keep policy or state elsewhere, supply absolute paths with
-`--config` and `--state` on that command. Inspect the one line it
+If you keep the policy or state elsewhere, pass their absolute paths to
+that command with `--config` and `--state`. Inspect the one line it
 prints. It starts with `restrict,command=` and pins this installation's
-absolute path to `jobs agent --forced`. The worker owner adds that line
-to the intended account's `~/.ssh/authorized_keys` after review. Tracti
-never edits it. Keep this key separate from sync and interactive access.
+absolute path to `jobs agent --forced`. The worker's owner reviews that
+line and adds it to the intended account's `~/.ssh/authorized_keys`;
+Tracti never edits that file. Keep this key separate from the keys you
+use for sync and interactive access.
 
-Before authorizing the key, check the worker account.
+Before you authorize the key, check the worker account.
 
 - Use an OpenSSH server that enforces the forced command and `restrict`.
   Disable user-supplied environments (`PermitUserEnvironment no`) and
-  limit `AcceptEnv` to harmless values. Never accept shell, loader,
-  search path or program overrides.
-- Check the login shell and its startup files, including any system
-  hooks that run before the forced command. They must be trusted, quiet
-  and independent of client input.
-- Only the owner or a trusted administrator may control the executable,
-  its installation path and every parent directory. Apply the same rule
-  to shell startup files, policy, state and SSH configuration. Keep them
-  outside writable job mounts.
+  limit `AcceptEnv` to harmless values. Never accept variables that
+  override the shell, the loader, search paths or programs.
+- Check the login shell and its startup files, including any system hooks
+  that run before the forced command. They must be trusted, print nothing
+  and not depend on anything the client sends.
+- Only the owner or a trusted administrator may be able to change the
+  executable, its installation path and every parent directory. The same
+  rule applies to shell startup files, policy, state and SSH
+  configuration. Keep all of them outside writable job mounts.
 
-The agent clears its environment, uses `/` as its working directory,
-sets umask `077` and closes inherited descriptors above standard error.
-These precautions start only after the shell launches the agent.
+The agent clears its environment, uses `/` as its working directory, sets
+umask `077` and closes inherited file descriptors above standard error.
+These precautions take effect only after the shell has started the agent.
 
 ### Enrollment and submission
 
-First verify the worker's SSH host key independently and pin it in
-the orchestrator account's known hosts. Use a real hostname or address.
-Worker SSH uses TCP port 22. Jobs ignore SSH configuration aliases,
-forwarding and agent identities.
-From the orchestrator, enroll and probe the worker.
+First, verify the worker's SSH host key independently and pin it in the
+known-hosts file of the orchestrator's account. Use a real host name or
+address. Worker SSH uses TCP port 22. Jobs ignore SSH configuration
+aliases, forwarding and agent identities. Then, from the orchestrator,
+enroll and probe the worker.
 
 ```sh
 tracti jobs nodes add build --ssh user@worker.example.ts.net
 tracti jobs nodes probe
 ```
 
-Check reachability, enrollment, protocol, worker policy and Docker.
-NVIDIA runtime registration is diagnostic only. An incompatible
-protocol cannot run jobs. On a lost launch reply, the queue holds the
-reservation and pauses placements on that node. Wait for inspection
-to confirm the original container before considering manual resolution.
-A failed launch alone never permits forced loss.
+Check the probe's results for reachability, enrollment, protocol, worker
+policy and Docker. NVIDIA runtime registration is reported for diagnosis
+only. A worker with an incompatible protocol cannot run jobs. If the
+reply to a launch is lost, the queue holds the reservation and pauses
+placements on that node. Wait for the scheduler's inspection of the
+worker to confirm the original container before you consider resolving
+the attempt by hand. A failed launch alone never permits a forced loss.
 
 ### Client
 
-Transfer the one-line token through a private channel. On the client,
-register the exact destination from a private file or pipe. Run this
-command again to replace its credential.
+Send the one-line token to the client through a private channel. On the
+client, register the exact orchestrator URL, reading the token from a
+private file or a pipe. Run the same command again to replace the stored
+credential.
 
 ```sh
 tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
 ```
 
-This stores a mode 0600 file beside `jobs.toml`, keyed by scheme, host
-and port. Equivalent IPv6 spellings use one file. Omit the final dot
-from DNS names. Keep the directory private. A crash or a filesystem that refuses
-cleanup during a save can leave a private `.tracti-jobs-credential-<random>.tmp` file there.
-Later saves leave that file alone. If directory sync fails
-after replacement, the command reports that the new credential is in
-place. A crash could still undo that change. The old shared `jobs.token` file
-is ignored. Never paste a token into an argument.
+This stores the token in a file with mode 0600 beside `jobs.toml`, one
+file per scheme, host and port. Equivalent spellings of an IPv6 address
+share one file. Leave the final dot off DNS names. Keep the directory
+private. A crash, or a filesystem that refuses cleanup during a save, can
+leave a private `.tracti-jobs-credential-<random>.tmp` file there, and
+later saves leave that file alone. If syncing the directory fails after
+the file is replaced, the command reports that the new credential is in
+place, but a crash could still undo the change. The old shared
+`jobs.token` file is ignored. Never paste a token into a command-line
+argument.
 
-Set `[client] orchestrator` on **client machines** in their `jobs.toml`.
-Leave it unset on the orchestrator itself for local queue administration.
-Setting it there sends even `tracti jobs nodes add` through the remote
-client.
+Set `[client] orchestrator` in `jobs.toml` on **client machines**. Leave
+it unset on the orchestrator itself, so that you can administer the
+local queue there. If you set it on the orchestrator, even
+`tracti jobs nodes add` goes through the remote client.
 
 ```toml
 [client]
@@ -527,58 +644,60 @@ tracti jobs submit -f job.yaml --node build --idempotency-key example-001
 tracti jobs list
 ```
 
-`--remote URL` overrides this setting. Both clients treat a blank
-configured URL as unset. Remote commands read only the client table.
-Without a remote URL the CLI opens the local queue and validates host
-settings. An unregistered URL fails before a request.
-The client connects directly to loopback or to an address that local
-Tailscale reports for another device of the same owner. It checks the
-exact address it will dial. Human output names the orchestrator on
-stderr.
+`--remote URL` overrides this setting. The CLI and the desktop app both
+treat a blank configured URL as unset. Remote commands read only the
+`[client]` table. Without a remote URL, the CLI opens the local queue and
+validates the host settings. A URL you have not registered fails before
+any request is sent. The client connects directly, either to loopback or
+to an address that the local Tailscale reports for another device of the
+same owner, and it checks the exact address it will dial. Human-readable
+output names the orchestrator on stderr.
 
 `run --local`, `worker` (including `worker authorize`), `agent`, `token`,
-`key` and `remote add` always run locally, even with a remote URL
-configured. Remote registration and remote queue commands need the
-config path and can run without a local worker data directory.
+`key` and `remote add` always run locally, even when a remote URL is
+configured. Registering a remote and running remote queue commands need
+the config path but not a local worker data directory.
 
-The desktop shares this file, the exact endpoint exceptions and saved
-credentials. Its `--jobs URL` flag takes precedence over Settings › Jobs,
-then `[client] orchestrator`. If all three are empty, the Jobs view stays
-unconfigured.
+The desktop app shares this file, the endpoint exceptions described next
+and the saved credentials. It takes the orchestrator from its `--jobs
+URL` flag first, then from Settings › Jobs, then from `[client]
+orchestrator`. If all three are empty, the Jobs view stays unconfigured.
 
-If you have independently secured another endpoint, you can add
+If you have secured another endpoint yourself, you can add
 `allow_unverified = ["https://queue.example.org:8443"]` under `[client]`.
-The server must accept that exact host name. For this example its local
-host name would have to be `queue.example.org` and the endpoint would
-need separate TLS support. Plain `tracti serve` does not provide TLS.
-Job routes accept a single Host with an IP literal, `localhost`, the
-server's host name, its MagicDNS label or the full name reported by
-Tailscale. If the full name is unknown when job routes open, the server
-retries about every 30 seconds. Requests using that name receive 403
-until the server learns it. The server keeps the first full name it
-learns until restart. Restart `tracti serve` after renaming the machine
-or the tailnet. A different tailnet's full name with the same label
-does not match.
-The client exception bypasses the same-owner network check for that exact URL and allows
-ordinary name resolution. You still have to register its token. The
-endpoint receives that credential and all submitted data. Plain HTTP on
-an untrusted network exposes both to anyone who can intercept traffic.
+This exception skips the same-owner network check for that exact URL and
+allows ordinary name resolution. You still have to register its token.
+The endpoint receives that credential and all submitted data, and plain
+HTTP on an untrusted network exposes both to anyone who can intercept the
+traffic.
 
-Local, loopback and tailnet submissions share one owner, queue limits
-and idempotency keys. The submitting machine and connection type are
-recorded for attribution.
+The server must accept that exact host name. In this example its local
+host name would have to be `queue.example.org`, and the endpoint would
+need separate TLS support; plain `tracti serve` does not provide TLS.
+Job routes accept a request only with a single Host header naming an IP
+literal, `localhost`, the server's host name, its MagicDNS label or the
+full name that Tailscale reports. If the full name is unknown when the
+job routes open, the server retries about every 30 seconds, and requests
+using that name receive 403 until the server learns it. The server keeps
+the first full name it learns until it restarts, so restart
+`tracti serve` after renaming the machine or the tailnet. A different
+tailnet's full name with the same label does not match.
+
+Local, loopback and tailnet submissions share one owner, and so share
+queue limits and idempotency keys. The queue records the submitting
+machine and the connection type for attribution.
 
 An interrupted submission retries with the same key. After a persistent
-failure use the same explicit key and unchanged inputs to retry by hand.
-Chunk transfers retry the current offset in the same invocation. A new
-fetch starts over and still verifies sizes and available digests. Reads
-of running jobs can change while downloading. Use stable completed
-outputs for reproducible results.
+failure, retry by hand with the same explicit key and unchanged inputs.
+A chunk transfer retries the current offset within the same invocation. A
+new `fetch` starts over and still verifies sizes and available digests.
+The outputs of a running job can change while you download them, so use
+the stable outputs of a completed job for reproducible results.
 
 The server handles queue requests separately from calls that wait on
-workers. Up to two such calls can wait on one destination at a time.
-The client uses these limits per HTTP operation, including any automatic
-retry.
+workers, and at most two such calls can wait on one destination at a
+time. The client applies these limits to each HTTP operation, including
+any automatic retry.
 
 | Operation | Seconds |
 | --- | ---: |
@@ -587,20 +706,23 @@ retry.
 | Probe nodes | 85 |
 | Add a node, plan, read logs or outputs, get a manifest | 145 |
 
-Polling and transfers can take longer. Remote control requests return
-after the queue commits. The scheduler completes pending worker actions.
-After an interrupted, malformed or mismatched reply the outcome may be
-unknown even if the command reported an error. Check `jobs show ID`,
-`jobs list` or `jobs nodes` before retrying.
+Polling and transfers are made of many operations, so they can take
+longer. Remote control requests return after the queue commits them, and
+the scheduler then completes any pending work on the worker. After an
+interrupted, malformed or mismatched reply, the outcome may be unknown
+even if the command reported an error. Check `jobs show ID`, `jobs list`
+or `jobs nodes` before you retry.
 
 ## Locations
 
-`TRACTI_JOBS_CONFIG` overrides the file beside `TRACTI_CONFIG` (normally
-`$XDG_CONFIG_HOME/tracti/jobs.toml` or `~/.config/tracti/jobs.toml`).
-`TRACTI_JOBS_STATE` overrides the private, owner-only `worker/` beside
-`TRACTI_DB` (normally `~/.local/share/tracti/worker`). Keep the state
-directory mode 0700 and its parents under your control. The queue and
-archive store live in `orchestrator/` inside it. Protect these files
-together. Deleting state can lose ownership, fences or job history.
-Usage sync never transfers job state. See the [developer guide](dev/jobs.md)
-for recovery and protocol details.
+`TRACTI_JOBS_CONFIG` overrides the jobs configuration file, which is
+normally beside the file named by `TRACTI_CONFIG`
+(`$XDG_CONFIG_HOME/tracti/jobs.toml` or `~/.config/tracti/jobs.toml`).
+`TRACTI_JOBS_STATE` overrides the state directory, which is normally the
+private, owner-only `worker/` beside `TRACTI_DB`
+(`~/.local/share/tracti/worker`). Keep the state directory at mode 0700
+and its parents under your control. The queue and the archive store live
+in `orchestrator/` inside it, so protect these files together. Deleting
+the state can lose ownership, fences or job history. Usage sync never
+transfers job state. See the [developer guide](dev/jobs.md) for recovery
+and protocol details.
