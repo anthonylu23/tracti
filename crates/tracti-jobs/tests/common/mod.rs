@@ -1,14 +1,14 @@
+use super::{Clock, TestWorker, parse_yaml};
 use chrono::{TimeZone, Utc};
 use std::sync::Arc;
-use tracti_jobs::{Clock, FakeWorker, parse_yaml};
 use tracti_model::jobs::*;
 
 pub fn clock() -> Clock {
     Arc::new(|| Utc.timestamp_millis_opt(1_800_000_000_000).unwrap())
 }
 
-pub fn worker() -> Arc<FakeWorker> {
-    Arc::new(FakeWorker::new(
+pub fn worker() -> Arc<TestWorker> {
+    Arc::new(TestWorker::new(
         WorkerPolicy {
             enabled: true,
             pool: ResourcePool {

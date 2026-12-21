@@ -36,7 +36,7 @@ pub struct DockerWorker {
     root: PathBuf,
     config: PathBuf,
     docker: OsString,
-    sample: fn(Option<bool>) -> AdmissionEvidence,
+    sample: Box<dyn Fn(Option<bool>) -> AdmissionEvidence + Send + Sync>,
 }
 
 impl DockerWorker {
@@ -45,7 +45,7 @@ impl DockerWorker {
             root,
             config,
             docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
-            sample: evidence::sample,
+            sample: Box::new(evidence::sample),
         }
     }
 
@@ -482,3 +482,6 @@ impl Session<'_> {
         Ok(AgentReply::Collected)
     }
 }
+
+#[cfg(test)]
+mod tests;
