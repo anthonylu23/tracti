@@ -257,8 +257,9 @@ oversized identifiers and device lists in Hello or inventory as protocol
 errors before the worker can influence placement, provisional reservations
 or bypass counts. The controller still checks the complete launch frame
 before dispatch. Malformed and oversized frames are protocol errors. Fail
-an oversized inventory or manifest as a whole. Check frame size before decoding. Log, artifact and output byte fields
-use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
+an oversized inventory as a whole. The worker bounds manifests before
+encoding the response. Check frame size before decoding. Log, artifact
+and output byte fields use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
 artifact limit apply to decoded bytes. Offsets, file sizes and digests
 also refer to the original bytes.
 
@@ -279,9 +280,11 @@ also refer to the original bytes.
   The in-process scheduler uses injected workers by name and does not run SSH.
   Removing a routing entry never transfers ownership.
 - Launch verifies the spec digest, policy, artifact presence and reservation.
-  Admission, create and start share the worker lock with stop. Launch returns
-  evidence and the container observation. A replay cannot restart an exited
-  or collected attempt.
+  Admission, create and start serialize with stop and fence intent. Launch
+  returns evidence and the container observation. A replay cannot restart
+  an exited or collected attempt. Outputs belong to the job and persist
+  across attempts. A new attempt requires the same spec digest as earlier
+  runs and cannot overlap a live or unresolved attempt of the same job.
 - Inspect returns all owned containers. Wait accepts at most 5 seconds.
   Stop and Fence accept at most 300 seconds of grace. Both serialize with
   launch and prevent late starts. Stop refuses to infer an outcome for a
@@ -296,9 +299,15 @@ also refer to the original bytes.
   empty chunk with the requested offset unchanged and `eof` set.
 - Artifact presence and sequential upload chunks use SHA-256, verified at
   the final chunk. Tests can stage artifacts directly at the fake.
-- `OutputManifest` lists an attempt's files by relative path, size and
-  SHA-256. `ReadOutput` reads one bounded chunk by attempt and relative
-  path. Both use `OutputPath`, which rejects absolute paths, empty or
+- `OutputManifest` lists the job's files by relative path and size. The
+  SHA-256 field is optional. Both workers visit at most 4096 entries per
+  call, counting directories encountered during traversal, and leave room
+  in the 1 MiB frame for the response envelope. `truncated` signals that
+  either limit cut the listing short. Only files up to 8 MiB receive a
+  digest, with at most 32 MiB hashed per call. Omitting a digest alone
+  does not set `truncated`. `ReadOutput` reads one bounded chunk. Supply
+  a retained attempt id for either operation and a relative path for reads.
+  Both use `OutputPath`, which rejects absolute paths, empty or
   dot components (`.` or `..`), backslashes and NUL at construction and
   decoding.
   A bulk transport may replace chunk reads later.
@@ -363,9 +372,14 @@ usage database path (including a `TRACTI_DB` override). Usually this is
 control. Do not replace it to switch controllers. Losing the directory
 also loses the worker identity and fences.
 
-- `launch.lock` serializes requests across processes. Wait releases the
-  lock between polls. Docker subprocesses inherit a duplicate of the lock
-  as stdin so an interrupted agent leaves the lock with the executing CLI.
+- `launch.lock` protects policy and journal transitions, admission and
+  create/start across processes. Only create and start inherit the lock
+  on stdin in case the agent dies during the operation. Inventory and
+  host probes run outside it. The worker rereads the journal and policy
+  under lock and repeats sampling if either changed. Wait sleeps unlocked.
+  Log and output reads, hashing, artifact uploads and output cleanup run
+  outside this lock. Reads discard results if the job changed meanwhile.
+  A per-job file lock serializes stop, fence and collection for that job.
 - `journal.json` stores a 128-bit random worker id, enrolled controller
   and an entry per deterministic attempt name. Each change writes a
   temporary file, syncs it, renames it and syncs the directory. Failure
@@ -376,19 +390,32 @@ also loses the worker identity and fences.
   validates the digest, artifact, exact reservation, current policy,
   inventory and host evidence. It records acceptance with the digest and
   reservation before create. Only that invocation may start the container.
-  A missing accepted attempt holds its full reservation until resolved.
+  Host I/O errors during preparation leave the exchange uncertain. A
+  missing accepted attempt holds its full reservation until resolved,
+  unless a confirmed exit was already journaled. The worker records
+  natural exits on observation, including immediately after start.
   A Docker `created` observation has neither start nor exit. A replay may
   observe the same container, including a fast exit. It cannot start it.
-- Stop removes a created container or stops a live one and confirms exit.
-  A missing accepted attempt needs Fence for loss resolution. Ambiguous
-  CLI failures return no positive acknowledgement. Reconcile with Inspect
-  before making any terminal decision.
-- Collect requires a matching exited attempt. It records removal intent
-  before `docker rm --volumes` and records completion after output cleanup.
+- Stop and Fence persist `stopping` before releasing the launch lock for
+  Docker removal or the grace wait. Replays are refused during this interval.
+  The worker reacquires the lock to confirm the result. Retry after an
+  interruption. Stop removes a created container or stops a live one and
+  confirms exit. A missing accepted attempt needs Fence for loss resolution.
+  Ambiguous CLI failures return no positive acknowledgement. Reconcile
+  with Inspect before making any terminal decision.
+- Collect accepts a matching exited, dead or removing container. It records
+  removal intent before `docker rm --volumes` and completion after output
+  cleanup.
   A retry can finish interrupted cleanup even after the container vanished.
   Completed collection returns `not_found` on repetition. Protocol 1 has
   no output retention switch. The last retained attempt's collection
-  removes the job's shared output directory. Cached snapshots remain.
+  removes the job's shared output directory. Cleanup pins directories
+  with `openat2`, restores owner permissions on worker-owned directories
+  and unlinks entries relative to the parent descriptor. It never follows
+  guest links or crosses mounts. A filesystem failure records
+  `CleanupFailed` and returns `output_cleanup_failed` with the attempt and
+  OS error number when available. Fix the cause and retry Collect.
+  Cached snapshots remain.
 
 ### Docker boundary and admission
 
@@ -408,8 +435,11 @@ The image and argv follow an explicit end of options.
 The worker verifies those labels again in the listing before using a
 full 64-digit hex id. Inspect must confirm the id, owner labels,
 `tracti.job`, `tracti.attempt`, `tracti.digest`, expected name and journal
-entry. Unknown or conflicting observations fail the exchange. All
-container operations use verified ids. The result of create must agree
+entry. Unknown ownership or conflicting labels fail the exchange.
+Unrecognized Docker states appear in `unconfirmed_status` with no inferred
+start or exit and still count against capacity. Fence and Collect can
+target dead or removing containers by verified id for non-forced removal.
+All container operations use verified ids. The result of create must agree
 with the filtered listing, inspection and exact mount set before start.
 
 Bind mounts disable recursive submounts. Sources are a verified snapshot
@@ -420,6 +450,9 @@ explicit write request against read-only policy is refused. Keep volume
 roots and their parents trusted and stable throughout create. The worker
 checks both original and canonical paths and excludes the Docker socket,
 `~/.ssh`, `~/.config`, worker state and their ancestors and descendants.
+It protects both the environment home and the account home returned by
+`/usr/bin/getent passwd` for the effective uid. It canonicalizes each home
+before appending protected names, even if those directories are absent.
 Only regular files and directories qualify. Mount fields containing CSV
 delimiters, quotes or line breaks are refused.
 
@@ -428,8 +461,10 @@ must report Linux, runc and support for memory, swap, CPU quota, shares
 and PID limits. Admission uses MemAvailable and credits only anonymous
 memory in a matching container cgroup. Missing attribution gives zero
 credit. A ten-second full memory stall average of at least 1%, missing
-pressure evidence or zero available memory pauses admission.
-NVIDIA probes only report device evidence. Missing runtime registration
+or invalid pressure evidence (including non-finite values) or zero
+available memory pauses admission. The two NVIDIA queries share a
+two-second deadline. A failed query gives no evidence for its fields.
+Blank process rows are skipped. Missing runtime registration
 means unavailable. Registration without qualification means unknown.
 This phase advertises no allocatable GPU ids and never requests devices.
 See [data sources](data-sources.md#linux-jobs-worker) for fields and units.
@@ -443,6 +478,8 @@ root entry and leading `./`. Directory names may end in one slash.
 The SHA-256 covers every archive byte including padding. Offset zero
 restarts a partial upload in `artifacts/<sha256>.part`. Only a verified
 final chunk can publish a tree at `artifacts/<sha256>/` by atomic rename.
+A per-digest lock protects chunk writes, verification and unpacking.
+Each digest has its own temporary extraction directory.
 
 The worker checks raw headers and writes entries into a fresh private
 directory. Absolute paths, empty or dot components, backslashes, all
@@ -457,17 +494,25 @@ expanded file bytes, 16384 entries and 64 components per path.
 `secrets.toml` in the worker directory is a flat TOML map of names to
 nonempty strings. The opened file must be regular, owned by the worker,
 mode 0600, at most 1 MiB and opened without following a symlink.
-Secret values are limited to 64 KiB each. Names that could control
-the Docker client, loader or program search are restricted. Values
-are supplied only to the create subprocess via its environment and
+The reader checks the file size and reads at most 1 MiB plus a single
+overflow byte. Secret values are limited to 64 KiB each. The worker
+rejects names that can control the Docker client, loader, locale,
+program search, proxies or telemetry, including `LD_*`, `LC_*`,
+`GCONV_PATH`, `GLIBC_TUNABLES`, `HTTP_PROXY` and `OTEL_*` regardless of
+case. Only the create subprocess receives the values via its environment
+and
 `-e NAME`. Docker's container configuration therefore contains those
 values. Treat Docker access as privileged. The worker only inspects
 selected fields and never requests the environment.
 
 The journal keeps names and the store's inode, device and change time
-for secret-bearing attempts. Reads fail closed after store rotation or
-if literal secret bytes occur in the requested data including adjacent
-chunk boundaries. A job can still disclose credentials itself, including
+for secret-bearing attempts, including collected writers. Logs, output
+chunks and manifest paths use the union of names for the job. The store
+must match every recorded writer version. Replace the store atomically.
+An in-place rewrite in the same filesystem timestamp tick can escape
+detection. Literal matches fail closed when they overlap the requested
+bytes, even across chunk boundaries. Adjacent matches entirely outside
+the requested range leave it readable. A job can still disclose credentials
 through transformed data, the network or Docker's own logs. Trust the
 workload with every secret named in the job.
 
@@ -477,9 +522,10 @@ offset and drains the rest with bounded memory. A failed command yields
 no payload. Offsets refer to the currently retained stream and may shift
 on rotation. Output reads and manifest traversal use Linux `openat2`
 beneath the job's directory descriptor, rejecting symlinks, mount
-crossings and multiply linked files. Hashes stream up to the observed
-file size. Manifest and inventory frames are never truncated to fit.
-Read after exit for stable contents.
+crossings and multiply linked files. Pending directories are stored as
+relative paths and reopened from the pinned root. Hashing stops at the
+observed file size within the limits above. Read after exit for stable
+contents.
 
 The CPU contract tests run with both the in-memory worker and a fake
 Docker executable. The CLI suite exercises fresh agent processes. Set
