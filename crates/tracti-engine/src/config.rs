@@ -16,7 +16,7 @@
 //! label = "personal"
 //!
 //! [pricing]
-//! auto_refresh = true                 # check models.dev daily
+//! auto_refresh = true                 # check models.dev hourly
 //! file = "~/.config/tracti/pricing.toml"   # optional overrides, same format as pricing/*.toml
 //!
 //! [[peers]]                     # machines to pull usage from, over SSH

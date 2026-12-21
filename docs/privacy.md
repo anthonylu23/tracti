@@ -71,10 +71,11 @@ Local usage reads and `tracti pricing` can fetch the public Anthropic,
 OpenAI, Google and OpenRouter catalogs from
 `https://models.dev/experimental/v2.0/providers/{anthropic,openai,google,openrouter}.json`.
 The TUI, desktop app and server check in the background. Each provider
-is due once a day, or after 15 minutes following a failure. The requests
+is due once an hour, or after 15 minutes following a failure. The requests
 are independent of which providers or models you use. The service sees
-your IP address and a `tracti` user agent. No account, model selection,
-credentials or usage data are sent. The local database keeps parsed
+your IP address, a `tracti` user agent and the version tag (ETag) it sent
+with the catalog downloaded earlier that day, if any. No account, model
+selection, credentials or usage data are sent. The local database keeps parsed
 price tables including active overrides, refresh timestamps and error
 codes. Peer exports exclude the catalog.
 
