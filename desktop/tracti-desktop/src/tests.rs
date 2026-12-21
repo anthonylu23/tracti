@@ -796,3 +796,332 @@ fn switching_channels_requires_fresh_auto_update_consent() {
         UpdateChannel::Stable
     );
 }
+
+// ------------------------------------------------------------------ jobs
+//
+// Over a synthetic `JobsApi` (`tracti_view::jobs::sample`): no
+// orchestrator, no network, no real job.
+
+use tracti_model::jobs::{JobId, JobsApi};
+use tracti_view::jobs::sample::SampleJobs;
+use tracti_view::jobs::{Link, Problem, Slot};
+
+/// A state on the Jobs view, answered synchronously by `sample`.
+fn jobs_runtime(sample: &SampleJobs) -> (tempfile::TempDir, Runtime<State>) {
+    let (d, mut s) = state();
+    let api = sample.clone();
+    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.use_link(Link::new(Box::new(move || {
+        Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
+    })));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    (d, rt)
+}
+
+/// Every text on screen.
+fn texts(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
+}
+
+fn y(rt: &Runtime<State>, key: &str) -> f32 {
+    rt.find(key).unwrap_or_else(|| panic!("no element {key}")).1
+}
+
+#[test]
+fn the_queue_lists_running_then_queued_in_api_order_then_finished() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let ids: Vec<u64> = rt.state.jobs.order().iter().map(|j| j.0).collect();
+    // Running (4, 5), queued in the API's order (6, 7, 8), then finished,
+    // newest first (2 failed last, 3 cancelled, 1 succeeded first).
+    assert_eq!(ids, [4, 5, 6, 7, 8, 2, 3, 1]);
+    let order = [
+        "jobs-group-running",
+        "job-4",
+        "job-5",
+        "jobs-group-queued",
+        "job-6",
+        "job-7",
+        "job-8",
+        "jobs-group-finished",
+        "job-2",
+        "job-3",
+        "job-1",
+    ];
+    for w in order.windows(2) {
+        assert!(y(&rt, w[0]) < y(&rt, w[1]), "{} above {}", w[0], w[1]);
+    }
+    let t = texts(&rt);
+    for want in [
+        "2 running · 3 queued",
+        "desk",
+        "build",
+        "gpu-box",
+        "unreachable",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    assert!(rt.find("jobs-nodes").is_some() && rt.find("jobs-node-2").is_some());
+}
+
+#[test]
+fn a_queued_job_shows_why_it_waits() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x == "waits: cpu pool"));
+    assert!(t.iter().any(|x| x == "waits: memory pool"));
+    // And in its detail.
+    click(&mut rt, "job-6");
+    assert_eq!(rt.state.jobs.selected, Some(JobId(6)));
+    assert!(rt.find("job-detail").is_some());
+    assert!(texts(&rt).iter().any(|x| x.contains("cpu pool")));
+}
+
+#[test]
+fn hostile_log_bytes_are_shown_as_visible_escapes() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    assert!(rt.find("job-log").is_some());
+    let t = texts(&rt);
+    let raw = |c: char| t.iter().any(|x| x.contains(c));
+    for c in ['\u{1b}', '\u{202e}', '\u{7}', '\u{fffd}'] {
+        assert!(!raw(c), "no raw {:?} on screen", c);
+    }
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"\u{1b}[31mwarning") && x.contains(r"\u{202e}elif.txt")),
+        "the hostile line, escaped"
+    );
+    assert!(t.iter().any(|x| x.contains(r"\xff")));
+    // More output arrives: the tail follows from its offset.
+    sample.append_log(running, b"epoch 25/60 \x1b[2Kdone\n");
+    rt.update(|s, _| {
+        s.poll(10.0);
+    });
+    rt.frame(1.0 / 60.0);
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x.contains(r"epoch 25/60 \u{1b}[2Kdone")));
+    assert!(!t.iter().any(|x| x.contains('\u{1b}')));
+}
+
+#[test]
+fn cancel_is_sent_only_after_confirming() {
+    let sample = SampleJobs::new(Utc::now());
+    let queued = sample.queued_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", queued.0));
+    click(&mut rt, "job-cancel");
+    assert!(rt.find("job-cancel-confirm").is_some(), "asks first");
+    assert!(sample.cancels().is_empty(), "nothing sent yet");
+    // Keep it: nothing is sent, and the question goes.
+    click(&mut rt, "job-cancel-keep");
+    assert!(rt.find("job-cancel-confirm").is_none());
+    assert!(sample.cancels().is_empty());
+    // Closed another way (Escape clears it): still nothing sent.
+    click(&mut rt, "job-cancel");
+    rt.update(|s, _| s.jobs.confirm = None);
+    rt.frame(1.0 / 60.0);
+    assert!(sample.cancels().is_empty());
+    // A confirmation for another job never cancels this one.
+    rt.update(|s, _| s.jobs.confirm = Some(JobId(4)));
+    rt.update(|s, _| s.confirm_cancel_job());
+    assert!(sample.cancels().is_empty(), "the confirmation named job 4");
+    // Confirmed: exactly one cancellation, for the job shown.
+    click(&mut rt, "job-cancel");
+    click(&mut rt, "job-cancel-confirm-button");
+    assert_eq!(sample.cancels(), [queued]);
+    rt.frame(1.0 / 60.0);
+    // The board reloaded: it is cancelled and can't be cancelled again.
+    assert!(rt.find("job-cancel").is_none());
+    let j = rt.state.jobs.selected_job().unwrap();
+    assert_eq!(j.state, tracti_model::jobs::JobState::Cancelled);
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_last_board_marked_stale() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    assert!(rt.find("jobs-stale").is_none() && rt.find("jobs-error").is_none());
+    sample.fail(Some(tracti_model::ApiError::unavailable(
+        "connection refused \u{1b}[2J(desk:7878)",
+    )));
+    click(&mut rt, "refresh");
+    assert!(rt.find("jobs-error").is_some(), "the error line");
+    assert!(rt.find("jobs-stale").is_some(), "marked stale");
+    assert!(rt.find("job-4").is_some(), "the old rows stay");
+    let t = texts(&rt);
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"refused \u{1b}[2J(desk:7878)"))
+    );
+    assert!(
+        !t.iter().any(|x| x.contains('\u{1b}')),
+        "remote text escaped"
+    );
+    // It answers again: fresh, and the error goes.
+    sample.fail(None);
+    click(&mut rt, "refresh");
+    assert!(rt.find("jobs-error").is_none() && rt.find("jobs-stale").is_none());
+}
+
+#[test]
+fn no_orchestrator_points_to_settings() {
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    s.jobs
+        .use_link(Link::new(crate::backend::jobs_opener(None)));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("jobs-unconfigured").is_some());
+    assert!(rt.find("jobs-table").is_none());
+    click(&mut rt, "jobs-open-settings");
+    assert_eq!(rt.state.view, View::Settings);
+    assert!(rt.find("jobs-orchestrator-input").is_some());
+}
+
+#[test]
+fn a_missing_credential_shows_only_the_command_that_saves_one() {
+    let (_d, mut s) = state();
+    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.use_link(Link::new(Box::new(|| {
+        Err(Problem::NoCredential {
+            url: "http://desk:7878".into(),
+        })
+    })));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("jobs-credential-command").is_some());
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|x| x == "tracti jobs token | tracti jobs remote add http://desk:7878")
+    );
+    assert!(rt.find("jobs-table").is_none() && rt.find("jobs-error").is_none());
+}
+
+#[test]
+fn settings_choose_the_orchestrator_unless_the_flag_does() {
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-jobs").is_some());
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new(" http://antpc:7878 ".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "http://antpc:7878");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://antpc:7878"));
+    // `--jobs` wins for the run; the setting is still saved.
+    rt.update(|s, _| {
+        s.jobs
+            .configure(Some("http://desk:7878".into()), "http://antpc:7878");
+        s.jobs.field = rune::TextEdit::new("http://other:7878".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "http://other:7878");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://desk:7878"));
+}
+
+#[test]
+fn the_board_reloads_only_while_visible_but_an_open_log_follows() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    rt.update(|s, _| {
+        s.poll(100.0);
+    });
+    let gets = sample.gets();
+    rt.update(|s, _| {
+        s.poll(102.0);
+    });
+    assert_eq!(sample.gets(), gets, "not yet");
+    rt.update(|s, _| {
+        s.poll(106.0);
+    });
+    assert!(sample.gets() > gets, "the board and detail reloaded");
+    // Another view: the board waits, the open job's log still follows.
+    click(&mut rt, "nav-overview");
+    let gets = sample.gets();
+    sample.append_log(running, b"epoch 25/60\n");
+    rt.update(|s, _| {
+        s.poll(200.0);
+    });
+    assert_eq!(sample.gets(), gets, "no board while hidden");
+    assert!(
+        rt.state
+            .jobs
+            .log
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("epoch 25/60")
+    );
+}
+
+/// A jobs orchestrator that never answers holds up no usage view: the two
+/// workers are separate threads.
+#[test]
+fn a_blocked_jobs_backend_does_not_hold_up_usage() {
+    use std::sync::mpsc;
+    use std::time::{Duration as StdDuration, Instant};
+    let (_d, mut s) = state();
+    let api = s.api.clone().unwrap();
+    let (req_tx, req_rx) = mpsc::channel();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    std::thread::spawn(move || tracti_view::worker::serve(Box::new(api), None, req_rx, rep_tx));
+    s.tx = Some(req_tx);
+    s.replies = Some(rep_rx);
+    // The jobs worker blocks opening its client until released.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let sample = SampleJobs::new(Utc::now());
+    let api = sample.clone();
+    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.start_with(
+        Box::new(move || {
+            let _ = gate_rx.recv();
+            Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
+        }),
+        Arc::new(|| {}),
+    );
+    s.set_view(View::Jobs);
+    assert!(s.jobs.is_pending(Slot::Board));
+    // Now a usage view.
+    s.set_view(View::Projects);
+    s.refresh(false);
+    let start = Instant::now();
+    let mut t = 0.0;
+    while s.projects.is_none() {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(20),
+            "usage waited on jobs"
+        );
+        std::thread::sleep(StdDuration::from_millis(10));
+        t += 0.01;
+        s.poll(t);
+    }
+    assert!(s.jobs.is_pending(Slot::Board), "jobs still blocked");
+    assert!(s.jobs.board.is_none());
+    // Released: the board arrives.
+    gate_tx.send(()).unwrap();
+    s.set_view(View::Jobs);
+    let start = Instant::now();
+    while s.jobs.board.is_none() {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(20),
+            "board never came"
+        );
+        std::thread::sleep(StdDuration::from_millis(10));
+        t += 0.01;
+        s.poll(t);
+    }
+}
