@@ -86,7 +86,7 @@ impl Default for HostSettings {
 pub fn validate_local(spec: &JobSpec) -> ApiResult<()> {
     const ARG: usize = 128 * 1024;
     if spec.resources.gpus != 0 {
-        return Err(ApiError::invalid("GPU launches arrive in phase 3"));
+        return Err(ApiError::invalid("GPU launches are not supported"));
     }
     if spec.command.iter().any(|a| a.len() >= ARG)
         || spec.image.len() >= ARG

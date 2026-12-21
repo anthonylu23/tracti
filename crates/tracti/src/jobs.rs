@@ -667,6 +667,30 @@ fn show(detail: &JobDetail) {
     }
 }
 
+fn inventory_age(elapsed: chrono::TimeDelta) -> String {
+    if elapsed.num_milliseconds() < 0 {
+        "inventory (clock skew)".into()
+    } else {
+        format!("inventory {}s ago", elapsed.num_seconds())
+    }
+}
+
+#[test]
+fn inventory_age_detects_subsecond_clock_skew() {
+    for ms in [-1000, -999, -1] {
+        assert_eq!(
+            inventory_age(chrono::TimeDelta::milliseconds(ms)),
+            "inventory (clock skew)"
+        );
+    }
+    for ms in [0, 1, 999, 1000] {
+        assert_eq!(
+            inventory_age(chrono::TimeDelta::milliseconds(ms)),
+            format!("inventory {}s ago", ms / 1000)
+        );
+    }
+}
+
 fn nodes(items: &[JobNode]) {
     let mut table = render::table(&[
         "name",
@@ -727,14 +751,7 @@ fn nodes(items: &[JobNode]) {
                 Some(NodeProbe {
                     observed_at: Some(at),
                     ..
-                }) => {
-                    let age = (chrono::Utc::now() - *at).num_seconds();
-                    if age < 0 {
-                        "inventory (clock skew)".into()
-                    } else {
-                        format!("inventory {age}s ago")
-                    }
-                }
+                }) => inventory_age(chrono::Utc::now() - *at),
                 Some(_) => "live".into(),
                 None => "unknown".into(),
             },

@@ -477,6 +477,17 @@ fn cli_cancel_follow_restart_resolution_and_foreground() {
 }
 
 #[test]
+fn gpu_launch_error_states_current_support() {
+    let f = Fixture::new(false);
+    f.write(
+        "code/gpu.yaml",
+        &IMAGE.replace("cpus: 1", "cpus: 1, gpus: 1"),
+    );
+    let out = f.call(&["plan", "-f", "gpu.yaml"], 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GPU launches are not supported"));
+}
+
+#[test]
 fn cli_snapshot_without_git_warnings_and_secret_boundaries() {
     let f = Fixture::new(false);
     f.enroll();
