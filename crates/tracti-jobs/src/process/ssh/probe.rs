@@ -242,6 +242,11 @@ mod tests {
                 Some(Tcp::Failed(e)) if e == evidence
             ));
         }
-        assert!(connect(vec![addr], end, |_, _| Err(io::ErrorKind::PermissionDenied.into())).is_none());
+        assert!(
+            connect(vec![addr], end, |_, _| Err(
+                io::ErrorKind::PermissionDenied.into()
+            ))
+            .is_none()
+        );
     }
 }

@@ -289,3 +289,48 @@ impl Orchestrator {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn serving_cache_drops_revoked_generations() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut queue = Orchestrator::open(
+        directory.path(),
+        OrchestratorSettings {
+            controller_id: "owner".into(),
+            max_queued_per_submitter: 32,
+            max_running_per_submitter: 8,
+            bypass_limit: 1,
+            max_launch_refusals: 1,
+        },
+        BTreeMap::new(),
+        Arc::new(chrono::Utc::now),
+    )
+    .unwrap();
+    queue.set_local("/usr/bin/false".into(), Arc::default());
+    let serving = queue.serving();
+    let other = Store::open(directory.path(), "owner").unwrap();
+    for generation in 1..=2 {
+        let node = JobNode {
+            name: "box".into(),
+            worker_id: "same".into(),
+            ssh: "user@box".into(),
+            generation,
+            command: None,
+            probe: None,
+            draining: false,
+            last_contact: None,
+            blocked: None,
+        };
+        other.tx(|db| db.put_node(&node)).unwrap();
+        drop(serving.route(&node).unwrap());
+        assert_eq!(serving.remote.links.lock().unwrap().len(), 1);
+        if generation == 1 {
+            other.tx(|db| db.remove_node("box")).unwrap();
+            assert!(serving.nodes().unwrap().is_empty());
+        } else {
+            serving.remove_node("box").unwrap();
+        }
+        assert!(serving.remote.links.lock().unwrap().is_empty());
+    }
+}
