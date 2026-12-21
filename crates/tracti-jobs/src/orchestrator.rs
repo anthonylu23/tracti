@@ -61,7 +61,7 @@ pub struct Queue {
 // Release every unsent reservation on early returns and unwind. If the
 // database itself is unavailable the durable rows are retried before the
 // next owner's first inspection. A delivery already begun has no such row.
-type Delivery = (String, AttemptId, Arc<dyn Worker>, AgentRequest);
+type Delivery = (JobNode, AttemptId, Arc<dyn Worker>, AgentRequest);
 struct Batch<'a> {
     queue: &'a Orchestrator,
     known_unsent: Mutex<BTreeSet<AttemptId>>,
@@ -594,7 +594,7 @@ impl Orchestrator {
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
                         db.reserve_delivery(attempt)?;
-                        prepared.push((node.worker_id.clone(), attempt, worker, request))
+                        prepared.push((node.clone(), attempt, worker, request))
                     }
                     Err(reason) => {
                         let record = records
@@ -678,7 +678,7 @@ impl Orchestrator {
 
     fn deliver(&self, launches: Vec<Delivery>, batch: &Batch<'_>) -> ApiResult<()> {
         let mut blocked = BTreeSet::new();
-        for (worker_id, attempt, worker, request) in launches {
+        for (node, attempt, worker, request) in launches {
             if self.stopping() {
                 break;
             }
@@ -693,10 +693,10 @@ impl Orchestrator {
                 if !dispatching(&record, attempt) {
                     return Ok(false);
                 }
-                if blocked.contains(&worker_id)
-                    || schedule::blocked_by_attempt(&worker_id, &db.records()?)
+                if blocked.contains(&node.worker_id)
+                    || schedule::blocked_by_attempt(&node.worker_id, &db.records()?)
                 {
-                    blocked.insert(worker_id.clone());
+                    blocked.insert(node.worker_id.clone());
                     record.not_sent(PendingReason::InventoryConflict)?;
                     db.save(&record, (self.clock)(), record.job.pending)?;
                     return Ok(false);
@@ -735,6 +735,10 @@ impl Orchestrator {
             }
             let reply = Self::response(request_id, raw);
             self.store.tx(|db| {
+                if !db.current(&node)? {
+                    return Ok(());
+                }
+                let worker_id = node.worker_id;
                 let Some(mut record) = db.batch_record(id)? else {
                     return Ok(());
                 };

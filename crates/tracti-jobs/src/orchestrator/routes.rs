@@ -187,7 +187,10 @@ impl Orchestrator {
     pub(super) fn dispatch_background(&self, launches: Vec<Delivery>) -> ApiResult<()> {
         let mut groups: BTreeMap<String, Vec<Delivery>> = BTreeMap::new();
         for delivery in launches {
-            groups.entry(delivery.0.clone()).or_default().push(delivery);
+            groups
+                .entry(delivery.0.worker_id.clone())
+                .or_default()
+                .push(delivery);
         }
         let mut pending = self.remote.deliveries.lock().unwrap();
         for (worker, group) in groups {

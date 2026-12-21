@@ -668,7 +668,9 @@ recovers those rows before reconciliation. If saving a proven pre-write
 failure fails, restore its row in a separate transaction before retrying
 cleanup. A crash after consuming a row can leave a dispatch without proof
 either way. Treat that as uncertain.
-A launch reply can change job state only while its dispatch is current.
+The reply transaction discards a Launch reply from a retired enrollment
+before recording any evidence. A launch reply can change job state only
+while its dispatch is current.
 
 - A lost or ambiguous launch reply blocks all remaining sends to that
   worker for the rest of the tick. This holds even if cancellation has

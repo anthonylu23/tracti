@@ -1009,6 +1009,61 @@ fn launch_receipt_precedes_blocked_stop_write() {
 }
 
 #[test]
+fn retired_launch_reply_writes_no_evidence_after_reenrollment() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let worker = time.worker();
+    let client = time.open(&dir, Arc::new(Legacy(worker.clone())));
+    let original = client.nodes().unwrap().remove(0);
+    let ready = Arc::new(Barrier::new(2));
+    let gate = ready.clone();
+    let clock = time.clock();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [("node".into(), worker.clone() as Arc<dyn Worker>)].into(),
+        Arc::new(move || {
+            // Pause at receipt, after the transport and its last lease check.
+            let receipt = clock();
+            if receipt == at(0) && worker.starts() == 1 {
+                gate.wait();
+                gate.wait();
+            }
+            receipt
+        }),
+    )
+    .unwrap();
+    let id = q.submit(&request("retired")).unwrap().id;
+    thread::scope(|s| {
+        s.spawn(|| q.tick().unwrap());
+        ready.wait();
+        time.set(100);
+        let replace = || {
+            client.cancel(id)?;
+            client.remove_node("node")?;
+            client.add_node(&node("node"))
+        };
+        let result = replace();
+        ready.wait();
+        let current = result.unwrap();
+        assert_eq!(current.worker_id, original.worker_id);
+        assert_ne!(current.generation, original.generation);
+    });
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let count: u32 = db
+        .query_one("SELECT count(*) FROM worker_times", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1); // Only the exit-only Stop from the client.
+    let detail = client.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Cancelled);
+    assert!(detail.attempts[0].started_at.is_none());
+    assert_eq!(
+        detail.attempts[0].exit.as_ref().unwrap().finished_at,
+        at(100)
+    );
+}
+
+#[test]
 fn terminal_inventory_retains_contradictions_through_removal_intent() {
     struct Changed(Arc<FakeWorker>);
     impl Worker for Changed {
