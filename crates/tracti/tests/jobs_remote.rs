@@ -1,0 +1,40 @@
+#![cfg(target_os = "linux")]
+//! A separate process owns every test environment. Only loopback HTTP,
+//! fake ssh and (unless explicitly requested) synthetic Docker.
+use std::process::Command;
+
+fn run(scenario: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let result = Command::new("/usr/bin/python3")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .args([
+            "-B",
+            "tests/remote/fleet.py",
+            env!("CARGO_BIN_EXE_tracti"),
+            scenario,
+        ])
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(result.success());
+}
+
+#[test]
+fn remote_jobs_and_resumable_transfers() {
+    run("fake");
+}
+
+#[test]
+fn remote_ssh_faults_and_independent_nodes() {
+    run("faults");
+}
+
+#[test]
+fn real_docker_remote_cli() {
+    if std::env::var("TRACTI_TEST_DOCKER").as_deref() == Ok("1") {
+        run("real");
+    }
+}

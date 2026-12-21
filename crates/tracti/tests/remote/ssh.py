@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+"""Single synthetic SSH channel. No network, no shell, no real SSH."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(__file__).parent
+key = root / 'server/state/orchestrator/jobs_ed25519'
+dest = sys.argv[-2]
+options = ('-F /dev/null -T -a -x -o BatchMode=yes -o ClearAllForwardings=yes '
+           '-o ForwardAgent=no -o ForwardX11=no -o ConnectTimeout=5 '
+           '-o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes '
+           '-o IdentityAgent=none -o PreferredAuthentications=publickey '
+           '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -i').split()
+assert dest in ('user@one', 'user@two')
+assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --forced']
+assert key.stat().st_mode & 0o777 == 0o600
+host = root / dest.split('@')[1]
+if (host / 'bad-key').exists():
+    print('Host key verification failed.', file=sys.stderr)
+    sys.exit(255)
+if (host / 'refuse').exists():
+    sys.exit(255)
+
+poison = str(root / 'untrusted')
+env = dict.fromkeys(['HOME', 'PATH', 'TRACTI_DOCKER', 'TRACTI_JOBS_CONFIG', 'TRACTI_CONFIG',
+                     'TRACTI_JOBS_STATE', 'TRACTI_GIT', 'TRACTI_DB', 'XDG_DATA_HOME',
+                     'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TRACTI_TEST_JOBS_EXPIRY'], poison)
+env['SSH_ORIGINAL_COMMAND'] = 'touch ' + poison
+args = [(root / 'exe').read_text(), 'jobs', 'agent', '--forced',
+        '--state', host / 'state', '--config', host / 'jobs.toml']
+with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as agent:
+    for line in sys.stdin.buffer:
+        req = json.loads(line)
+        cmd = req['command']
+        name = cmd if isinstance(cmd, str) else next(iter(cmd))
+        offset = None if isinstance(cmd, str) else cmd[name].get('offset')
+        with (host / 'requests').open('a') as f:
+            print(os.getpid(), name, offset, file=f)
+        if (host / 'skew').exists():
+            print(json.dumps(dict(request_id=req['request_id'], protocol=42, reply='future')), flush=True)
+            break
+        if name == 'inspect' and (host / 'hold').exists():
+            (host / 'held').touch()
+            while (host / 'hold').exists():
+                time.sleep(.02)
+        agent.stdin.write(line)
+        agent.stdin.flush()
+        result = agent.stdout.readline()
+        assert result
+        if name == 'launch' and (host / 'failure').exists():
+            fault = (host / 'failure').read_text()
+            (host / 'hold').touch()
+            if fault == 'garbage':
+                print('not JSON', flush=True)
+            elif fault == 'hang':
+                (host / 'hung').touch()
+                while (host / 'hung').exists():
+                    time.sleep(.02)
+            break
+        marker = host / ('drop-' + name)
+        if offset == 65536 and marker.exists():
+            marker.unlink()
+            break
+        if name == 'read_output' and (host / 'corrupt').exists():
+            r = json.loads(result)
+            data = r['reply']['output_chunk']
+            data['bytes'] = 'AAAA' + data['bytes'][4:]
+            result = json.dumps(r).encode() + b'\n'
+        sys.stdout.buffer.write(result)
+        sys.stdout.buffer.flush()

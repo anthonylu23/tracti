@@ -394,3 +394,6 @@ fn owner(ip: IpAddr, status: &serde_json::Value, who: &serde_json::Value) -> Opt
         login: Some(login.into()),
     })
 }
+
+#[cfg(test)]
+mod tests;
