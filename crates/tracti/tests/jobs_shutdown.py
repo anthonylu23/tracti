@@ -3,7 +3,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
-import http.client
+from remote import jobs_tls
 import json
 import os
 from pathlib import Path
@@ -17,7 +17,10 @@ import time
 cli = sys.argv[1]
 root = Path(os.environ['HOME'])
 queue = root / 'state/orchestrator'
-token = subprocess.check_output([cli, 'jobs', 'token'], timeout=10).decode().strip()
+jobs_tls.Connection.directory = queue / 'tls'
+with (root / 'jobs.toml').open('a') as config:
+    config.write("\nlisten=['127.0.0.1:0']\n")
+token = subprocess.check_output([cli, 'jobs', 'token'], timeout=10).decode().strip().split('.')[1]
 data = b'fixture for replay'
 digest = hashlib.sha256(data).hexdigest()
 chunk = json.dumps(dict(sha256=digest, offset=0, last=True,
@@ -41,10 +44,10 @@ def server(**env):
         try:
             def ready():
                 assert proc.poll() is None, (root / 'server.log').read_text()
-                match = re.search(r'on 127.0.0.1:(\d+)', (root / 'server.log').read_text())
+                match = re.search(r'jobs: listening on 127.0.0.1:(\d+)', (root / 'server.log').read_text())
                 if match:
                     addr = ('127.0.0.1', int(match[1]))
-                    with contextlib.closing(http.client.HTTPConnection(*addr, timeout=3)) as conn:
+                    with contextlib.closing(jobs_tls.Connection(*addr, timeout=3)) as conn:
                         conn.request('GET', '/v1/jobs', headers=headers)
                         if conn.getresponse().status == 200:
                             proc.addr = addr
@@ -63,7 +66,7 @@ def server(**env):
 
 
 def upload(proc):
-    conn = http.client.HTTPConnection(*proc.addr, timeout=5)
+    conn = jobs_tls.Connection(*proc.addr, timeout=5)
     conn.request('PUT', '/v1/jobs/artifact', chunk, headers)
     return conn
 
@@ -94,7 +97,7 @@ echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
         request_headers = headers.copy()
 
         def status(host):
-            with contextlib.closing(http.client.HTTPConnection(*proc.addr, timeout=3)) as conn:
+            with contextlib.closing(jobs_tls.Connection(*proc.addr, timeout=3)) as conn:
                 conn.request('HEAD', '/v1/jobs', headers=dict(request_headers, Host=host))
                 return conn.getresponse().status
 
@@ -118,7 +121,7 @@ echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
         assert len(pids) == 2 and all(map(alive, pids))
         # The credential refresher must keep running during the stalled read.
         rotated = subprocess.check_output([cli, 'jobs', 'token', '--rotate'], timeout=2)
-        request_headers['Authorization'] = 'Bearer ' + rotated.decode().strip()
+        request_headers['Authorization'] = 'Bearer ' + rotated.decode().strip().split('.')[1]
         until(lambda: status('localhost') == 200, 1)
         assert status('queue.other.ts.net') == 403
         assert all(map(alive, pids))
@@ -165,7 +168,7 @@ with (root / 'gate').open('w') as gate, contextlib.closing(sqlite3.connect(queue
 # The sender never saw an acknowledgement, so replay the full last chunk.
 with server() as proc:
     def running():
-        with contextlib.closing(http.client.HTTPConnection(*proc.addr, timeout=5)) as conn:
+        with contextlib.closing(jobs_tls.Connection(*proc.addr, timeout=5)) as conn:
             conn.request('GET', '/v1/jobs/1', headers=headers)
             detail = json.load(conn.getresponse())
             assert len(detail['attempts']) == 1

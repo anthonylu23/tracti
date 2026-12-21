@@ -46,6 +46,8 @@ nix = { version="0.29.0", default-features=false }
 signal-hook = "0.3.18"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "net", "time", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tar = { version = "0.4.46", default-features = false }
 tracti-jobs = { version = "0.1.0", path = "../tracti-jobs", features = ["test-deadlines"] }
 

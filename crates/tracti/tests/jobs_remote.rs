@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
-//! A separate process owns every test environment. Only loopback HTTP,
+//! A separate process owns every test environment. Only loopback TLS,
 //! fake ssh and (unless explicitly requested) synthetic Docker.
 use std::process::Command;
+#[path = "remote/tls.rs"]
+mod tls;
 
 fn run(scenario: &str) {
     let dir = tempfile::tempdir().unwrap();
@@ -10,6 +12,7 @@ fn run(scenario: &str) {
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir.path())
         .env("TMPDIR", dir.path())
+        .env("FIXTURE_TLS", std::env::current_exe().unwrap())
         .args([
             "-B",
             "tests/remote/fleet.py",

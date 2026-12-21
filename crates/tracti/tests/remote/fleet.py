@@ -1,10 +1,10 @@
-"""CLI -> ephemeral loopback HTTP -> scheduler -> fake ssh -> locked agent."""
+"""CLI -> ephemeral loopback TLS -> scheduler -> fake ssh -> locked agent."""
 import errno
 import base64
 import hashlib
 import pty
 import tty
-import http.client
+import jobs_tls
 import http.server
 import json
 import os
@@ -88,7 +88,13 @@ placement: {nodes: [main]}
 source: {mode: worktree, include: [data]}
 """)
 (code / 'sleep.yaml').write_text(spec + "command: [sleep, '300']\nsource: {mode: none}\n")
-token = b''
+jobs_tls.Connection.directory = server / 'state/orchestrator/tls'
+token = pin = b''
+
+
+def registration():
+    return b'tj1.' + token + b'.' + pin
+
 formats = '\u061c\u200e\u200f\u200b\u200d\ufeff\U000e007f'
 
 
@@ -111,6 +117,7 @@ def call(*args, host=client, status=0, trace=False, stdin=None):
     proc = subprocess.run([exe, 'jobs', *args], cwd=code, env=env, input=stdin, capture_output=True)
     if token and args[0] != 'token':
         assert token not in proc.stderr and token not in proc.stdout
+        assert pin not in proc.stderr and pin not in proc.stdout
     if trace:
         compact = re.sub(rb'\s', b'', proc.stderr.lower())
         for i in range(len(token) - 7):
@@ -174,9 +181,11 @@ def terminal_logs(raw):
 
 
 def setup():
-    global token
-    token = call('token', host=server).stdout.strip()
-    assert len(token) == 64 and api('token', host=server).encode() == token
+    global token, pin
+    prefix, token, pin = call('token', host=server).stdout.strip().split(b'.')
+    assert prefix == b'tj1' and len(token) == len(pin) == 64
+    assert api('token', host=server).encode() == registration()
+    assert hashlib.sha256((jobs_tls.Connection.directory / 'cert.der').read_bytes()).hexdigest().encode() == pin
     pub = call('key', host=server).stdout.strip().decode()
     assert pub == api('key', host=server)
     line = call('worker', 'authorize', pub, '--config', one / 'jobs.toml', '--state', state).stdout.decode()
@@ -203,7 +212,7 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
     def forward(self):
         type(self).received += 1
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn = jobs_tls.Connection('127.0.0.1', port)
         old = self.fault == 'legacy-list' and self.path.startswith('/v1/jobs?')
         conn.request(self.command, '/v1/jobs' if old else self.path, body, {
             'Authorization': self.headers['Authorization'], 'Content-Type': 'application/json'})
@@ -294,14 +303,14 @@ def lifecycle():
     call('submit','-f','leak.yaml',status=1)
     assert not api('list')
     assert api('plan', '-f', 'job.yaml')['candidates'] == ['main']
-    with http.server.HTTPServer(('127.0.0.1', 0), LoseReplies) as proxy:
+    with jobs_tls.Server(('127.0.0.1', 0), LoseReplies) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
-        via = ['--remote', f'http://127.0.0.1:{proxy.server_port}']
+        via = ['--remote', f'https://127.0.0.1:{proxy.server_port}']
         try:
             call('list', *via, status=1)
             assert LoseReplies.received == 0
-            call('remote', 'add', via[-1], stdin=token)
+            call('remote', 'add', via[-1], stdin=registration())
             job = api('submit', '-f', 'job.yaml', *via)
             assert job['id'] == 1 and job['context']['submitter'] == 'owner' and job['context']['transport'] == 'loopback'
             assert len(set(LoseReplies.keys)) == 1 and len(LoseReplies.keys) == 2
@@ -380,7 +389,7 @@ def lifecycle():
         log=api('logs', '1')
         assert base64.b64decode(log['bytes']) == unsafe and log['total']==len(unsafe)
         # LogQuery::length uses an empty EOF read at the largest offset.
-        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn = jobs_tls.Connection('127.0.0.1', port)
         conn.request('GET', f'/v1/jobs/1/logs?attempt=1&offset={2**64-1}&limit=1',
                      headers={'Authorization': 'Bearer ' + token.decode()})
         response = conn.getresponse()
@@ -406,7 +415,7 @@ def lifecycle():
     call('wait', '2', status=130)
     if not real:
         def listed(query):
-            conn = http.client.HTTPConnection('127.0.0.1', port)
+            conn = jobs_tls.Connection('127.0.0.1', port)
             conn.request('GET', '/v1/jobs?' + query, headers={'Authorization': 'Bearer ' + token.decode()})
             reply = conn.getresponse()
             assert reply.status == 200
@@ -526,7 +535,7 @@ def stalls():
     # Two stalled manifests occupy the per-destination budget. Saturating
     # it must leave admission on a different node and queue control live.
     def manifest():
-        conn=http.client.HTTPConnection('127.0.0.1',port)
+        conn=jobs_tls.Connection('127.0.0.1',port)
         conn.request('GET',f'/v1/jobs/{job}/attempts/1/outputs',headers={'Authorization':'Bearer '+token.decode()})
         reply=conn.getresponse()
         reply.read()
@@ -614,7 +623,7 @@ def replace():
 
 
 def raw(method, suffix, data=None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=8)
+    conn = jobs_tls.Connection('127.0.0.1', port, timeout=8)
     conn.request(method, '/v1/jobs' + suffix, None if data is None else json.dumps(data),
                  {'Authorization': 'Bearer ' + token.decode(), 'Content-Type': 'application/json'})
     response = conn.getresponse()
@@ -651,7 +660,7 @@ def reuse_archives():
     while raw('GET', '')[0] != 200:
         assert time.monotonic() < end
         time.sleep(.02)
-    call('remote', 'add', url, stdin=token)
+    call('remote', 'add', url, stdin=registration())
     for job in jobs:
         resolved = job['resolved']
         status, error = raw('POST', '', dict(spec=resolved['spec'], artifact=resolved['artifact'],
@@ -846,23 +855,27 @@ log = (server / 'log').open('wb')
 
 def start_server(bind_port):
     env = dict(environment(server), HOME=tempfile.mkdtemp(dir=server), TRACTI_LOG='trace')
-    return subprocess.Popen([exe, 'serve', '--listen', f'127.0.0.1:{bind_port}', '--no-poll',
+    config = server / 'jobs.toml'
+    settings = re.sub(r'(?m)^listen=.*\n', '', config.read_text())
+    config.write_text(settings + f"listen=['127.0.0.1:{bind_port}']\n")
+    return subprocess.Popen([exe, 'serve', '--listen', '127.0.0.1:0', '--no-poll',
                              '--no-pull', '--machine', 'fixture'], cwd=server, env=env, stderr=log)
 
 
 serving = start_server(0)
 try:
+    deadline = time.monotonic() + 15
     while True:
-        assert serving.poll() is None
-        m = re.search(rb' on 127\.0\.0\.1:(\d+)', (server / 'log').read_bytes())
+        assert serving.poll() is None and time.monotonic() < deadline
+        m = re.search(rb'jobs: listening on 127\.0\.0\.1:(\d+)', (server / 'log').read_bytes())
         if m:
             break
         time.sleep(.02)
     port = int(m[1])
-    url = f'http://127.0.0.1:{port}'
+    url = f'https://127.0.0.1:{port}'
     (client / 'jobs.toml').write_text(f"[client]\norchestrator='{url}'\n")
     while True:
-        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn = jobs_tls.Connection('127.0.0.1', port)
         conn.request('GET', '/v1/jobs', headers={'Authorization': 'Bearer ' + token.decode()})
         reply = conn.getresponse()
         data = reply.read()
@@ -873,7 +886,7 @@ try:
         time.sleep(.02)
     # Even the legacy token next to jobs.toml cannot authorize a new URL.
     call('list', status=1)
-    call('remote', 'add', url, stdin=token + b'\n')
+    call('remote', 'add', url, stdin=registration() + b'\n')
     credential = client / ('jobs-' + hashlib.sha256(url.encode()).hexdigest() + '.token')
     assert credential.stat().st_mode & 0o777 == 0o600
     if scenario == 'fake':
@@ -889,12 +902,13 @@ try:
     call('list', status=1)
     credential.chmod(0o600)
     old = token
-    token = call('token', '--rotate', host=server).stdout.strip()
+    prefix, token, same = call('token', '--rotate', host=server).stdout.strip().split(b'.')
+    assert same == pin and prefix == b'tj1'
     assert token != old
     # Wait for the periodic reader to observe the new credential. A
     # successful new request must be followed by denial of the old one.
     while True:
-        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn = jobs_tls.Connection('127.0.0.1', port)
         conn.request('GET', '/v1/jobs', headers={'Authorization': 'Bearer ' + token.decode()})
         reply = conn.getresponse()
         reply.read()
@@ -904,13 +918,13 @@ try:
         assert reply.status == 403
         time.sleep(.02)
     call('list', status=1)
-    call('remote', 'add', url, stdin=token)
+    call('remote', 'add', url, stdin=registration())
     if scenario == 'fake':
         archive = b'x' * (65536 - 15) + token + b'after'
         digest = hashlib.sha256(archive).hexdigest()
         for start in (0,65536):
             data = json.dumps(dict(sha256=digest,offset=start,bytes=base64.b64encode(archive[start:start+65536]).decode(),last=bool(start)))
-            conn = http.client.HTTPConnection('127.0.0.1', port)
+            conn = jobs_tls.Connection('127.0.0.1', port)
             conn.request('PUT','/v1/jobs/artifact',data,{'Authorization':'Bearer ' + token.decode(),'Content-Type':'application/json'})
             reply = conn.getresponse()
             assert reply.status == (400 if start else 200)
@@ -967,7 +981,7 @@ finally:
         assert not containers()
     trace = (server / 'log').read_bytes()
     compact = re.sub(rb'\s', b'', trace.lower())
-    for secret in [token, globals().get('old', token)]:
+    for secret in [token, pin, globals().get('old', token)]:
         for i in range(len(secret) - 7):
             part = secret[i:i+8]
             assert part not in trace and part.hex().encode() not in compact

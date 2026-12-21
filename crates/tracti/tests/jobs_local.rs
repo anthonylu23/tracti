@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "remote/tls.rs"]
+mod tls;
 use serde_json::Value;
 use std::{
     fs,
@@ -1245,7 +1247,13 @@ fn late_magicdns(case: &str) {
     fs::remove_file(f.path("usage.db")).unwrap();
     let status = f
         .env(Command::new("/usr/bin/python3"))
-        .args(["-B", "-c", include_str!("jobs_shutdown.py"), CLI, case])
+        .env("FIXTURE_TLS", std::env::current_exe().unwrap())
+        .args([
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jobs_shutdown.py"),
+            CLI,
+            case,
+        ])
         .env("TOKIO_WORKER_THREADS", "2")
         .status()
         .unwrap();
@@ -1295,7 +1303,12 @@ fn shutdown_during_launch(ssh: bool) {
     symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     let status = f
         .env(Command::new("/usr/bin/python3"))
-        .args(["-B", "-c", include_str!("jobs_shutdown.py"), CLI])
+        .env("FIXTURE_TLS", std::env::current_exe().unwrap())
+        .args([
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jobs_shutdown.py"),
+            CLI,
+        ])
         .env("TRACTI_SSH", transport)
         .env("FIXTURE_CLI", CLI)
         .env("TOKIO_WORKER_THREADS", "2")
