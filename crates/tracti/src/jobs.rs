@@ -320,6 +320,7 @@ fn configured(
         action: RemoteAction::Add { url },
     } = action
     {
+        tracing::trace!("saving orchestrator credential");
         credentials::save_remote(url, &config)?;
         print(json, &(), |_| println!("Saved orchestrator credential"))?;
         return Ok(0);
@@ -328,6 +329,7 @@ fn configured(
         let dir = LocalJobs::load(state()?, &config)?.private_directory()?;
         return match action {
             Action::Token { rotate, rotate_tls } => {
+                tracing::trace!("preparing jobs registration line");
                 credentials::token(&dir, *rotate, *rotate_tls, |line| {
                     let mut out = io::stdout().lock();
                     if json {

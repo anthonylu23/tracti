@@ -120,7 +120,11 @@ def check_trace(trace, *fields):
     # in rustls handshake fields. Check 16 digits everywhere, including
     # those fields, and keep the eight-digit check for all other output.
     # Also check hex dumps of eight ASCII bytes across whitespace.
+    assert trace.strip(), 'empty trace'
     trace = trace.lower()
+    assert not re.search(rb'bearer [0-9a-f]', trace), 'partial authorization header in trace'
+    assert b'private-test-value' not in trace, 'test secret in trace'
+    assert b'begin openssh private key' not in trace, 'worker key in trace'
     for marker in (b'/v1/jobs', b'?attempt=', b'?path=', b'payload, not a credential',
                    b'trace-denied', b'trace-malformed', b'cat /work/data', b'trace-body',
                    base64.b64encode(payload[:18]).lower()):
@@ -131,7 +135,7 @@ def check_trace(trace, *fields):
     scalar = key.split(b'\x02\x01\x01\x04\x20', 1)[1][:32]
     assert len(scalar) == 32
     compact = re.sub(rb'\s', b'', trace)
-    for secret in (key, scalar):
+    for secret in (key, scalar, *worker_key):
         assert secret.lower() not in trace and secret.hex().encode() not in compact
         assert base64.b64encode(secret).lower() not in compact
     for i in range(len(scalar) - 7):
@@ -161,8 +165,12 @@ def call(*args, host=client, status=0, trace=False, stdin=None):
         assert token not in proc.stderr and token not in proc.stdout
         assert pin not in proc.stderr and pin not in proc.stdout
     if trace:
+        assert b' TRACE ' in proc.stderr, 'missing client trace event'
         if args[0] == 'token':
-            check_trace(proc.stderr, *proc.stdout.strip().split(b'.')[1:])
+            fields = proc.stdout.strip().split(b'.')[1:]
+            if token:
+                fields.append(token)
+            check_trace(proc.stderr, *fields)
         else:
             check_trace(proc.stderr, token, pin)
     assert proc.returncode == status, (args, proc.returncode, proc.stderr[-500:])
@@ -222,13 +230,21 @@ def terminal_logs(raw):
 
 
 def setup():
-    global token, pin
+    global token, pin, worker_key
+    pub = call('key', host=server).stdout.strip().decode()
+    assert pub == api('key', host=server)
+    # Unencrypted OpenSSH Ed25519 stores a 64-byte seed + public key
+    # immediately after the length-prefixed public key.
+    pem = (server / 'state/orchestrator/jobs_ed25519').read_bytes()
+    blob = base64.b64decode(b''.join(pem.splitlines()[1:-1]), validate=True)
+    public = base64.b64decode(pub.split()[1])[-32:]
+    private = blob.split(b'\0\0\0\x20' + public + b'\0\0\0\x40', 1)[1][:64]
+    assert len(private) == 64 and private[32:] == public
+    worker_key = (blob, private, private[:32])
     prefix, token, pin = call('token', host=server, trace=True).stdout.strip().split(b'.')
     assert prefix == b'tj1' and len(token) == len(pin) == 64
     assert api('token', host=server).encode() == registration()
     assert hashlib.sha256((jobs_tls.Connection.directory / 'cert.der').read_bytes()).hexdigest().encode() == pin
-    pub = call('key', host=server).stdout.strip().decode()
-    assert pub == api('key', host=server)
     line = call('worker', 'authorize', pub, '--config', one / 'jobs.toml', '--state', state).stdout.decode()
     assert line == (f'''restrict,command="'{exe}' jobs agent --forced --config '{one}/jobs.toml' --state '{state}'" {pub}\n''')
     call('worker', 'authorize', pub + '\n' + pub, status=1)
@@ -343,7 +359,7 @@ def lifecycle():
     (code / 'leak.yaml').write_text((code / 'job.yaml').read_text() + "env: {PUBLIC: '" + token.decode() + "'}\n")
     call('submit','-f','leak.yaml',status=1)
     assert not api('list')
-    assert api('plan', '-f', 'job.yaml')['candidates'] == ['main']
+    assert api('plan', '-f', 'job.yaml', trace=True)['candidates'] == ['main']
     with jobs_tls.Server(('127.0.0.1', 0), LoseReplies) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
@@ -597,9 +613,9 @@ def faults():
         assert len(detail['attempts']) == 1
         assert len((state / 'starts').read_text().splitlines()) == i
         (one / 'failure').unlink()
-        call('resolve-lost', job + '.1', '--force', '--yes', status=1)
+        call('resolve-lost', job + '.1', '--force', '--yes', status=1, trace=True)
         if fault == 'garbage':
-            assert api('resolve-lost', job + '.1', '--yes')['state'] == 'uncertain'
+            assert api('resolve-lost', job + '.1', '--yes', trace=True)['state'] == 'uncertain'
             assert api('show',job)['resolution_requested']['number']==1
         (one / 'hold').unlink()
         if fault == 'garbage':
@@ -856,7 +872,7 @@ def restart():
     assert (one / 'checked-secret-logs').exists()
     (one / 'check-secret-logs').unlink()
     def withheld(*args):
-        failure = call(*args, status=1)
+        failure = call(*args, status=1, trace=True)
         assert b'withheld' in failure.stderr and b'literal secret' in failure.stderr
         for bad in (b'private-test-value', b'HF_TOKEN', b'outcome pending', b'unavailable'):
             assert bad not in failure.stderr + failure.stdout
@@ -890,7 +906,7 @@ def restart():
     until(job, ['uncertain'])
     (one / 'failure').unlink()
     (one / 'stall-reply-fence').touch()
-    assert api('resolve-lost', job + '.1', '--yes')['state'] == 'uncertain'
+    assert api('resolve-lost', job + '.1', '--yes', trace=True)['state'] == 'uncertain'
     assert api('show', job)['resolution_requested']['number'] == 1
     (one / 'hold').unlink()
     restart_after(job, 'fence')
@@ -1060,7 +1076,7 @@ try:
     call('list', status=1)
     credential.chmod(0o600)
     old = token
-    prefix, token, same = call('token', '--rotate', host=server).stdout.strip().split(b'.')
+    prefix, token, same = call('token', '--rotate', host=server, trace=True).stdout.strip().split(b'.')
     bearers.add(token)
     assert same == pin and prefix == b'tj1'
     assert token != old
@@ -1112,7 +1128,7 @@ try:
     listing = api('nodes')[0]
     assert 'probe' not in listing or listing['probe'].get('observed_at')
     assert hello() == before
-    probe = api('nodes', 'probe')[0]['probe']
+    probe = api('nodes', 'probe', trace=True)[0]['probe']
     assert hello() == before + 1
     assert not (root / 'bad-ssh-environment').exists()
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
@@ -1148,4 +1164,5 @@ finally:
             docker('rm', '--force', '--volumes', cid)
         assert not containers()
     trace = (server / 'log').read_bytes()
+    assert b' TRACE ' in trace, 'missing server trace event'
     check_trace(trace, pin, *(bearers | {token}))
