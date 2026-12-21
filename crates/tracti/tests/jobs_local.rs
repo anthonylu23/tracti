@@ -1,0 +1,548 @@
+#![cfg(target_os = "linux")]
+use serde_json::Value;
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+use tracti_jobs::{LocalJobs, Orchestrator, ProcessWorker, SchedulerHost, Worker};
+use tracti_model::jobs::*;
+
+const CLI: &str = env!("CARGO_BIN_EXE_tracti");
+const FAKE: &str = include_str!("../../tracti-jobs/tests/common/docker.py");
+const JOB: &str = "name: first\nimage: busybox\ncommand: [sh, -c, 'cat /work/data | tee /outputs/result']\nresources: {cpus: 1, memory: 64MiB}\nnetwork: none\ngrace_period: 1\n";
+const IMAGE: &str = "name: second\nimage: busybox\nsource: {mode: none}\ncommand: [sleep, '5']\nresources: {cpus: 1, memory: 64MiB}\nnetwork: none\ngrace_period: 1\n";
+const SECRET: &str = "private-test-value";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    controller: String,
+    real: bool,
+}
+
+impl Fixture {
+    fn new(real: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = format!(
+            "tracti-test-2b-{}",
+            dir.path().file_name().unwrap().to_str().unwrap()
+        );
+        let f = Self {
+            dir,
+            controller,
+            real,
+        };
+        f.write("jobs.toml",&format!("[worker]\nenabled=true\npool={{cpus=1,memory=134217728}}\nallowed_images=['busybox']\n[orchestrator]\nenabled=true\ncontroller_id='{}'\ntick_ms=250\n",f.controller));
+        f.write("docker", FAKE);
+        fs::set_permissions(f.path("docker"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("/usr/bin/false", f.path("nvidia-smi")).unwrap();
+        fs::create_dir(f.path("code")).unwrap();
+        f.write("code/job.yaml", JOB);
+        f.write("code/image.yaml", IMAGE);
+        f.write("code/data", "payload\n");
+        f.write("usage.db", "usage untouched");
+        if real {
+            assert!(f.ids().is_empty());
+        }
+        f
+    }
+
+    fn git(&self) {
+        for args in [
+            &["init", "-q"][..],
+            &["add", "data"],
+            &["commit", "-qm", "test"],
+        ] {
+            let out = self
+                .env(Command::new("git"))
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+    fn write(&self, name: &str, data: &str) {
+        fs::write(self.path(name), data).unwrap();
+    }
+    fn env(&self, mut command: Command) -> Command {
+        command
+            .env_clear()
+            .current_dir(self.path("code"))
+            .env("HOME", self.dir.path())
+            .env("GIT_CEILING_DIRECTORIES", self.dir.path())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.dir.path().display()),
+            )
+            .env("TRACTI_DB", self.path("usage.db"))
+            .env("TRACTI_CONFIG", self.path("unused.toml"))
+            .env("TRACTI_JOBS_CONFIG", self.path("jobs.toml"))
+            .env("TRACTI_JOBS_STATE", self.path("state"))
+            .env(
+                "TRACTI_DOCKER",
+                if self.real {
+                    PathBuf::from("/usr/bin/docker")
+                } else {
+                    self.path("docker")
+                },
+            );
+        if !self.real {
+            command.env("TRACTI_TEST_JOBS_EXPIRY", self.path("expire"));
+        }
+        command
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = self.env(Command::new(CLI));
+        cmd.arg("jobs").args(args);
+        cmd
+    }
+
+    fn call(&self, args: &[&str], status: i32) -> Output {
+        let out = self.cmd(args).output().unwrap();
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains(SECRET));
+        }
+        assert_eq!(out.status.code(), Some(status), "{args:?} {out:?}");
+        out
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.call(&[args, &["--json"]].concat(), 0);
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn enroll(&self) {
+        assert_eq!(
+            self.json(&["nodes", "add", "local", "--local"])["name"],
+            "local"
+        );
+    }
+
+    fn host(&self) -> Host {
+        let mut child = self
+            .env(Command::new(std::env::current_exe().unwrap()))
+            .args([
+                "--exact",
+                "scheduler_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TEST_CONTROLLER", &self.controller)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "scheduler startup failed"
+            );
+            if line.contains("READY") {
+                break;
+            }
+        }
+        Host(child, reader)
+    }
+
+    fn api(&self) -> Orchestrator {
+        LocalJobs::load(self.path("state"), &self.path("jobs.toml"))
+            .unwrap()
+            .open()
+            .unwrap()
+    }
+
+    fn until(&self, id: u64, expected: JobState) {
+        let api = self.api();
+        loop {
+            if let Ok(detail) = api.get(JobId(id)) {
+                if detail.job.state == expected {
+                    return;
+                }
+                assert!(
+                    matches!(
+                        detail.job.state,
+                        JobState::Queued
+                            | JobState::Dispatching
+                            | JobState::Running
+                            | JobState::CancelRequested
+                    ),
+                    "job {id} unexpectedly {:?}",
+                    detail.job.state
+                );
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn ids(&self) -> Vec<String> {
+        assert!(self.real);
+        let list = docker(&[
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            &format!("label=tracti.controller={}", self.controller),
+        ]);
+        assert!(list.status.success());
+        String::from_utf8(list.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+}
+
+fn docker(args: &[&str]) -> Output {
+    Command::new("/usr/bin/docker")
+        .arg("--host=unix:///var/run/docker.sock")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.real {
+            for id in self.ids() {
+                let _ = docker(&["rm", "-f", "-v", &id]);
+            }
+        }
+    }
+}
+
+struct Host(Child, BufReader<std::process::ChildStdout>);
+impl Drop for Host {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let mut rest = String::new();
+        self.1.read_to_string(&mut rest).unwrap();
+        let status = self.0.wait().unwrap();
+        if !std::thread::panicking() {
+            assert!(status.success(), "{rest}");
+        }
+    }
+}
+
+// A separate test process gives the agent isolated paths and environment.
+// EOF requests a joined shutdown. No usage engine or HTTP server is started.
+#[test]
+fn scheduler_child() {
+    let Ok(controller_id) = std::env::var("TEST_CONTROLLER") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("TRACTI_JOBS_STATE").unwrap());
+    let worker = Arc::new(ProcessWorker::local(CLI.into())) as Arc<dyn Worker>;
+    let q = Orchestrator::open(
+        &root.join("orchestrator"),
+        OrchestratorSettings {
+            controller_id,
+            max_queued_per_submitter: 32,
+            max_running_per_submitter: 4,
+            bypass_limit: 3,
+            max_launch_refusals: 3,
+        },
+        [("local".into(), worker)].into(),
+        Arc::new(chrono::Utc::now),
+    )
+    .unwrap()
+    .with_retention(86400);
+    let _host = SchedulerHost::start(q, Duration::from_millis(250)).unwrap();
+    println!("READY");
+    io::stdout().flush().unwrap();
+    io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+}
+
+#[test]
+fn cli_snapshots_plan_submit_status_fetch_and_remove() {
+    let f = Fixture::new(false);
+    f.git();
+    f.enroll();
+    assert_eq!(f.json(&["nodes"]).as_array().unwrap().len(), 1);
+    assert!(
+        String::from_utf8_lossy(
+            &f.call(&["nodes", "add", "box", "--ssh", "owner@box"], 1)
+                .stderr
+        )
+        .contains("phase 3")
+    );
+    assert!(
+        String::from_utf8_lossy(&f.call(&["list", "--remote", "http://localhost"], 1).stderr)
+            .contains("phase 3")
+    );
+    f.write("code/data", "dirty\n");
+    let flags = &[
+        "-f",
+        "job.yaml",
+        "--idempotency-key",
+        "repeat",
+        "--priority",
+        "high",
+        "--node",
+        "local",
+        "--memory",
+        "96MiB",
+        "--cpus",
+        "1",
+        "--name",
+        "new",
+        "--project",
+        "p",
+    ];
+    let plan = f.json(&[&["plan"], &flags[..]].concat());
+    assert_eq!(plan["candidates"][0], "local");
+    assert_eq!(plan["resolved"]["artifact"]["dirty"], true);
+    assert_eq!(plan["resolved"]["spec"]["resources"]["shm"], 24 << 20);
+    assert_eq!(plan["resolved"]["spec"]["priority"], "high");
+    assert_eq!(plan["resolved"]["spec"]["project"], "p");
+    assert_eq!(plan["resolved"]["spec"]["name"], "new");
+    assert!(!f.path("state/orchestrator/snapshots").exists());
+    assert_eq!(
+        f.json(&["plan", "-f", "job.yaml", "--head"])["resolved"]["artifact"]["dirty"],
+        false
+    );
+    let submit = [&["submit"], &flags[..]].concat();
+    let job = f.json(&submit);
+    assert_eq!(job["resolved"], plan["resolved"]);
+    assert_eq!(job, f.json(&submit));
+    assert_eq!(job, f.json(&["list"])[0]);
+    let api = f.api();
+    assert_eq!(
+        f.json(&["show", "1"]),
+        serde_json::to_value(api.get(JobId(1)).unwrap()).unwrap()
+    );
+    f.write("code/data", "changed again");
+    f.call(&submit, 1);
+    assert_eq!(f.json(&["drain", "local"])["draining"], true);
+    assert_eq!(
+        f.json(&["plan", "-f", "job.yaml"])["excluded"]["local"],
+        "draining"
+    );
+    assert_eq!(f.json(&["resume", "local"])["draining"], false);
+    f.write("fault", "exit:23");
+    let cid = format!("{:056x}{:08x}", 1, 1);
+    f.write(&format!("{cid}.log"), "hello\n");
+    let host = f.host();
+    let wait = f.call(&["wait", "1", "--json"], 23);
+    let d = api.get(JobId(1)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<JobDetail>(&wait.stdout).unwrap(),
+        d
+    );
+    assert_eq!(d.job.state, JobState::Failed);
+    let hash = d.job.resolved.artifact.unwrap().sha256;
+    assert_eq!(
+        fs::read(f.path(&format!("state/artifacts/{hash}/data"))).unwrap(),
+        b"dirty\n"
+    );
+    assert_eq!(f.call(&["logs", "1", "--follow"], 0).stdout, b"hello\n");
+    let logs: LogChunk = serde_json::from_value(f.json(&["logs", "1"])).unwrap();
+    assert_eq!(
+        logs,
+        LogChunk {
+            bytes: b"hello\n".to_vec(),
+            next_offset: 6,
+            eof: true
+        }
+    );
+    drop(host);
+    fs::create_dir_all(f.path("state/outputs/1/sub")).unwrap();
+    let bytes = vec![12; MAX_CHUNK_BYTES as usize + 3];
+    fs::write(f.path("state/outputs/1/sub/out"), &bytes).unwrap();
+    let got = f.json(&["fetch", "1", "--to", "out"]);
+    assert!(got["files"][0]["sha256"].is_string());
+    assert_eq!(fs::read(f.path("code/out/sub/out")).unwrap(), bytes);
+    f.write("code/out/sub/out", "old");
+    f.call(&["fetch", "1", "--to", "out"], 1);
+    f.write("fault", "mutate-after-manifest");
+    let result = f.call(&["fetch", "1", "--force", "--to", "out"], 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("SHA-256"));
+    assert_eq!(fs::read(f.path("code/out/sub/out")).unwrap(), b"old");
+    f.write("fault", "");
+    f.call(&["fetch", "1", "--force", "--to", "out"], 0);
+    assert_eq!(fs::read(f.path("code/out/sub/out")).unwrap()[0], 42);
+    fs::create_dir(f.path("code/escape")).unwrap();
+    symlink(f.dir.path(), f.path("code/escape/sub")).unwrap();
+    f.call(&["fetch", "1", "--to", "escape", "--force"], 1);
+    assert!(!f.path("out").exists());
+    assert!(f.json(&["rm", "1"]).is_null());
+    assert!(!f.path("state/outputs/1").exists());
+    assert_eq!(f.json(&["list"]), serde_json::json!([]));
+    f.call(&["nodes", "remove", "local"], 0);
+    assert_eq!(fs::read(f.path("usage.db")).unwrap(), b"usage untouched");
+}
+
+#[test]
+fn cli_cancel_follow_restart_resolution_and_foreground() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let submit = ["submit", "-f", "image.yaml"];
+    f.json(&submit);
+    assert_eq!(f.json(&["cancel", "1"])["state"], "cancelled");
+    f.call(&["wait", "1"], 130);
+    let host = f.host();
+    f.json(&submit);
+    f.until(2, JobState::Running);
+    drop(host);
+    let host = f.host();
+    let id = format!("{:056x}{:08x}", 2, 1);
+    f.write(&format!("{id}.log"), "while running");
+    let mut reader = f
+        .cmd(&["logs", "2", "--follow"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut buf = [0; 13];
+    reader
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut buf)
+        .unwrap();
+    assert_eq!(&buf, b"while running");
+    assert_eq!(f.json(&["cancel", "2"])["state"], "cancelled");
+    assert!(reader.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(f.path("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    f.call(&["wait", "2"], 130);
+    f.write("fault", "start-error");
+    f.json(&submit);
+    f.until(3, JobState::Uncertain);
+    f.call(&["resolve-lost", "3.1", "--force", "--yes"], 1);
+    let prompt = f.call(&["resolve-lost", "3.1", "--force"], 1);
+    assert!(String::from_utf8_lossy(&prompt.stderr).contains("may still execute"));
+    assert_eq!(
+        f.json(&["resolve-lost", "3.1", "--yes"])["state"],
+        "manually_lost"
+    );
+    f.call(&["wait", "3"], 126);
+    f.write("fault", "");
+    f.write("code/refused.yaml", &format!("{IMAGE}secrets: [MISSING]\n"));
+    f.json(&["submit", "-f", "refused.yaml"]);
+    f.call(&["wait", "4"], 125);
+    f.write("fault", "exit:11");
+    f.call(&["run", "--local", "-f", "image.yaml"], 11);
+    drop(host);
+    f.write("fault", "");
+    let mut run = f
+        .cmd(&["run", "--local", "-f", "image.yaml"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(6, JobState::Running);
+    use rustix::process::{Pid, Signal, kill_process};
+    kill_process(Pid::from_raw(run.id() as i32).unwrap(), Signal::INT).unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(130));
+    assert_eq!(f.json(&["show", "6"])["job"]["state"], "cancelled");
+}
+
+#[test]
+fn cli_snapshot_without_git_warnings_and_secret_boundaries() {
+    let f = Fixture::new(false);
+    f.enroll();
+    f.call(&["submit", "-f", "job.yaml"], 1);
+    f.write("code/.env", SECRET);
+    f.write(
+        "code/include.yaml",
+        &format!("{JOB}source: {{include: [data, .env]}}\n"),
+    );
+    let out = f.call(&["plan", "-f", "include.yaml", "--json"], 0);
+    let p: JobPlan = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(p.resolved.artifact.unwrap().dirty);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(".env"));
+    f.call(&["plan", "-f", "include.yaml", "--head"], 1);
+    f.write(
+        "code/bad.yaml",
+        &format!("{IMAGE}env: {{HF_TOKEN: '{SECRET}'}}\n"),
+    );
+    f.call(&["plan", "-f", "bad.yaml"], 1);
+    f.write(
+        "code/large.yaml",
+        &IMAGE.replace("sleep", &"x".repeat(131072)),
+    );
+    f.call(&["submit", "-f", "large.yaml"], 1);
+    f.write("state/secrets.toml", &format!("HF_TOKEN='{SECRET}'"));
+    fs::set_permissions(
+        f.path("state/secrets.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    f.write("code/secret.yaml", &format!("{IMAGE}secrets: [HF_TOKEN]\n"));
+    f.write("fault", "exit:0");
+    f.write(&format!("{:056x}{:08x}.log", 1, 1), SECRET);
+    f.call(&["run", "--local", "-f", "secret.yaml", "--json"], 0);
+    assert!(f.path("received").exists());
+    f.call(&["logs", "1"], 1);
+    f.write("state/outputs/1/result", SECRET);
+    f.call(&["fetch", "1"], 1);
+    assert!(!f.path("code/job-1/result").exists());
+    f.json(&["show", "1"]);
+    f.json(&["list"]);
+    for name in [
+        "state/orchestrator/jobs.db",
+        "state/orchestrator/jobs.db-wal",
+        "state/journal.json",
+        "calls",
+    ] {
+        if let Ok(bytes) = fs::read(f.path(name)) {
+            assert!(!bytes.windows(SECRET.len()).any(|b| b == SECRET.as_bytes()));
+        }
+    }
+    assert_eq!(fs::read(f.path("usage.db")).unwrap(), b"usage untouched");
+}
+
+#[test]
+fn real_docker_local_cli() {
+    if std::env::var("TRACTI_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    let f = Fixture::new(true);
+    eprintln!("test controller {}", f.controller);
+    f.git();
+    f.enroll();
+    let host = f.host();
+    let job = f.json(&["submit", "-f", "job.yaml"]);
+    assert_eq!(job["id"], 1);
+    f.call(&["wait", "1"], 0);
+    assert_eq!(f.call(&["logs", "1"], 0).stdout, b"payload\n");
+    let manifest = f.json(&["fetch", "1"]);
+    assert!(manifest["files"][0]["sha256"].is_string());
+    assert_eq!(fs::read(f.path("code/job-1/result")).unwrap(), b"payload\n");
+    f.call(&["rm", "1"], 0);
+    f.json(&["submit", "-f", "image.yaml"]);
+    f.until(2, JobState::Running);
+    assert_eq!(f.json(&["cancel", "2"])["state"], "cancelled");
+    f.call(&["wait", "2"], 130);
+    f.call(&["rm", "2"], 0);
+    drop(host);
+    f.write(
+        "code/exit.yaml",
+        &IMAGE.replace("[sleep, '5']", "[sh, -c, 'exit 17']"),
+    );
+    f.call(&["run", "--local", "-f", "exit.yaml"], 17);
+    f.call(&["rm", "3"], 0);
+    assert!(f.ids().is_empty());
+}

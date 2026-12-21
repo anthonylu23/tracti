@@ -64,6 +64,12 @@ if op == 'info':
               CpuCfsQuota=True, CPUShares=True, PidsLimit=True, Runtimes={'runc': {}}))
 elif op == 'ps':
     filters = options('filter')
+    if mode == 'mutate-after-manifest' and len(filters) == 4:
+        marker = root / 'manifest-observed'
+        if marker.exists():
+            with (root / 'state/outputs/1/sub/out').open('r+b') as output:
+                output.write(b'*')
+        marker.touch()
     assert len(filters) in (2, 4) and '--all' in args and '--no-trunc' in args
     for path in sorted(root.glob('*.container')):
         cid, name, labels, _, _ = json.loads(path.read_text())
