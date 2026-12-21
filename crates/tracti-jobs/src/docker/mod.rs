@@ -36,7 +36,14 @@ pub struct DockerWorker {
     getent: OsString,
     resident: Box<Resident>,
     devices: fn(Option<bool>) -> Vec<GpuEvidence>,
+    log_window: Option<std::sync::Mutex<Option<LogWindow>>>,
     sample: Box<dyn Fn(Vec<GpuEvidence>) -> Result<AdmissionEvidence> + Send + Sync>,
+}
+
+struct LogWindow {
+    container: String,
+    offset: u64,
+    data: LogChunk,
 }
 
 impl DockerWorker {
@@ -47,6 +54,7 @@ impl DockerWorker {
             docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
             sample: Box::new(evidence::sample),
             devices: evidence::devices,
+            log_window: None,
             getent: "/usr/bin/getent".into(),
             resident: Box::new(evidence::resident),
         }
@@ -65,6 +73,7 @@ impl DockerWorker {
         worker.docker = "/usr/bin/docker".into();
         // CPU-only. Docker info supplies the runtime registration finding.
         worker.devices = |_| vec![];
+        worker.log_window = Some(Default::default());
         // Integration-test builds only. No environment-controlled executable.
         #[cfg(feature = "test-deadlines")]
         if worker.root.join("fixture-docker").is_file() {
@@ -372,6 +381,49 @@ impl Session<'_> {
         self.journal.save(&self.root)
     }
 
+    // A fresh docker logs invocation replays the entire retained stream.
+    // Amortize that scan over sequential requests in a locked session.
+    // Still verify Docker ownership, journal and store on every request.
+    fn logs(
+        &self,
+        owned: &cli::Owned,
+        offset: u64,
+        limit: u32,
+        secrets: &files::Secrets,
+    ) -> Result<LogChunk> {
+        let Some(slot) = &self.worker.log_window else {
+            return self.cli().logs(owned, offset, limit, secrets);
+        };
+        let mut slot = slot.lock().unwrap();
+        if !secrets.is_empty() {
+            *slot = None;
+            return self.cli().logs(owned, offset, limit, secrets);
+        }
+        if !slot.as_ref().is_some_and(|w| {
+            w.container == owned.id && offset == w.offset && offset < w.data.next_offset
+        }) {
+            *slot = Some(LogWindow {
+                container: owned.id.clone(),
+                offset,
+                data: self.cli().logs(owned, offset, 8 << 20, secrets)?,
+            });
+        }
+        let w = slot.as_mut().unwrap();
+        let remaining = (w.data.next_offset - offset) as usize;
+        let start = w.data.bytes.len() - remaining;
+        let n = remaining.min(limit as usize);
+        w.offset += n as u64;
+        let chunk = LogChunk {
+            bytes: w.data.bytes[start..start + n].to_vec(),
+            next_offset: w.offset,
+            eof: n == remaining && w.data.eof,
+        };
+        if n == remaining {
+            *slot = None;
+        }
+        Ok(chunk)
+    }
+
     fn execute(&mut self, command: AgentCommand) -> Result<AgentReply> {
         use AgentCommand::*;
         match command {
@@ -477,7 +529,7 @@ impl Session<'_> {
                 }
                 let reply = match command {
                     Logs { offset, limit, .. } => {
-                        AgentReply::Logs(self.cli().logs(&owned, offset, limit, &secrets)?)
+                        AgentReply::Logs(self.logs(&owned, offset, limit, &secrets)?)
                     }
                     ReadOutput {
                         path,

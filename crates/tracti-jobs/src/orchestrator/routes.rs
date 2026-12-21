@@ -95,6 +95,7 @@ impl Orchestrator {
                 .iter()
                 .any(|n| &n.name == name && n.worker_id == p.worker_id && n.ssh == p.ssh)
         });
+        let previous: BTreeSet<_> = pending.keys().cloned().collect();
         for n in nodes.iter().filter(|n| n.ssh != "local") {
             if pending.contains_key(&n.name) {
                 continue;
@@ -155,6 +156,7 @@ impl Orchestrator {
                 Err(_) => false,
             });
             if pending.is_empty()
+                || pending.keys().all(|name| previous.contains(name))
                 || fleet.values().any(|s| s.inventory.is_ok())
                 || self.stopping()
                 || std::time::Instant::now() >= until

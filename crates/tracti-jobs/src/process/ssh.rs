@@ -285,3 +285,58 @@ impl Worker for SshWorker {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_pipe_before_first_byte_and_shutdown_after_delivery_are_distinct() {
+        for refused in [true, false] {
+            let mut child=Command::new("/usr/bin/python3")
+                .arg("-c").arg(if refused {
+                    "import os,time; os.close(0); print('!',flush=True); time.sleep(600)"
+                } else {
+                    "import sys,time; assert sys.stdin.readline()=='{}\\n'; print('!',flush=True); time.sleep(600)"
+                })
+                .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut written = false;
+            if !refused {
+                child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();
+                written = true;
+            }
+            let mut marker = [0; 2];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut marker)
+                .unwrap();
+            assert_eq!(&marker, b"!\n");
+            let deadline = if refused {
+                Instant::now() + Duration::from_secs(600)
+            } else {
+                Instant::now()
+            };
+            let error = ProcessWorker::exchange(
+                &AtomicBool::new(false),
+                false,
+                &mut child,
+                b"{}\n",
+                &mut written,
+                deadline,
+            )
+            .unwrap_err();
+            terminate(child);
+            assert_eq!(written, !refused);
+            assert_eq!(
+                error.kind(),
+                if refused {
+                    io::ErrorKind::BrokenPipe
+                } else {
+                    io::ErrorKind::TimedOut
+                }
+            );
+        }
+    }
+}

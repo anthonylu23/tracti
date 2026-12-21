@@ -61,6 +61,7 @@ impl TestWorker {
             getent: "/usr/bin/getent".into(),
             resident: Box::new(super::evidence::resident),
             devices: |_| vec![],
+            log_window: None,
             sample: Box::new(move |_| Ok(sample.lock().unwrap().clone())),
         };
         worker.lock().unwrap();

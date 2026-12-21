@@ -42,19 +42,24 @@ pub struct Orchestrator {
 // Release every unsent reservation on early returns and unwind. If the
 // database itself is unavailable the durable rows are retried before the
 // next owner's first inspection. A delivery already begun has no such row.
+type Delivery = (String, AttemptId, Arc<dyn Worker>, AgentRequest);
 struct Batch<'a> {
     queue: &'a Orchestrator,
-    known_unsent: Option<AttemptId>,
+    known_unsent: Mutex<BTreeSet<AttemptId>>,
     complete: bool,
 }
 impl Batch<'_> {
     fn finish(&mut self) -> ApiResult<()> {
-        if let Some(id) = self.known_unsent {
+        let pending = self
+            .known_unsent
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some(&id) = pending.first() {
             // Saving the requeue itself failed after a local pre-write
             // error. Restore the proof separately so even a repeated
             // failure updating jobs cannot erase it.
             self.queue.store.tx(|db| db.reserve_delivery(id))?;
-            self.known_unsent = None;
+            pending.remove(&id);
         }
         self.queue.release_unsent()?;
         self.complete = true;
@@ -450,9 +455,40 @@ impl Orchestrator {
         }
         let mut batch = Batch {
             queue: self,
-            known_unsent: None,
+            known_unsent: Mutex::default(),
             complete: false,
         };
+        // Commit the whole schedule first, preserving placement order and
+        // submitter caps. Serialize deliveries on each worker, but don't
+        // let a dropped launch reply delay a different worker's first send.
+        if self.local.is_some() && launches.iter().any(|l| l.0 != launches[0].0) {
+            let mut groups: BTreeMap<String, Vec<Delivery>> = BTreeMap::new();
+            for delivery in launches {
+                groups.entry(delivery.0.clone()).or_default().push(delivery);
+            }
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let batch = &batch;
+                for group in groups.into_values() {
+                    handles.push(
+                        std::thread::Builder::new()
+                            .name("jobs-dispatch".into())
+                            .spawn_scoped(scope, move || self.deliver(group, batch))
+                            .map_err(ApiError::internal)?,
+                    );
+                }
+                for h in handles {
+                    h.join().expect("dispatch thread failed")?;
+                }
+                Ok::<_, ApiError>(())
+            })?;
+        } else {
+            self.deliver(launches, &batch)?;
+        }
+        batch.finish()
+    }
+
+    fn deliver(&self, launches: Vec<Delivery>, batch: &Batch<'_>) -> ApiResult<()> {
         let mut blocked = BTreeSet::new();
         for (worker_id, attempt, worker, request) in launches {
             if self.stopping() {
@@ -490,7 +526,7 @@ impl Orchestrator {
                 raw,
                 Err(TransportError::Unreachable | TransportError::NotSent)
             ) {
-                batch.known_unsent = Some(attempt);
+                batch.known_unsent.lock().unwrap().insert(attempt);
                 self.store.tx(|db| {
                     if let Some(mut record) = db.batch_record(id)?
                         && dispatching(&record, attempt)
@@ -500,7 +536,7 @@ impl Orchestrator {
                     }
                     Ok(())
                 })?;
-                batch.known_unsent = None;
+                batch.known_unsent.lock().unwrap().remove(&attempt);
                 continue;
             }
             let reply = Self::response(request_id, raw);
@@ -562,7 +598,7 @@ impl Orchestrator {
                 Ok(())
             })?;
         }
-        batch.finish()
+        Ok(())
     }
 
     fn stop(&self, record: Record) -> ApiResult<Job> {
