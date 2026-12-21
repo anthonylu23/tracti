@@ -926,6 +926,34 @@ fn retained_logs_follow_worker_id_after_rename() {
     assert!(q.logs(id, &query).is_err());
     q.add_node(&node("b")).unwrap();
     assert_eq!(q.logs(id, &query).unwrap().bytes, b"retained");
+    drop(q);
+
+    struct Replacement(Arc<FakeWorker>);
+    impl Worker for Replacement {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            assert!(
+                !matches!(req.command, AgentCommand::Logs { .. }),
+                "logs sent to replacement"
+            );
+            self.0.call(req)
+        }
+    }
+    let replacement = Arc::new(Replacement(worker()));
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), replacement as Arc<dyn Worker>),
+            ("b".into(), w.clone() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    assert_ne!(q.add_node(&node("a")).unwrap().worker_id, w.worker_id());
+    assert_eq!(q.logs(id, &query).unwrap().bytes, b"retained");
+    q.remove_node("b").unwrap();
+    assert!(q.logs(id, &query).is_err());
 }
 
 #[test]

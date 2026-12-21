@@ -118,12 +118,40 @@ fn no_child_without_reaper_capacity() {
 #[test]
 fn already_reaped_child_leaves_pending_set() {
     use rustix::process::{Pid, WaitOptions, waitpid};
-    let c = Command::new("/bin/true").spawn_managed().unwrap();
+    // Other tests also spawn managed children. Isolate the process-wide
+    // slot count so a concurrent spawn or exit cannot mask a leak.
+    const ISOLATED: &str = "TRACTI_TEST_ISOLATED_REAPER";
+    if std::env::var_os(ISOLATED).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--test-threads=4",
+            ])
+            .env(ISOLATED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let c = Command::new("/bin/sleep")
+        .arg("30")
+        .spawn_managed()
+        .unwrap();
     let id = c.id();
-    waitpid(Pid::from_raw(id as i32), WaitOptions::empty()).unwrap();
     drop(c);
+    {
+        // Exclude the reaper until the queued child has been reaped
+        // externally. Its next try_wait must see ECHILD.
+        let mut pending = PENDING.lock().unwrap();
+        let child = pending.iter_mut().find(|c| c.id() == id).unwrap();
+        assert_eq!(LIVE.load(Ordering::Relaxed), 1);
+        child.kill().unwrap();
+        waitpid(Pid::from_raw(id as i32), WaitOptions::empty()).unwrap();
+    }
     for _ in 0..100 {
-        if !PENDING.lock().unwrap().iter().any(|child| child.id() == id) {
+        if PENDING.lock().unwrap().is_empty() {
+            assert_eq!(LIVE.load(Ordering::Relaxed), 0);
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
