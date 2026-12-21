@@ -246,7 +246,9 @@ in range contribute one core-hour regardless of CPU utilization. A running
 attempt with a confirmed start counts through the current time. Finished
 compute requires a confirmed start and end. Uncertain and lost attempts
 have separate counts and contribute no estimated runtime. Reconciliation
-can replace an uncertain result with a confirmed one.
+can replace an uncertain result with a confirmed one. If a worker later
+confirms both times for a lost attempt, the report includes its runtime.
+The job stays lost and keeps its original finish order.
 
 The queue keeps accounting history across output expiry and `jobs rm`.
 An upgrade includes jobs still present at migration time. Jobs removed

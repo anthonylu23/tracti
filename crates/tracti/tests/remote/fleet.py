@@ -379,8 +379,27 @@ def lifecycle():
     remove('1')
     api('submit', '-f', 'sleep.yaml')
     until(2, ['running'])
+    if not real:
+        # The younger job finishes first. Exercise filtering over raw HTTP
+        # so a client-side fallback cannot conceal a missing server filter.
+        younger = api('submit', '-f', 'sleep.yaml')['id']
+        assert api('cancel', str(younger))['state'] == 'cancelled'
     assert api('cancel', '2')['state'] == 'cancel_requested'
     call('wait', '2', status=130)
+    if not real:
+        def listed(query):
+            conn = http.client.HTTPConnection('127.0.0.1', port)
+            conn.request('GET', '/v1/jobs?' + query, headers={'Authorization': 'Bearer ' + token.decode()})
+            reply = conn.getresponse()
+            assert reply.status == 200
+            rows = json.loads(reply.read())
+            conn.close()
+            return [row['id'] for row in rows]
+
+        assert listed('states=running') == []
+        assert listed('states=running&states=cancelled&newest_first=true') == [younger, 2]
+        assert listed('states=cancelled&finished_limit=1&newest_first=true') == [2]
+        remove(str(younger))
     remove('2')
     assert api('drain', 'main')['draining']
     job = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner')

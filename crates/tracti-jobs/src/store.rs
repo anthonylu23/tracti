@@ -347,8 +347,7 @@ impl Db<'_> {
             WITH candidates AS (
               SELECT j.id, j.submitted,
                 CASE WHEN j.state IN ('"cancelled"','"succeeded"','"failed"','"manually_lost"','"forced_lost"')
-                THEN coalesce((SELECT finished FROM attempts WHERE job=j.id ORDER BY number DESC LIMIT 1),
-                    (SELECT at FROM events WHERE job=j.id AND state=j.state ORDER BY seq LIMIT 1),j.submitted)
+                THEN (SELECT at FROM events WHERE job=j.id AND state=j.state ORDER BY seq LIMIT 1)
                 END AS ended
               FROM jobs j WHERE removed=0 AND
                 (?1='[]' OR j.state IN (SELECT json_quote(value) FROM json_each(?1)))

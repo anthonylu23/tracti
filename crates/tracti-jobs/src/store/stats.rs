@@ -41,12 +41,14 @@ impl Execution {
         let Some(start) = self.started else { return 0 };
         let end = match self.state {
             AttemptState::Running | AttemptState::CancelRequested => w.end,
-            AttemptState::Succeeded | AttemptState::Failed | AttemptState::Cancelled => {
-                match self.finished {
-                    Some(t) => t,
-                    None => return 0,
-                }
-            }
+            AttemptState::Succeeded
+            | AttemptState::Failed
+            | AttemptState::Cancelled
+            | AttemptState::ManuallyLost
+            | AttemptState::ForcedLost => match self.finished {
+                Some(t) => t,
+                None => return 0,
+            },
             _ => return 0,
         };
         w.duration(start, end)
@@ -172,7 +174,11 @@ impl History {
 
 impl Db<'_> {
     pub fn stats(&self, query: &JobStatsQuery, now: DateTime<Utc>) -> Result<JobStats> {
-        let end = query.until.unwrap_or(now).min(now).timestamp_millis();
+        let until = query.until.unwrap_or(now).min(now);
+        if query.since.is_some_and(|since| since > until) {
+            return Err(ApiError::invalid("stats start exceeds the effective end").into());
+        }
+        let end = until.timestamp_millis();
         let start = query.since.map(|s| s.timestamp_millis());
         let w = Window {
             start: start.unwrap_or(i64::MIN),

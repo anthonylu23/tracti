@@ -870,3 +870,6 @@ fn log_total_can_shrink_but_cannot_contradict_a_nonempty_chunk() {
     assert!(end.eof && end.bytes.is_empty() && end.next_offset == 4 && end.total == Some(3));
     assert!(read(0).is_err());
 }
+
+#[path = "common/accounting.rs"]
+mod accounting;

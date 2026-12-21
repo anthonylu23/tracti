@@ -150,7 +150,7 @@ Neither contacts a worker. For example,
 `GET /v1/jobs?states=running&states=queued&newest_first=true` filters
 before returning rows. A single SQL statement selects the matching IDs and
 the last attempt for each. `finished_limit` caps only terminal jobs by
-finish time (first terminal observation if no exit), breaking ties by
+the time of the first terminal queue event, breaking ties by
 descending ID. Ordering defaults to ID ascending. Newest first orders by
 submission time and then ID, both descending.
 
@@ -751,7 +751,8 @@ for that worker id. Planning never sends a fence.
 
 `GET /v1/jobs/stats` accepts optional UTC instants `since` and `until`.
 The CLI parses `--since` like usage, defaulting to seven days. The end
-defaults to the queue clock and is capped there. Times are milliseconds.
+defaults to the queue clock and is capped there. Reject a start after
+that effective end. Times are milliseconds.
 Durations intersect the half-open range. Counts use the latest outcome of
 each job or attempt active in the interval, including instantaneous events
 starting in it and events in the current millisecond for a live read.
@@ -777,8 +778,11 @@ restart a wait. A queue-only interval contributes no attempt count.
 Charge reservation times elapsed time from confirmed start to confirmed
 exit. A running attempt, including one still running under a cancellation
 request, counts through the query end. Missing start, missing terminal
-exit, non-delivery, refusal, uncertainty and loss yield no inferred runtime.
-Reconciliation can replace that outcome. Compute sums use checked integer
+exit, non-delivery, refusal and uncertainty yield no inferred runtime.
+A fence can establish both endpoints for a manually or forcibly lost
+attempt. Charge the confirmed interval once and keep the lost outcome.
+The later exit belongs to the attempt and leaves the job's first
+terminal time unchanged. Compute sums use checked integer
 arithmetic. JSON gives `core_ms`, `memory_byte_ms` and `gpu_ms` as decimal
 strings for exact wide integers, `queue_wait_ms` in milliseconds, and
 floating-point hour totals converted once per group after aggregation.

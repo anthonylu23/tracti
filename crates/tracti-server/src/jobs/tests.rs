@@ -44,6 +44,7 @@ const CALLS: &[(&str, &str)] = &[
 
 #[derive(Default)]
 struct Stub {
+    list_query: Mutex<Option<JobListQuery>>,
     pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 fn received<T>(name: &str) -> ApiResult<T> {
@@ -87,6 +88,10 @@ impl JobsApi for Stub {
     }
     fn stats(&self, _: &JobStatsQuery) -> ApiResult<JobStats> {
         received("stats")
+    }
+    fn list_filtered(&self, query: &JobListQuery) -> ApiResult<Vec<Job>> {
+        *self.list_query.lock().unwrap() = Some(query.clone());
+        self.list()
     }
     fn list(&self) -> ApiResult<Vec<Job>> {
         if let Some((tx, rx)) = self.pause.lock().unwrap().take() {
@@ -325,6 +330,16 @@ fn every_route_is_absent_until_enabled_then_owner_and_token_only() {
             format!("dispatched {name}"),
             "{m} {path}"
         );
+        if suffix.starts_with("?states=") {
+            assert_eq!(
+                f.stub.list_query.lock().unwrap().take(),
+                Some(JobListQuery {
+                    states: vec![JobState::Running, JobState::Uncertain],
+                    finished_limit: Some(3),
+                    newest_first: true,
+                })
+            );
+        }
         if m != "GET" {
             assert!(f.calls.load(Ordering::SeqCst) > before);
         }
