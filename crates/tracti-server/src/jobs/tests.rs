@@ -45,6 +45,7 @@ const CALLS: &[(&str, &str)] = &[
 #[derive(Default)]
 struct Stub {
     empty: bool,
+    expected_upload: Option<ArtifactChunk>,
     list_query: Mutex<Option<JobListQuery>>,
     pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
@@ -75,7 +76,11 @@ impl JobsApi for Stub {
     fn probe_nodes(&self) -> ApiResult<Vec<JobNode>> {
         received("probe_nodes")
     }
-    fn put_artifact(&self, _: &ArtifactChunk) -> ApiResult<()> {
+    fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
+        if let Some(expected) = &self.expected_upload {
+            assert_eq!(chunk, expected);
+            return Ok(());
+        }
         received("put_artifact")
     }
     fn output_manifest(&self, _: AttemptId) -> ApiResult<OutputManifest> {
@@ -576,7 +581,7 @@ async fn listener_rejects_over_capacity_before_parsing_headers() {
         Router::new(),
         std::future::pending(),
         slots.clone(),
-        |ip| ip,
+        peer_key,
     ));
     let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
     let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0]))
@@ -779,6 +784,190 @@ async fn request(addr: SocketAddr, request: &str) -> (tokio::net::TcpStream, Str
     (socket, String::from_utf8(h).unwrap())
 }
 
+async fn limited_jobs(stub: Stub) -> SocketAddr {
+    let jobs = JobRoutes::production(&[], "server".into());
+    assert!(jobs.enable(Arc::new(stub), || Some(TOKEN), false));
+    let app = jobs.router(Router::new(), Arc::new(vec![]));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, app, std::future::pending()));
+    addr
+}
+
+#[tokio::test]
+async fn limited_job_errors_close_without_client_request() {
+    use tokio::io::AsyncReadExt;
+    let addr = limited_jobs(Stub::default()).await;
+    for (path, status) in [("%FF", 400), ("1", 404)] {
+        let (mut socket, h) = request(
+            addr,
+            &format!(
+                "GET /v1/jobs/{path} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+                auth()
+            ),
+        )
+        .await;
+        assert!(h.starts_with(&format!("HTTP/1.1 {status} ")), "{h}");
+        assert!(
+            h.lines()
+                .any(|l| l.eq_ignore_ascii_case("connection: close")),
+            "{h}"
+        );
+        let mut body = String::new();
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_string(&mut body))
+            .await
+            .expect("connection stayed open")
+            .unwrap();
+        assert!(
+            body.contains(if status == 400 {
+                "invalid path"
+            } else {
+                "dispatched get"
+            }),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn limited_job_upload_accepts_a_full_frame() {
+    use tokio::io::AsyncReadExt;
+    let chunk = ArtifactChunk {
+        sha256: "de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31".into(),
+        offset: 0,
+        bytes: vec![0; MAX_CHUNK_BYTES as usize],
+        last: true,
+    };
+    // The decoded chunk is capped separately. Fill the rest of the
+    // frame with legal JSON whitespace before the required final byte.
+    let mut data = serde_json::to_string(&chunk).unwrap();
+    data.pop();
+    data.push_str(&" ".repeat(MAX_FRAME_BYTES - data.len() - 1));
+    data.push('}');
+    let addr = limited_jobs(Stub {
+        expected_upload: Some(chunk),
+        ..Default::default()
+    })
+    .await;
+    let (mut socket, h) = request(addr, &format!(
+        "PUT /v1/jobs/artifact HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{data}\r\n0\r\n\r\n",
+        auth(), data.len()
+    )).await;
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    let mut body = [0; 4];
+    socket.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"null");
+}
+
+#[tokio::test]
+async fn limited_job_stalled_chunked_body_expires_at_ten_seconds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = limited_jobs(Stub::default()).await;
+    let (mut socket, h) = request(addr, &format!(
+        "PUT /v1/jobs/artifact HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n", auth()
+    )).await;
+    assert!(h.starts_with("HTTP/1.1 100"), "{h}");
+    socket.write_all(b"1\r\n{\r\n").await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::resume();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), socket.read_u8())
+            .await
+            .is_err()
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(1), socket.read_to_string(&mut response))
+        .await
+        .expect("stalled job upload stayed open")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("invalid or oversized job frame"));
+}
+
+#[tokio::test]
+async fn limited_job_handler_outlives_the_body_deadline() {
+    let (entered, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let addr = limited_jobs(Stub {
+        empty: true,
+        pause: Mutex::new(Some((entered, wait))),
+        ..Default::default()
+    })
+    .await;
+    // A nonempty body ensures the listener installs its deadline.
+    let read = tokio::spawn(async move {
+        request(
+            addr,
+            &format!(
+                "GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}Content-Length: 4\r\n\r\nnull",
+                auth()
+            ),
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+    release.send(()).unwrap();
+    let (_, h) = read.await.unwrap();
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+}
+
+#[test]
+fn job_host_rejects_malformed_authorities() {
+    for host in [
+        "localhost.",
+        "user@localhost",
+        "",
+        ":80",
+        "locálhost",
+        "::1",
+        "2001:db8::1",
+        "[127.0.0.1]",
+        "localhost:65536",
+        "[::1]:65536",
+    ] {
+        assert!(!job_host(host, &[], None), "{host:?}");
+    }
+    assert!(job_host("localhost:65535", &[], None));
+    assert!(job_host("[2001:db8::1]:80", &[], None));
+}
+
+#[test]
+fn peer_keys_canonicalize_mapped_addresses_and_all_loopbacks() {
+    for addr in [
+        "127.0.0.1",
+        "127.0.0.2",
+        "127.255.255.254",
+        "::1",
+        "::ffff:127.0.0.2",
+    ] {
+        assert_eq!(
+            peer_key(addr.parse().unwrap()),
+            IpAddr::from([127, 0, 0, 1]),
+            "{addr}"
+        );
+    }
+    for addr in ["192.0.2.1", "::ffff:192.0.2.1"] {
+        assert_eq!(
+            peer_key(addr.parse().unwrap()),
+            IpAddr::from([192, 0, 2, 1]),
+            "{addr}"
+        );
+    }
+    let v6 = "2001:db8::1".parse().unwrap();
+    assert_eq!(peer_key(v6), v6);
+}
+
 #[tokio::test]
 async fn handoff_idle_keepalive_expires_and_client_reconnects() {
     use tokio::io::AsyncReadExt;
@@ -930,10 +1119,6 @@ async fn one_peer_cannot_fill_the_listener() {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpSocket,
     };
-    assert_eq!(
-        peer_key("127.0.0.2".parse().unwrap()),
-        peer_key("::1".parse().unwrap())
-    );
     for (path, count) in [("events", 64), ("jobs", 256)] {
         let (_dir, state, jobs) = handoff();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -946,13 +1131,13 @@ async fn one_peer_cannot_fill_the_listener() {
             || Some(TOKEN),
             false
         ));
-        // Model two distinct peer addresses using only local sockets.
+        let slots = Arc::new(Semaphore::new(CONNECTIONS));
         tokio::spawn(serve_limited(
             listener,
             router(state),
             std::future::pending(),
-            Arc::new(Semaphore::new(CONNECTIONS)),
-            |ip| ip,
+            slots.clone(),
+            peer_key,
         ));
         let mut held = vec![];
         for _ in 0..count {
@@ -964,15 +1149,16 @@ async fn one_peer_cannot_fill_the_listener() {
                 .await;
             held.push(s);
         }
-        let (_, h) = request(
-            addr,
-            &format!(
-                "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
-                auth()
-            ),
-        )
-        .await;
-        assert!(h.starts_with("HTTP/1.1 200"));
+        if path == "events" {
+            // 127.0.0.1 shares the production peer limit with 127.0.0.2.
+            let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 0);
+            assert_eq!(slots.available_permits(), CONNECTIONS - PER_PEER);
+        }
         let mut accepted = 0;
         for mut s in held {
             let mut headers = Vec::new();
@@ -1003,6 +1189,22 @@ async fn one_peer_cannot_fill_the_listener() {
         } else {
             assert!(accepted > 0);
         }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slots.available_permits() != CONNECTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener slots were not released");
+        let (_, h) = request(
+            addr,
+            &format!(
+                "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+                auth()
+            ),
+        )
+        .await;
+        assert!(h.starts_with("HTTP/1.1 200"));
     }
 }
 
