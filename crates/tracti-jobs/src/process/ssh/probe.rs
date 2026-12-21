@@ -54,14 +54,21 @@ fn tcp(addresses: Vec<SocketAddr>, end: Instant) -> Option<Tcp> {
 }
 
 fn connect(
-    addresses: Vec<SocketAddr>,
+    mut addresses: Vec<SocketAddr>,
     end: Instant,
     mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<()>,
 ) -> Option<Tcp> {
     let mut failure = NameUnresolved;
-    for addr in addresses {
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|a| seen.insert(*a));
+    let mut remaining = addresses.into_iter();
+    while let Some(addr) = remaining.next() {
         let left = end.checked_duration_since(Instant::now())?;
-        let err = match dial(&addr, left) {
+        let share = left.checked_div(u32::try_from(remaining.len() + 1).ok()?)?;
+        if share.is_zero() {
+            return None;
+        }
+        let err = match dial(&addr, share) {
             Ok(_) => return Some(Tcp::Connected),
             Err(e) => e.kind(),
         };
@@ -190,9 +197,20 @@ impl Endpoint {
 }
 
 fn host_key_failure(err: &[u8]) -> bool {
-    err.strip_suffix(b"\n")
-        .and_then(|s| s.rsplit(|b| *b == b'\n').next())
-        .is_some_and(|s| s.strip_suffix(b"\r").unwrap_or(s) == b"Host key verification failed.")
+    let Ok(text) = std::str::from_utf8(err) else {
+        return false;
+    };
+    let mut lines = text.lines().rev();
+    text.ends_with('\n')
+        && lines.next() == Some("Host key verification failed.")
+        && lines
+            .next()
+            .and_then(|line| line.strip_prefix("Host key for "))
+            .and_then(|line| {
+                line.strip_suffix(" has changed and you have requested strict checking.")
+            })
+            .is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+        && lines.any(|line| line == "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @")
 }
 
 #[cfg(test)]
@@ -200,8 +218,20 @@ mod tests {
     use super::*;
     #[test]
     fn require_the_exact_final_openssh_diagnostic() {
-        assert!(host_key_failure(
-            b"warning\nHost key verification failed.\r\n"
+        let changed = concat!(
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n",
+            "Offending ED25519 key in /fixture/known_hosts:1\r\n",
+            "Host key for one has changed and you have requested strict checking.\r\n",
+            "Host key verification failed.\r\n"
+        );
+        assert!(host_key_failure(changed.as_bytes()));
+        assert!(!host_key_failure(b"No ED25519 host key is known for one and you have requested strict checking.\r\nHost key verification failed.\r\n"));
+        assert!(!host_key_failure(b"Host key verification failed.\n"));
+        assert!(!host_key_failure(
+            changed.replace("has changed", "was revoked").as_bytes()
+        ));
+        assert!(!host_key_failure(
+            changed.replace("WARNING", "NOTICE").as_bytes()
         ));
         for msg in [
             "",
@@ -212,6 +242,29 @@ mod tests {
         ] {
             assert!(!host_key_failure(msg.as_bytes()));
         }
+    }
+
+    #[test]
+    fn share_remaining_budget_among_distinct_addresses() {
+        let a = "[::1]:22".parse().unwrap();
+        let b = "127.0.0.1:22".parse().unwrap();
+        let mut calls = Vec::new();
+        let result = connect(
+            vec![a, a, b, a, b],
+            Instant::now() + Duration::from_secs(5),
+            |addr, timeout| {
+                calls.push((*addr, timeout));
+                if *addr == b {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            },
+        );
+        assert!(matches!(result, Some(Tcp::Connected)));
+        assert_eq!(calls.iter().map(|p| p.0).collect::<Vec<_>>(), [a, b]);
+        assert!((Duration::from_secs(2)..=Duration::from_millis(2500)).contains(&calls[0].1));
+        assert!(calls[1].1 > Duration::from_secs(4));
     }
 
     #[test]

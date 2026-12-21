@@ -16,6 +16,8 @@ options = ('-F /dev/null -T -a -x -o BatchMode=yes -o ClearAllForwardings=yes '
            '-o IdentityAgent=none -o PreferredAuthentications=publickey '
            '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -i').split()
 probe = sys.argv[2]=='PermitLocalCommand=yes'
+if os.environ.get('SHELL')!='/bin/sh' or 'BASH_ENV' in os.environ or 'ENV' in os.environ:
+    (root/'bad-ssh-environment').touch()
 if probe:
     assert os.environ['LC_ALL']=='C'
     options = ['-o','PermitLocalCommand=yes','-o','LocalCommand=echo tracti-probe-authenticated'] + options
@@ -24,6 +26,8 @@ assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --for
 assert key.stat().st_mode & 0o777 == 0o600
 host = root / dest.split('@')[1]
 if (host / 'bad-key').exists():
+    print('@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', file=sys.stderr)
+    print(f'Host key for {host.name} has changed and you have requested strict checking.', file=sys.stderr)
     print('Host key verification failed.', file=sys.stderr)
     sys.exit(255)
 if (host / 'refuse').exists():
@@ -100,6 +104,14 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e
                 data['request_id'] += 1
                 print(json.dumps(data), flush=True)
             break
+        if name == 'logs' and (host / 'check-secret-logs').exists():
+            data = json.loads(result)
+            chunk = data['reply']['logs']
+            assert 'total' not in chunk
+            (host / 'checked-secret-logs').touch()
+            # Simulate an older worker for the second, HTTP-side guard.
+            chunk['total'] = 7
+            result = json.dumps(data).encode() + b'\n'
         if name == 'read_output' and (host / 'corrupt').exists():
             r = json.loads(result)
             data = r['reply']['output_chunk']

@@ -61,8 +61,13 @@ impl Endpoint {
         }
         let program = std::env::var_os("TRACTI_SSH").unwrap_or_else(|| "ssh".into());
         let mut command = Command::new(program);
+        command
+            .env("LC_ALL", "C")
+            .env("SHELL", "/bin/sh")
+            .env_remove("ENV")
+            .env_remove("BASH_ENV");
         if probe {
-            command.env("LC_ALL", "C").args([
+            command.args([
                 "-o",
                 "PermitLocalCommand=yes",
                 "-o",
