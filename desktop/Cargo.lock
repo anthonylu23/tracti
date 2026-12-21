@@ -4419,14 +4419,19 @@ dependencies = [
 name = "tracti-client"
 version = "0.1.7"
 dependencies = [
+ "httparse",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_html_form",
  "serde_json",
+ "sha2",
  "tracing",
  "tracti-model",
  "tracti-release",
+ "tracti-tailnet",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4488,6 +4493,7 @@ dependencies = [
  "tracti-model",
  "tracti-release",
  "tracti-store",
+ "tracti-tailnet",
  "ureq",
 ]
 
@@ -4543,6 +4549,14 @@ dependencies = [
  "tracti-engine",
  "tracti-model",
  "tracti-store",
+]
+
+[[package]]
+name = "tracti-tailnet"
+version = "0.1.7"
+dependencies = [
+ "rustix 1.1.6",
+ "serde_json",
 ]
 
 [[package]]
