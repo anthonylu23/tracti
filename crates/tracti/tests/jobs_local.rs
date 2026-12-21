@@ -780,6 +780,20 @@ fn serve_case(case: &str) {
 }
 
 #[test]
+fn local_control_finishes_without_a_scheduler() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let host = f.host();
+    f.json(&["submit", "-f", "image.yaml"]);
+    f.until(1, JobState::Running);
+    drop(host);
+    assert_eq!(f.json(&["cancel", "1"])["state"], "cancelled");
+    f.call(&["wait", "1"], 130);
+    f.call(&["rm", "1"], 0);
+    assert!(f.api().get(JobId(1)).is_err());
+}
+
+#[test]
 fn exit_during_downtime_is_persisted_once() {
     let f = Fixture::new(false);
     f.enroll();

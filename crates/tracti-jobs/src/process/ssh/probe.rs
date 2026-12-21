@@ -48,10 +48,20 @@ fn destination(host: &str, deadline: Instant) -> Option<Vec<SocketAddr>> {
 }
 
 fn tcp(addresses: Vec<SocketAddr>, end: Instant) -> Option<Tcp> {
+    connect(addresses, end, |addr, timeout| {
+        TcpStream::connect_timeout(addr, timeout).map(drop)
+    })
+}
+
+fn connect(
+    addresses: Vec<SocketAddr>,
+    end: Instant,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<()>,
+) -> Option<Tcp> {
     let mut failure = NameUnresolved;
     for addr in addresses {
         let left = end.checked_duration_since(Instant::now())?;
-        let err = match TcpStream::connect_timeout(&addr, left) {
+        let err = match dial(&addr, left) {
             Ok(_) => return Some(Tcp::Connected),
             Err(e) => e.kind(),
         };
@@ -221,10 +231,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         assert!(matches!(tcp(vec![addr], end), Some(Tcp::Connected)));
-        drop(listener);
-        assert!(matches!(
-            tcp(vec![addr], end),
-            Some(Tcp::Failed(ConnectionRefused))
-        ));
+        for (error, evidence) in [
+            (io::ErrorKind::ConnectionRefused, ConnectionRefused),
+            (io::ErrorKind::HostUnreachable, NetworkUnreachable),
+            (io::ErrorKind::NetworkUnreachable, NetworkUnreachable),
+            (io::ErrorKind::TimedOut, ConnectionTimeout),
+        ] {
+            assert!(matches!(
+                connect(vec![addr], end, |_, _| Err(error.into())),
+                Some(Tcp::Failed(e)) if e == evidence
+            ));
+        }
+        assert!(connect(vec![addr], end, |_, _| Err(io::ErrorKind::PermissionDenied.into())).is_none());
     }
 }

@@ -388,6 +388,24 @@ fn locked_default_paths_ignore_environment() {
         assert_eq!(worker.root, home.join(".local/share/tracti/worker"));
         assert_eq!(worker.config, home.join(".config/tracti/jobs.toml"));
         assert_eq!(worker.docker, "/usr/bin/docker");
+        // Inject only the account database result. Exercise the actual
+        // default paths, policy reader and journal lock in a private home.
+        let account = TempDir::new().unwrap();
+        let config = account.path().join(".config/tracti/jobs.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(config, "[worker]\nenabled=true\nreserve=12345\n").unwrap();
+        let isolated = DockerWorker::locked_at(account.path().into(), None, None).unwrap();
+        let session = isolated.lock().unwrap();
+        assert!(session.policy.enabled);
+        assert_eq!(session.policy.reserve, 12345);
+        assert_eq!(
+            session.root,
+            account
+                .path()
+                .join(".local/share/tracti/worker")
+                .canonicalize()
+                .unwrap()
+        );
         return;
     }
     let dir = TempDir::new().unwrap();

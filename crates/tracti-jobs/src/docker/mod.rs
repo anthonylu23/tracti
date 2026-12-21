@@ -62,9 +62,12 @@ impl DockerWorker {
 
     /// Called by the forced endpoint after re-exec with an empty environment.
     pub fn locked(root: Option<PathBuf>, config: Option<PathBuf>) -> Result<Self> {
+        Self::locked_at(cli::account_home("/usr/bin/getent".as_ref())?, root, config)
+    }
+
+    fn locked_at(home: PathBuf, root: Option<PathBuf>, config: Option<PathBuf>) -> Result<Self> {
         #[cfg(feature = "test-deadlines")]
         let explicit = root.is_some() && config.is_some();
-        let home = cli::account_home("/usr/bin/getent".as_ref())?;
         let root = root.unwrap_or_else(|| home.join(".local/share/tracti/worker"));
         let config = config.unwrap_or_else(|| home.join(".config/tracti/jobs.toml"));
         ensure!(

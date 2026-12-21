@@ -416,4 +416,106 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn revocation_between_writes_stops_the_same_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path(), "controller").unwrap();
+        let mut node = JobNode {
+            name: "box".into(),
+            worker_id: "same".into(),
+            ssh: "user@box".into(),
+            generation: 1,
+            command: None,
+            probe: None,
+            draining: false,
+            last_contact: None,
+            blocked: None,
+        };
+        store.tx(|db| db.put_node(&node)).unwrap();
+        let lease = Lease(store.clone(), node.clone());
+        let state = ExchangeState {
+            lease: Some(&lease),
+            ..Default::default()
+        };
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+        let frame = vec![42; MAX_FRAME_BYTES];
+        let n = state.write(|| writer.write(&frame)).unwrap();
+        assert!(n > 0 && n < frame.len());
+        let other = crate::store::Store::open(dir.path(), "controller").unwrap();
+        node.generation += 1;
+        other
+            .tx(|db| {
+                db.remove_node("box")?;
+                db.put_node(&node)
+            })
+            .unwrap();
+        let mut first = vec![0; n];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(first, &frame[..n]);
+        assert_eq!(
+            state
+                .write(|| writer.write(&frame[n..]))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        drop(writer);
+        assert_eq!(reader.read(&mut first).unwrap(), 0);
+    }
+
+    #[test]
+    fn delayed_previous_reply_cannot_advance_the_next_frame() {
+        // The peer emits the extra copy only after it sees request two.
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                r#"
+import sys
+first=sys.stdin.buffer.readline()
+sys.stdout.buffer.write(first)
+sys.stdout.buffer.flush()
+assert sys.stdin.buffer.readline()
+sys.stdout.buffer.write(first)
+sys.stdout.buffer.flush()
+"#,
+            ])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn_managed()
+            .unwrap();
+        for id in 1..=2 {
+            let mut bytes = serde_json::to_vec(&AgentResponse {
+                protocol: JOBS_AGENT_PROTOCOL,
+                request_id: id,
+                reply: AgentReply::Enrolled,
+            })
+            .unwrap();
+            bytes.push(b'\n');
+            let frame = Frame {
+                bytes,
+                id,
+                hello: false,
+                deadline: Instant::now() + Duration::from_secs(600),
+            };
+            let reply = ProcessWorker::exchange(
+                &AtomicBool::new(false),
+                true,
+                &mut child,
+                &frame.bytes,
+                &mut false,
+                frame.deadline,
+                &mut ExchangeState::default(),
+            )
+            .unwrap();
+            if id == 1 {
+                assert!(frame.decode(reply).is_ok());
+            } else {
+                assert_eq!(frame.decode(reply), Err(TransportError::Lost));
+            }
+        }
+        terminate(child);
+    }
 }
