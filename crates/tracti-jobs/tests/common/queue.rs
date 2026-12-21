@@ -1273,7 +1273,10 @@ fn cancellation_before_this_nodes_inspection_is_a_real_conflict() {
         let reading = q.clone();
         let task = thread::spawn(move || {
             if plan {
-                reading.plan(&req).unwrap().pending
+                // Include the paused node in this plan. A plan pinned to
+                // z alone no longer contacts a, so it cannot hit the barrier.
+                req.spec.placement.nodes.push("a".into());
+                reading.plan(&req).unwrap().excluded.get("z").copied()
             } else {
                 reading.tick().unwrap();
                 reading.nodes().unwrap()[1].blocked

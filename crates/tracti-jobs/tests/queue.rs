@@ -898,3 +898,72 @@ fn length_query_returns_no_bytes_and_hides_legacy_secret_totals() {
         assert_eq!(chunk.total, (!secret).then_some(123));
     }
 }
+
+#[test]
+fn retained_logs_follow_worker_id_after_rename() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        ["a", "b"]
+            .map(|n| (n.into(), w.clone() as Arc<dyn Worker>))
+            .into(),
+        clock(),
+    )
+    .unwrap();
+    q.add_node(&node("a")).unwrap();
+    w.next_launch(LaunchFault::FastExit(0));
+    let id = q.submit(&request("logs")).unwrap().id;
+    q.tick().unwrap();
+    w.set_logs(attempt(id), b"retained".to_vec());
+    q.remove_node("a").unwrap();
+    let query = LogQuery {
+        attempt: 1,
+        offset: 0,
+        limit: 64,
+    };
+    assert!(q.logs(id, &query).is_err());
+    q.add_node(&node("b")).unwrap();
+    assert_eq!(q.logs(id, &query).unwrap().bytes, b"retained");
+}
+
+#[test]
+fn pinned_plan_does_not_inspect_unselected_workers() {
+    struct Count(Arc<FakeWorker>, std::sync::atomic::AtomicUsize);
+    impl Worker for Count {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            if matches!(req.command, AgentCommand::Inspect) {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.0.call(req)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let other = Arc::new(Count(worker(), 0.into()));
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            ("a".into(), other.clone() as Arc<dyn Worker>),
+            ("b".into(), worker() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    q.add_node(&node("a")).unwrap();
+    q.add_node(&node("b")).unwrap();
+    other.0.set_online(false);
+    let inspections = || other.1.load(std::sync::atomic::Ordering::SeqCst);
+    let before = inspections();
+    let mut req = request("plan");
+    req.spec.placement.nodes.push("b".into());
+    assert_eq!(q.plan(&req).unwrap().candidates, ["b"]);
+    assert_eq!(inspections(), before);
+    req.spec.placement.nodes.clear();
+    let plan = q.plan(&req).unwrap();
+    assert_eq!(inspections(), before + 1);
+    assert_eq!(plan.candidates, ["b"]);
+    assert_eq!(plan.excluded["a"], PendingReason::Unreachable);
+}

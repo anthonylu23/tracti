@@ -393,12 +393,28 @@ impl Orchestrator {
         })
     }
 
-    fn inspect(&self, scheduling: bool) -> ApiResult<Fleet> {
-        let nodes = self.store.read(|db| db.nodes())?;
+    // Scheduling always inspects the entire fleet. A plan can only
+    // place on its specified nodes, so do not contact any others.
+    fn inspect(&self, plan: Option<&[String]>) -> ApiResult<Fleet> {
+        let mut nodes = self.store.read(|db| db.nodes())?;
+        if let Some(names) = plan
+            && !names.is_empty()
+        {
+            nodes.retain(|node| names.contains(&node.name));
+        }
         Ok(self
             .for_nodes(nodes, |node| {
-                let _slot = self.worker_slot(&node.ssh)?;
-                let sample = self.inspect_node(&node, scheduling)?;
+                let sample = match self.worker_slot(&node.ssh) {
+                    Ok(_slot) => self.inspect_node(&node, plan.is_none())?,
+                    Err(_) if plan.is_some() => Sample {
+                        generation: node.generation,
+                        sequence: 0,
+                        inventory: Err(PendingReason::Unreachable),
+                        blocked: None,
+                        artifacts: BTreeMap::new(),
+                    },
+                    Err(err) => return Err(err),
+                };
                 Ok((node.name, sample))
             })?
             .into_iter()
@@ -464,7 +480,7 @@ impl Orchestrator {
         let mut fleet = if parallel {
             self.tick_inventory(removals)?
         } else {
-            self.inspect(true)?
+            self.inspect(None)?
         };
         if !parallel {
             self.recover_forced(&mut fleet)?;
@@ -1210,8 +1226,12 @@ impl Orchestrator {
         })?;
         if probe && self.local.is_some() {
             return self.for_nodes(nodes, |mut node| {
-                let _slot = self.worker_slot(&node.ssh)?;
-                self.probe(&mut node)?;
+                if let Ok(_slot) = self.worker_slot(&node.ssh) {
+                    self.probe(&mut node)?;
+                } else {
+                    node.blocked = Some(PendingReason::Unreachable);
+                    node.probe = Some(NodeProbe::default());
+                }
                 Ok(node)
             });
         }
@@ -1296,7 +1316,7 @@ impl JobsApi for Orchestrator {
 
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
         let resolved = self.resolve_request(request)?;
-        let mut fleet = self.inspect(false)?;
+        let mut fleet = self.inspect(Some(&resolved.spec.placement.nodes))?;
         let (nodes, records) = self.store.read(|db| {
             let nodes = db.nodes()?;
             retain_current(&mut fleet, &nodes);
@@ -1429,25 +1449,36 @@ impl JobsApi for Orchestrator {
         if !(1..=MAX_CHUNK_BYTES).contains(&query.limit) {
             return Err(ApiError::invalid("log limit out of range"));
         }
-        let record = self.store.read(|db| db.get(id))?;
-        let attempt = record
-            .attempts
-            .into_iter()
-            .find(|a| a.id.number == query.attempt)
-            .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
-        let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
+        let (attempt, node, secret) = self.store.read(|db| {
+            let record = db.get(id)?;
+            let attempt = record
+                .attempts
+                .into_iter()
+                .find(|a| a.id.number == query.attempt)
+                .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
+            let node = db
+                .nodes()?
+                .into_iter()
+                .find(|n| n.worker_id == attempt.worker_id)
+                .ok_or_else(|| ApiError::unavailable("worker is no longer enrolled"))?;
+            Ok((
+                attempt.id,
+                node,
+                !record.job.resolved.spec.secrets.is_empty(),
+            ))
+        })?;
         let _slot = self.worker_slot(&node.ssh)?;
         match self.call(
             &node,
             AgentCommand::Logs {
-                attempt: attempt.id,
+                attempt,
                 offset: query.offset,
                 limit: query.limit,
             },
         ) {
             Ok(AgentReply::Logs(mut chunk)) if chunk.valid_for(query) => {
                 // Older workers counted bytes outside the screened band.
-                if !record.job.resolved.spec.secrets.is_empty() {
+                if secret {
                     chunk.total = None;
                 }
                 Ok(chunk)

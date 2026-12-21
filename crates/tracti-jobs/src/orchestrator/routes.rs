@@ -145,7 +145,7 @@ impl Orchestrator {
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn tick_inventory(&self, _: i64) -> ApiResult<Fleet> {
-        self.inspect(true)
+        self.inspect(None)
     }
 
     pub(super) fn active_deliveries(&self) -> ApiResult<(bool, BTreeSet<AttemptId>)> {
