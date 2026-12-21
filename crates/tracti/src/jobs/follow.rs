@@ -1,0 +1,147 @@
+//! Poll queue state through JobsApi, draining from the last byte offset.
+//! Once terminal, do one final drain against the retained container.
+use super::{jobs, print};
+use anyhow::{Result, ensure};
+use std::{
+    io::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+use tracti_model::jobs::*;
+
+const POLL: Duration = Duration::from_millis(300);
+
+fn status(detail: &JobDetail) -> Option<i32> {
+    use JobState::*;
+    Some(match detail.job.state {
+        Succeeded => 0,
+        Failed => detail
+            .attempts
+            .last()
+            .and_then(|a| a.exit.as_ref())
+            .map_or(125, |e| if e.oom && e.code == 0 { 137 } else { e.code }),
+        Cancelled => 130,
+        ManuallyLost | ForcedLost => 126,
+        _ => return None,
+    })
+}
+
+fn finish(detail: &JobDetail, json: bool) -> Result<()> {
+    print(json, detail, |d| jobs(std::slice::from_ref(&d.job)))
+}
+
+pub(super) fn wait(api: &dyn JobsApi, id: JobId, json: bool) -> Result<i32> {
+    loop {
+        let detail = api.get(id)?;
+        if let Some(code) = status(&detail) {
+            finish(&detail, json)?;
+            return Ok(code);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+#[derive(Default)]
+struct Cursor {
+    attempt: u32,
+    offset: u64,
+    emitted: bool,
+}
+
+impl Cursor {
+    fn drain(
+        &mut self,
+        api: &dyn JobsApi,
+        detail: &JobDetail,
+        json: bool,
+        mut writer: impl Write,
+        interrupt: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let Some(a) = detail.attempts.last() else {
+            return Ok(());
+        };
+        if a.started_at.is_none() && a.exit.is_none() {
+            return Ok(());
+        }
+        if self.attempt != a.id.number {
+            *self = Self {
+                attempt: a.id.number,
+                ..Self::default()
+            };
+        }
+        loop {
+            if interrupt.is_some_and(|i| i.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            let chunk = api.logs(
+                a.id.job,
+                &LogQuery {
+                    attempt: self.attempt,
+                    offset: self.offset,
+                    limit: MAX_CHUNK_BYTES,
+                },
+            )?;
+            if !chunk.bytes.is_empty() || !self.emitted {
+                if json {
+                    writeln!(writer, "{}", serde_json::to_string(&chunk)?)?;
+                } else {
+                    writer.write_all(&chunk.bytes)?;
+                }
+                writer.flush()?;
+                self.emitted = true;
+            }
+            self.offset = chunk.next_offset;
+            if chunk.eof {
+                return Ok(());
+            }
+            ensure!(!chunk.bytes.is_empty(), "log read made no progress");
+        }
+    }
+}
+
+pub(super) fn logs(api: &dyn JobsApi, id: JobId, json: bool, follow: bool) -> Result<()> {
+    let mut cursor = Cursor::default();
+    loop {
+        let detail = api.get(id)?;
+        cursor.drain(api, &detail, json, io::stdout().lock(), None)?;
+        if !follow || status(&detail).is_some() {
+            ensure!(cursor.emitted, "no retained container logs");
+            return Ok(());
+        }
+        thread::sleep(POLL);
+    }
+}
+
+pub(super) fn run(api: &dyn JobsApi, id: JobId, json: bool, interrupt: &AtomicBool) -> Result<i32> {
+    let mut cursor = Cursor::default();
+    let mut warned = false;
+    loop {
+        if interrupt.swap(false, Ordering::AcqRel) {
+            api.cancel(id)?;
+        }
+        let detail = api.get(id)?;
+        let writer: &mut dyn Write = if json {
+            &mut io::stderr()
+        } else {
+            &mut io::stdout()
+        };
+        if cursor
+            .drain(api, &detail, false, writer, Some(interrupt))
+            .is_err()
+            && !warned
+        {
+            eprintln!("tracti jobs: logs unavailable, still waiting for completion");
+            warned = true;
+        }
+        if let Some(code) = status(&detail) {
+            if json {
+                finish(&detail, true)?;
+            } else {
+                eprintln!("tracti jobs: {:?} (status {code})", detail.job.state);
+            }
+            return Ok(code);
+        }
+        thread::sleep(POLL);
+    }
+}

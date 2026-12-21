@@ -161,6 +161,12 @@ fn optional_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>,
 }
 
 impl Resources {
+    /// Accept the same binary units in CLI overrides and job files.
+    pub fn parse_size(text: &str) -> Result<u64, String> {
+        bytes(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn shm_bytes(&self) -> u64 {
         self.shm.unwrap_or_else(|| (self.memory / 4).min(2 << 30))
     }

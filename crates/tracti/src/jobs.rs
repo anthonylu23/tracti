@@ -1,18 +1,105 @@
 //! No usage engine, sync, scans, or CLI-selected controller settings here.
-use anyhow::{Context, Result};
+mod fetch;
+mod follow;
+mod submit;
+use crate::render;
+use anyhow::{Context, Result, bail, ensure};
+use std::sync::Arc;
 use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
 };
+use submit::Input;
+use tracti_jobs::LocalJobs;
 use tracti_jobs::{DockerWorker, TransportError, Worker};
 use tracti_model::jobs::*;
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Action {
+    /// Queue a job, uploading its snapshot first.
+    Submit(Input),
+    /// Show the resolved job, hashes and eligible workers.
+    Plan(Input),
+    /// Run here in the foreground. Ctrl-C requests cancellation.
+    Run {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, required = true)]
+        local: bool,
+    },
+    /// List queued, active and finished jobs.
+    List,
+    /// Show a job, its attempts and event history.
+    Show { id: u64 },
+    /// Read retained container logs.
+    Logs {
+        id: u64,
+        #[arg(long, short)]
+        follow: bool,
+    },
+    /// Request cancellation and stop a running container.
+    Cancel { id: u64 },
+    /// Wait for a terminal job state and return its exit status.
+    Wait { id: u64 },
+    /// Download retained outputs and verify available digests.
+    Fetch {
+        id: u64,
+        #[arg(long)]
+        to: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Collect a finished job and remove it from the queue.
+    Rm { id: u64 },
+    /// List enrolled nodes or edit enrollment.
+    Nodes {
+        #[command(subcommand)]
+        action: Option<NodeAction>,
+    },
+    /// Pause new placements.
+    Drain { node: String },
+    /// Allow placement again.
+    Resume { node: String },
+    /// Resolve an uncertain attempt, written JOB.NUMBER.
+    ResolveLost {
+        #[arg(value_parser=parse_attempt)]
+        attempt: AttemptId,
+        /// Give up proof of termination on an unreachable worker. Work may continue.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Answer worker protocol requests on stdin until EOF.
     Agent,
     /// Show this machine's worker identity, policy and runtime probes.
     Worker,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum NodeAction {
+    /// Enroll the local worker.
+    Add {
+        #[arg(default_value = "local")]
+        name: String,
+        #[arg(long, conflicts_with = "ssh")]
+        local: bool,
+        #[arg(long, hide = true)]
+        ssh: Option<String>,
+    },
+    /// Remove the routing entry. Worker ownership is unchanged.
+    Remove { name: String },
+}
+
+fn parse_attempt(text: &str) -> Result<AttemptId, String> {
+    let (job, n) = text
+        .split_once('.')
+        .or_else(|| text.split_once(':'))
+        .ok_or("expected JOB.NUMBER")?;
+    Ok(AttemptId {
+        job: JobId(job.parse().map_err(|_| "invalid job")?),
+        number: n.parse().map_err(|_| "invalid attempt")?,
+    })
 }
 
 fn path(name: &str) -> Option<PathBuf> {
@@ -39,16 +126,20 @@ pub fn scheduler() -> Result<Option<tracti_jobs::SchedulerHost>> {
     Ok(local.enabled().then(|| local.start()).transpose()?)
 }
 
-pub fn run(action: &Action, json: bool) -> Result<()> {
+pub fn run(action: &Action, json: bool) -> Result<i32> {
     let (root, config) = paths()?;
+    if !matches!(action, Action::Agent | Action::Worker) {
+        let local = LocalJobs::load(root, &config)?;
+        return client(&local, &local.open()?, action, json);
+    }
     let worker = DockerWorker::new(root, config);
     match action {
-        Action::Agent => serve(&worker, io::stdin().lock(), io::stdout().lock()),
+        Action::Agent => serve(&worker, io::stdin().lock(), io::stdout().lock())?,
         Action::Worker => {
             let status = worker.status()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
-                return Ok(());
+                return Ok(0);
             }
             let caps = status.capabilities;
             println!("Enabled  {}", caps.enabled);
@@ -88,9 +179,10 @@ pub fn run(action: &Action, json: bool) -> Result<()> {
                     d.uuid, d.free_vram, d.total_vram, d.outside_cuda
                 );
             }
-            Ok(())
         }
+        _ => unreachable!(),
     }
+    Ok(0)
 }
 
 fn serve(worker: &dyn Worker, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -135,4 +227,187 @@ fn serve(worker: &dyn Worker, mut input: impl BufRead, mut output: impl Write) -
         output.write_all(b"\n")?;
         output.flush()?;
     }
+}
+
+fn print<T: serde::Serialize>(json: bool, response: &T, human: impl FnOnce(&T)) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(response)?);
+    } else {
+        human(response);
+    }
+    Ok(())
+}
+
+fn jobs(items: &[Job]) {
+    let mut table = render::table(&["id", "name", "state", "project", "pending"]);
+    for j in items {
+        table.add_row([
+            j.id.0.to_string(),
+            j.resolved.spec.name.escape_default().to_string(),
+            format!("{:?}", j.state),
+            j.resolved
+                .spec
+                .project
+                .as_deref()
+                .unwrap_or_default()
+                .escape_default()
+                .to_string(),
+            j.pending.map(|r| format!("{r:?}")).unwrap_or_default(),
+        ]);
+    }
+    println!("{table}");
+}
+
+fn show(detail: &JobDetail) {
+    jobs(std::slice::from_ref(&detail.job));
+    println!(
+        "Resolved job  {}",
+        serde_json::to_string_pretty(&detail.job.resolved).unwrap()
+    );
+    println!("Collection  {:?}", detail.collection);
+    for a in &detail.attempts {
+        println!(
+            "Attempt {}.{}  {}  {:?}  exit {:?}  refusal {:?}  fence pending {}",
+            a.id.job.0,
+            a.id.number,
+            a.node,
+            a.state,
+            a.exit.as_ref().map(|e| e.code),
+            a.refusal,
+            a.fence_pending
+        );
+    }
+    for event in &detail.events {
+        println!("{}  {:?}  {:?}", event.at, event.state, event.reason);
+    }
+}
+
+fn nodes(items: &[JobNode]) {
+    let mut table = render::table(&["name", "worker", "draining", "blocked", "last contact"]);
+    for n in items {
+        table.add_row([
+            n.name.clone(),
+            n.worker_id.escape_default().to_string(),
+            n.draining.to_string(),
+            n.blocked.map(|r| format!("{r:?}")).unwrap_or_default(),
+            n.last_contact.map(|t| t.to_rfc3339()).unwrap_or_default(),
+        ]);
+    }
+    println!("{table}");
+}
+
+fn confirm(a: AttemptId, force: bool) -> Result<()> {
+    if force {
+        eprintln!(
+            "Forced loss gives up proof that the worker stopped this attempt. It may still execute or write outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
+        );
+    } else {
+        eprintln!("Stop and fence this attempt, then mark the job lost without retry.");
+    }
+    eprint!("Resolve {}.{}? [y/N] ", a.job.0, a.number);
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    ensure!(
+        matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y"),
+        "aborted"
+    );
+    Ok(())
+}
+
+fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> Result<i32> {
+    let job = |j: Job| print(json, &j, |j| jobs(std::slice::from_ref(j)));
+    let node = |n: JobNode| print(json, &n, |n| nodes(std::slice::from_ref(n)));
+    match action {
+        Action::Plan(input) => {
+            let plan = api.plan(&input.prepare(api, false, None)?)?;
+            print(json, &plan, |p| {
+                println!("{}", serde_json::to_string_pretty(&p.resolved).unwrap());
+                for n in &p.candidates {
+                    println!("{n}  eligible");
+                }
+                for (n, r) in &p.excluded {
+                    println!("{n}  {r:?}");
+                }
+                if let Some(reason) = p.pending {
+                    println!("Pending  {reason:?}");
+                }
+            })?;
+        }
+        Action::Submit(input) => job(api.submit(&input.prepare(api, true, None)?)?)?,
+        Action::Run { input, .. } => {
+            let name = api
+                .nodes()?
+                .into_iter()
+                .find(|n| n.ssh == "local")
+                .context("enroll this machine with tracti jobs nodes add")?
+                .name;
+            let request = input.prepare(api, true, Some(&name))?;
+            let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
+            let _host = match local.start() {
+                Ok(host) => Some(host),
+                Err(e) if e.kind == tracti_model::ApiErrorKind::Unavailable => None,
+                Err(e) => return Err(e.into()),
+            };
+            let j = api.submit(&request)?;
+            eprintln!("tracti jobs: following job {}", j.id.0);
+            return follow::run(api, j.id, json, &interrupted);
+        }
+        Action::List => print(json, &api.list()?, |items| jobs(items))?,
+        Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
+        Action::Cancel { id } => job(api.cancel(JobId(*id))?)?,
+        Action::Wait { id } => return follow::wait(api, JobId(*id), json),
+        Action::Logs { id, follow } => follow::logs(api, JobId(*id), json, *follow)?,
+        Action::Fetch { id, to, force } => {
+            let target = to
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("job-{id}")));
+            let manifest = fetch::download(api, JobId(*id), &target, *force)?;
+            print(json, &manifest, |m| {
+                println!("Fetched {} files to {target:?}", m.files.len())
+            })?;
+        }
+        Action::Rm { id } => {
+            api.remove(JobId(*id))?;
+            print(json, &(), |_| println!("Removed job {id}"))?;
+        }
+        Action::Drain { node: name } => node(api.drain(name)?)?,
+        Action::Resume { node: name } => node(api.resume(name)?)?,
+        Action::Nodes { action } => match action {
+            None => print(json, &api.nodes()?, |items| nodes(items))?,
+            Some(NodeAction::Add { name, ssh, .. }) => {
+                if ssh.is_some() {
+                    bail!("remote nodes arrive in phase 3");
+                }
+                node(api.add_node(&JobNodeInput {
+                    name: name.clone(),
+                    ssh: "local".into(),
+                    command: None,
+                })?)?;
+            }
+            Some(NodeAction::Remove { name }) => {
+                api.remove_node(name)?;
+                print(json, &(), |_| {
+                    println!("Removed node {}", name.escape_default())
+                })?;
+            }
+        },
+        Action::ResolveLost {
+            attempt,
+            force,
+            yes,
+        } => {
+            if !yes {
+                confirm(*attempt, *force)?;
+            }
+            job(if *force {
+                api.force_resolve_lost(*attempt)?
+            } else {
+                api.resolve_lost(*attempt)?
+            })?;
+        }
+        Action::Agent | Action::Worker => unreachable!(),
+    }
+    Ok(0)
 }

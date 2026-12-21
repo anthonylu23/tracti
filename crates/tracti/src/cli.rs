@@ -70,7 +70,7 @@ impl Range {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Inspect or run the local compute worker.
+    /// Submit, follow and manage local CPU jobs.
     #[cfg(target_os = "linux")]
     Jobs {
         #[command(subcommand)]
@@ -520,7 +520,16 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 pub fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         #[cfg(target_os = "linux")]
-        Command::Jobs { action } => crate::jobs::run(action, cli.json),
+        Command::Jobs { action } => {
+            if cli.remote.is_some() {
+                bail!("job commands over HTTP arrive with phase 3");
+            }
+            let status = crate::jobs::run(action, cli.json)?;
+            if status != 0 {
+                std::process::exit(status);
+            }
+            Ok(())
+        }
         Command::Schema => print_json(&render::schemas()),
         Command::Scan { full } => {
             let mut engine = open(&cli)?;

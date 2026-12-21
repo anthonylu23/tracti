@@ -1,11 +1,15 @@
 use sha2::{Digest, Sha256};
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
-pub fn parse_yaml(input: &str) -> ApiResult<JobSpec> {
+pub fn decode_yaml(input: &str) -> ApiResult<JobSpec> {
     if input.len() > MAX_FRAME_BYTES {
         return Err(ApiError::invalid("job file too large"));
     }
-    let mut spec: JobSpec = serde_yaml_ng::from_str(input).map_err(yaml_error)?;
+    serde_yaml_ng::from_str(input).map_err(yaml_error)
+}
+
+pub fn parse_yaml(input: &str) -> ApiResult<JobSpec> {
+    let mut spec = decode_yaml(input)?;
     spec.validate()?;
     spec.resources.shm = Some(spec.resources.shm_bytes());
     Ok(spec)
