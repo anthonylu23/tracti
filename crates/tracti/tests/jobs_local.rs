@@ -546,3 +546,121 @@ fn real_docker_local_cli() {
     f.call(&["rm", "3"], 0);
     assert!(f.ids().is_empty());
 }
+
+#[test]
+fn serve_keeps_usage_available_when_jobs_malformed() {
+    serve_case("malformed");
+}
+#[test]
+fn serve_keeps_usage_available_when_jobs_unreadable() {
+    serve_case("unreadable");
+}
+#[test]
+fn serve_keeps_usage_available_when_jobs_invalid() {
+    serve_case("invalid");
+}
+#[test]
+fn serve_keeps_usage_available_when_jobs_missing() {
+    serve_case("missing");
+}
+#[test]
+fn serve_keeps_usage_available_when_jobs_disabled() {
+    serve_case("disabled");
+}
+#[test]
+fn serve_keeps_usage_available_when_jobs_busy() {
+    serve_case("busy");
+}
+fn serve_case(case: &str) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let f = Fixture::new(false);
+    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
+    fs::remove_file(f.path("usage.db")).unwrap();
+    let config = f.path("jobs.toml");
+    let owner = match case {
+        "busy" => {
+            let q = f.api();
+            q.tick().unwrap();
+            f.enroll();
+            Some(q)
+        }
+        _ => None,
+    };
+    match case {
+        "missing" => fs::remove_file(config).unwrap(),
+        "malformed" => f.write("jobs.toml", &format!("[{SECRET}")),
+        "invalid" => f.write("jobs.toml", "[orchestrator]\nenabled=false\ntick_ms=0"),
+        "unreadable" => {
+            fs::remove_file(&config).unwrap();
+            fs::create_dir(config).unwrap();
+        }
+        "disabled" => f.write("jobs.toml", "[orchestrator]\nenabled=false"),
+        _ => (),
+    }
+    let mut child = f
+        .env(Command::new(CLI))
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--no-poll",
+            "--no-pull",
+            "--machine",
+            "fixture",
+        ])
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut log = String::new();
+    while !log.contains(" serving ") {
+        assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{case} {log}");
+    }
+    let addr = log
+        .split(" on 127.0.0.1:")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{addr}")).unwrap();
+    s.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    if case == "busy" {
+        while !log.contains("another scheduler") {
+            assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{log}");
+        }
+        f.write("fault", "exit:19");
+        f.json(&["submit", "-f", "image.yaml"]);
+        assert_eq!(f.json(&["show", "1"])["job"]["state"], "queued");
+        drop(owner);
+        f.call(&["wait", "1"], 19);
+        f.call(&["rm", "1"], 0);
+    }
+    let status = format!("/proc/{}/status", child.id());
+    while !fs::read_to_string(&status).unwrap().lines().any(|l| {
+        l.strip_prefix("SigCgt:")
+            .is_some_and(|s| u64::from_str_radix(s.trim(), 16).unwrap() & (1 << 14) != 0)
+    }) {
+        std::thread::yield_now();
+    }
+    kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    reader.read_to_string(&mut log).unwrap();
+    assert!(child.wait().unwrap().success(), "{case} {log}");
+    assert_eq!(
+        log.matches("tracti jobs:").count(),
+        usize::from(case != "disabled"),
+        "{case} {log}"
+    );
+    assert!(!log.contains(SECRET));
+    assert!(
+        !fs::read(f.path("usage.db"))
+            .unwrap()
+            .windows(IMAGE.len())
+            .any(|b| b == IMAGE.as_bytes())
+    );
+}

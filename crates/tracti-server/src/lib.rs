@@ -132,7 +132,11 @@ pub fn serve_with_background<G>(
             listeners.push(l);
         }
         let _background = start()?;
-        let addrs: Vec<String> = listen.iter().map(|a| a.to_string()).collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .zip(&listen)
+            .map(|(listener, fallback)| listener.local_addr().unwrap_or(*fallback).to_string())
+            .collect();
         eprintln!(
             "tracti serve: {machine} serving {db} on {} (allowed: {}; pulling from {} peer(s))",
             addrs.join(", "),

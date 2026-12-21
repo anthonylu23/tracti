@@ -120,10 +120,68 @@ fn paths() -> Result<(PathBuf, PathBuf)> {
     Ok((root, config))
 }
 
-pub fn scheduler() -> Result<Option<tracti_jobs::SchedulerHost>> {
+// Jobs are an optional companion. Even opening its database can block
+// on another writer, so keep all initialization off the HTTP runtime.
+pub struct Companion {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Companion {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+fn companion(stop: &std::sync::atomic::AtomicBool) -> Result<()> {
     let (root, config) = paths()?;
-    let local = tracti_jobs::LocalJobs::load(root, &config)?;
-    Ok(local.enabled().then(|| local.start()).transpose()?)
+    if !config.try_exists()? {
+        anyhow::bail!("missing jobs.toml");
+    }
+    ensure!(config.is_file(), "cannot read jobs.toml as a regular file");
+    let local = LocalJobs::load(root, &config)?;
+    if !local.enabled() {
+        return Ok(());
+    }
+    let mut host = local.foreground()?;
+    if !host.owns_queue() {
+        eprintln!("tracti jobs: another scheduler owns this jobs.db, retrying in background");
+    }
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        if host.owns_queue() {
+            std::thread::park();
+        } else {
+            std::thread::park_timeout(std::time::Duration::from_millis(500));
+            if !stop.load(std::sync::atomic::Ordering::Acquire) {
+                host.poll()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn scheduler() -> Result<Option<Companion>> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let worker = std::thread::Builder::new()
+        .name("jobs-companion".into())
+        .spawn(move || {
+            if let Err(err) = companion(&stopped) {
+                eprintln!("tracti jobs: scheduler disabled ({err})");
+            }
+        });
+    Ok(match worker {
+        Ok(thread) => Some(Companion {
+            stop,
+            thread: Some(thread),
+        }),
+        Err(_) => {
+            eprintln!("tracti jobs: cannot start scheduler thread");
+            None
+        }
+    })
 }
 
 pub fn run(action: &Action, json: bool) -> Result<i32> {

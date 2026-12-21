@@ -1,16 +1,16 @@
 //! Linux single-machine host. The database remains the only work queue.
 //! An empty local datagram is just a hint to inspect it sooner.
-use crate::{Orchestrator, ProcessWorker, input::sha256};
+use crate::{Orchestrator, ProcessWorker};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
     fs,
     io::{self, ErrorKind},
     os::{
-        linux::net::SocketAddrExt,
+        fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, MetadataExt},
-            net::{SocketAddr, UnixDatagram},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+            net::UnixDatagram,
         },
     },
     path::{Path, PathBuf},
@@ -201,6 +201,10 @@ pub struct ForegroundHost {
 }
 
 impl ForegroundHost {
+    pub fn owns_queue(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub fn poll(&mut self) -> ApiResult<()> {
         let Some(queue) = &self.standby else {
             return Ok(());
@@ -218,20 +222,52 @@ impl ForegroundHost {
     }
 }
 
-fn address(dir: &Path) -> io::Result<SocketAddr> {
-    let hash = sha256(dir.as_os_str().as_encoded_bytes());
-    SocketAddr::from_abstract_name(format!("tracti-jobs-{hash}"))
+// Address through a short alias for the pinned directory. A long state
+// path can exceed sockaddr_un even when the filesystem supports it.
+fn endpoint<T>(dir: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let dir = fs::File::open(dir)?;
+    let name = format!("/proc/self/fd/{}/wake.sock", dir.as_raw_fd());
+    f(Path::new(&name))
 }
 
 pub(crate) fn wake(dir: &Path) {
-    let send = || -> io::Result<()> {
+    let _ = endpoint(dir, |path| {
         let socket = UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
-        socket.send_to_addr(&[], &address(dir)?)?;
-        Ok(())
-    };
-    // No listener or an already full queue needs no further action.
-    let _ = send();
+        socket.send_to(&[], path)
+    });
+}
+
+fn listen(dir: &Path, interval: Duration) -> io::Result<UnixDatagram> {
+    endpoint(dir, |path| {
+        // Only the scheduler lock owner can replace a stale endpoint.
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            fs::remove_file(path)?;
+        }
+        let socket = UnixDatagram::bind(path)?;
+        socket.set_read_timeout(Some(interval))?;
+        Ok(socket)
+    })
+}
+
+fn wait(socket: &UnixDatagram) -> io::Result<()> {
+    if let Err(e) = socket.recv(&mut [0]) {
+        if matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        ) {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    socket.set_nonblocking(true)?;
+    // Bound the drain so a continuous producer cannot starve the tick.
+    for _ in 0..1024 {
+        if socket.recv(&mut [0]).is_err() {
+            break;
+        }
+    }
+    socket.set_nonblocking(false)
 }
 
 pub struct SchedulerHost {
@@ -247,17 +283,16 @@ impl SchedulerHost {
         }
         drop(queue.acquire()?);
         let directory = queue.directory.clone();
-        let socket = UnixDatagram::bind_addr(&address(&directory).map_err(ApiError::internal)?)
-            .map_err(ApiError::internal)?;
-        socket
-            .set_read_timeout(Some(interval))
-            .map_err(ApiError::internal)?;
+        let socket = listen(&directory, interval).ok();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let handle = thread::Builder::new()
             .name("jobs-scheduler".into())
             .spawn(move || {
-                run_loop(&stopped, &socket, || queue.tick());
+                run_loop(&stopped, socket.as_ref(), interval, || queue.tick());
+                if socket.is_some() {
+                    let _ = fs::remove_file(queue.directory.join("wake.sock"));
+                }
             })
             .map_err(ApiError::internal)?;
         Ok(Self {
@@ -281,7 +316,12 @@ impl Drop for SchedulerHost {
     }
 }
 
-fn run_loop(stop: &AtomicBool, socket: &UnixDatagram, mut tick: impl FnMut() -> ApiResult<()>) {
+fn run_loop(
+    stop: &AtomicBool,
+    socket: Option<&UnixDatagram>,
+    interval: Duration,
+    mut tick: impl FnMut() -> ApiResult<()>,
+) {
     let initial = Duration::from_millis(250);
     let mut delay = initial;
     while !stop.load(Ordering::Acquire) {
@@ -295,15 +335,38 @@ fn run_loop(stop: &AtomicBool, socket: &UnixDatagram, mut tick: impl FnMut() -> 
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if let Err(e) = socket.recv(&mut [0])
-            && !matches!(
-                e.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            )
-        {
-            thread::park_timeout(delay);
+        if socket.is_none_or(|s| wait(s).is_err()) {
+            thread::park_timeout(interval);
         }
     }
+}
+
+#[test]
+fn private_wakeup_coalesces_and_a_blocked_path_preserves_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("wake.sock");
+    let socket = listen(dir.path(), Duration::from_secs(10)).unwrap();
+    assert!(p.exists());
+    for _ in 0..6 {
+        wake(dir.path());
+    }
+    wait(&socket).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        socket.recv(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    fs::remove_file(&p).unwrap();
+    fs::create_dir(&p).unwrap();
+    assert!(listen(dir.path(), Duration::from_secs(1)).is_err());
+    let stop = AtomicBool::new(false);
+    let mut n = 0;
+    run_loop(&stop, None, Duration::from_millis(1), || {
+        n += 1;
+        stop.store(n == 2, Ordering::Release);
+        Ok(())
+    });
+    assert_eq!(n, 2);
 }
 
 #[test]
@@ -311,7 +374,7 @@ fn failing_tick_is_retried_and_can_recover() {
     let socket = UnixDatagram::unbound().unwrap();
     let stop = AtomicBool::new(false);
     let mut n = 0;
-    run_loop(&stop, &socket, || {
+    run_loop(&stop, Some(&socket), Duration::from_secs(1), || {
         n += 1;
         if n == 1 {
             return Err(ApiError::internal("synthetic failure"));
