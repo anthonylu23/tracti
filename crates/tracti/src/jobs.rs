@@ -939,7 +939,7 @@ fn client(
 fn remote_client_does_not_resolve_local_state() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("jobs.toml");
-    let url = "http://127.0.0.1:1234";
+    let url = "https://127.0.0.1:7879";
     std::fs::write(&config, format!("[client]\norchestrator='{url}'")).unwrap();
     for selected in [None, Some(url)] {
         let err = configured(
