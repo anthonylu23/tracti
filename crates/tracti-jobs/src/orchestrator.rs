@@ -46,7 +46,14 @@ struct Batch<'a> {
 }
 impl Batch<'_> {
     fn finish(&mut self) -> ApiResult<()> {
-        self.queue.release_unsent(self.known_unsent)?;
+        if let Some(id) = self.known_unsent {
+            // Saving the requeue itself failed after a local pre-write
+            // error. Restore the proof separately so even a repeated
+            // failure updating jobs cannot erase it.
+            self.queue.store.tx(|db| db.reserve_delivery(id))?;
+            self.known_unsent = None;
+        }
+        self.queue.release_unsent()?;
         self.complete = true;
         Ok(())
     }
@@ -264,14 +271,10 @@ impl Orchestrator {
         Ok(owns_schedule)
     }
 
-    fn release_unsent(&self, extra: Option<AttemptId>) -> ApiResult<()> {
+    fn release_unsent(&self) -> ApiResult<()> {
         self.store.tx(|db| {
-            let mut unsent = db.unsent()?;
-            for &id in &unsent {
+            for id in db.unsent()? {
                 db.take_delivery(id)?;
-            }
-            unsent.extend(extra);
-            for id in unsent {
                 if let Some(mut record) = db.batch_record(id.job)?
                     && dispatching(&record, id)
                 {
@@ -287,7 +290,7 @@ impl Orchestrator {
     /// scheduling order, then send each new attempt *once*. No implicit retry.
     pub fn tick(&self) -> ApiResult<()> {
         let _guard = self.acquire()?;
-        self.release_unsent(None)?;
+        self.release_unsent()?;
         let cancellations = self.store.read(|db| {
             let cancellations = db
                 .records()?

@@ -45,7 +45,6 @@ impl Orchestrator {
                     ApiError::invalid("unexpected artifact offset or conflicting bytes").into(),
                 );
             }
-            file.set_modified((self.clock)().into())?;
             if *last {
                 file.rewind()?;
                 let mut hash = Sha256::new();
@@ -54,9 +53,12 @@ impl Orchestrator {
                     fs::remove_file(partial)?;
                     return Err(ApiError::invalid("artifact SHA-256 mismatch").into());
                 }
+                file.set_modified((self.clock)().into())?;
                 file.sync_all()?;
                 fs::rename(partial, dest)?;
                 File::open(dir)?.sync_all()?;
+            } else {
+                file.set_modified((self.clock)().into())?;
             }
             Ok(())
         };

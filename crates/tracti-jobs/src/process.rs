@@ -198,6 +198,38 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_after_one_written_byte_is_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent");
+        fs::write(
+            &script,
+            r#"import os,sys,time
+assert os.read(0,1)==b'{'
+open(sys.argv[0]+'.ready','w').close()
+time.sleep(120)
+"#,
+        )
+        .unwrap();
+        let worker = ProcessWorker {
+            executable: "/usr/bin/python3".into(),
+            script: Some(script.clone()),
+            shutdown: Default::default(),
+        };
+        let child = worker.command().spawn().unwrap();
+        thread::scope(|scope| {
+            let result = scope.spawn(|| {
+                worker.receive(child, b"{", Instant::now() + Duration::from_secs(120), 0)
+            });
+            while !script.with_extension("ready").exists() {
+                assert!(!result.is_finished());
+                thread::sleep(Duration::from_millis(1));
+            }
+            worker.shutdown.store(true, Ordering::Release);
+            assert_eq!(result.join().unwrap(), Err(TransportError::Lost));
+        });
+    }
+
+    #[test]
     fn deadline_terminates_descendants_and_reaps_the_agent() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("agent");

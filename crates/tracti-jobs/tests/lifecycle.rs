@@ -15,6 +15,7 @@ struct Faults {
     missing: AtomicBool,
     spawn_failure: AtomicBool,
     evictions: AtomicU32,
+    evicted: AtomicBool,
     fail_upload: AtomicBool,
     uploads: AtomicU32,
     unconfirmed: AtomicBool,
@@ -31,6 +32,7 @@ impl Worker for Observed {
             }
             if self.1.evictions.load(SeqCst) > 0 {
                 self.1.evictions.fetch_sub(1, SeqCst);
+                self.1.evicted.store(true, SeqCst);
                 return Ok(AgentResponse {
                     protocol: req.protocol,
                     request_id: req.request_id,
@@ -39,6 +41,13 @@ impl Worker for Observed {
             }
         }
         let kind = match &req.command {
+            AgentCommand::HasArtifact { .. } if self.1.evicted.swap(false, SeqCst) => {
+                return Ok(AgentResponse {
+                    protocol: req.protocol,
+                    request_id: req.request_id,
+                    reply: AgentReply::Artifact { present: false },
+                });
+            }
             AgentCommand::PutArtifact { .. } => "put",
             AgentCommand::Launch(_) => "launch",
             AgentCommand::Inspect => "inspect",
@@ -688,6 +697,26 @@ fn zero_retention_preserves_publication_and_retries_evicted_artifacts_to_the_bou
                 JobState::Failed
             }
         );
+        assert_eq!(f.uploads.load(SeqCst), 2);
         assert_eq!(w.starts(), usize::from(misses == 1));
     }
+}
+
+#[test]
+fn failed_requeue_after_spawn_failure_preserves_non_delivery() {
+    let (dir, w, f, q) = setup();
+    let ids = ["a", "b"].map(|key| q.submit(&request(key)).unwrap().id);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_requeue BEFORE UPDATE ON jobs WHEN OLD.state LIKE '%dispatching%' AND NEW.state LIKE '%queued%' BEGIN SELECT RAISE(FAIL,'synthetic requeue error'); END;").unwrap();
+    f.spawn_failure.store(true, SeqCst);
+    assert!(q.tick().is_err());
+    assert_eq!(w.starts(), 0);
+    db.execute_batch("DROP TRIGGER fail_requeue").unwrap();
+    q.tick().unwrap();
+    for id in ids {
+        let d = q.get(id).unwrap();
+        assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+        assert_eq!(d.job.state, JobState::Running);
+    }
+    assert_eq!(w.starts(), 2);
 }
