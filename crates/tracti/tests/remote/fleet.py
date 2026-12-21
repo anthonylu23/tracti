@@ -524,7 +524,8 @@ def deadline():
 
 
 def locked_defaults():
-    # No request, so no default job state or configuration is opened.
+    # The framing error proves that exec and initialization have finished.
+    # It never reaches worker.call, so no account state or policy is opened.
     poison = str(root / 'untrusted')
     env = dict.fromkeys(['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
                          'TRACTI_JOBS_CONFIG', 'TRACTI_JOBS_STATE', 'TRACTI_DOCKER'], poison)
@@ -534,9 +535,10 @@ def locked_defaults():
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         info = Path('/proc') / str(proc.pid)
         try:
-            while (info / 'environ').read_bytes():
-                assert proc.poll() is None
-                time.sleep(.01)
+            proc.stdin.write(b'\n')
+            proc.stdin.flush()
+            assert json.loads(proc.stdout.readline())['reply'] == 'invalid'
+            assert not (info / 'environ').read_bytes()
             assert (info / 'cwd').readlink() == Path('/')
             assert 'Umask:\t0077' in (info / 'status').read_text()
             for fd in (info / 'fd').iterdir():
@@ -546,7 +548,7 @@ def locked_defaults():
                     pass
         finally:
             stdout, stderr = proc.communicate()
-        assert not stdout and not stderr and proc.returncode == 0
+        assert not stdout and proc.returncode == 0 and b"untrusted" not in stderr
 
 
 if scenario == 'fake':
