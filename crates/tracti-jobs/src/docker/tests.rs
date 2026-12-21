@@ -59,7 +59,9 @@ impl TestWorker {
             config,
             docker: docker.into(),
             getent: "/usr/bin/getent".into(),
-            sample: Box::new(move |_| sample.lock().unwrap().clone()),
+            resident: Box::new(super::evidence::resident),
+            devices: |_| vec![],
+            sample: Box::new(move |_| Ok(sample.lock().unwrap().clone())),
         };
         worker.lock().unwrap();
         let store = worker.root.join("secrets.toml");
@@ -215,6 +217,63 @@ fn launch(job: u64, req: SubmitJob) -> AgentCommand {
         },
         resolved: crate::resolve(&req).unwrap(),
     }))
+}
+
+#[test]
+fn admission_brackets_available_memory_with_resident_samples() {
+    for (first, last, accept) in [
+        (Some(6), Some(0), false),
+        (Some(0), Some(6), false),
+        (Some(6), None, false),
+        (None, Some(6), false),
+        (Some(6), Some(5), true),
+    ] {
+        let mut w = Arc::try_unwrap(common::worker()).ok().unwrap();
+        dispatch(&w, AgentCommand::Enroll).unwrap();
+        let mut holder = common::request("holder");
+        holder.spec.resources.memory = 8 << 30;
+        assert!(matches!(
+            dispatch(&w, launch(1, holder)),
+            Ok(AgentReply::Launched { .. })
+        ));
+        let path = w.container(AttemptId {
+            job: JobId(1),
+            number: 1,
+        });
+        let mut c: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        c[3]["Pid"] = 99.into();
+        fs::write(path, serde_json::to_vec(&c).unwrap()).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let residents = calls.clone();
+        w.worker.resident = Box::new(move |pid, _| {
+            assert_eq!(pid, 99);
+            let mut history = residents.lock().unwrap();
+            let value: Option<u64> = if history.is_empty() { first } else { last };
+            history.push("resident");
+            value.map(|gib| gib << 30)
+        });
+        let available = calls.clone();
+        w.worker.sample = Box::new(move |_| {
+            available.lock().unwrap().push("available");
+            Ok(AdmissionEvidence {
+                free_memory: 12 << 30,
+                pressured: false,
+                devices: vec![],
+            })
+        });
+        let mut req = common::request("new");
+        req.spec.resources.memory = 6 << 30;
+        let reply = dispatch(&w, launch(2, req)).unwrap();
+        if accept {
+            assert!(matches!(reply, AgentReply::Launched { .. }));
+        } else {
+            assert_eq!(reply, AgentReply::Refused(PendingReason::FreeMemory));
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["resident", "available", "resident"]
+        );
+    }
 }
 
 fn launch_with_lookup(

@@ -79,7 +79,7 @@ fn query(arg: &str, deadline: Instant) -> Option<String> {
     status.success().then(|| String::from_utf8(bytes).ok())?
 }
 
-fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
+pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let Some(cards) = query("--query-gpu=uuid,memory.total,memory.free", deadline) else {
         return vec![];
@@ -111,21 +111,29 @@ fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
         .collect()
 }
 
-pub(super) fn sample(runtime: Option<bool>) -> AdmissionEvidence {
-    let devices = devices(runtime);
-    let pressure = fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
-    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    host(&mem, &pressure, devices)
+pub(super) fn sample(devices: Vec<GpuEvidence>) -> anyhow::Result<AdmissionEvidence> {
+    let pressure = fs::read_to_string("/proc/pressure/memory")?;
+    let mem = fs::read_to_string("/proc/meminfo")?;
+    let evidence = host(&mem, &pressure, devices);
+    anyhow::ensure!(field(&mem, "MemAvailable:").is_some() && stall(&pressure).is_some());
+    Ok(evidence)
+}
+
+fn stall(pressure: &str) -> Option<f64> {
+    pressure
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("full avg10=")?
+                .split_whitespace()
+                .next()?
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|pct| (0.0..=100.0).contains(pct))
 }
 
 fn host(mem: &str, pressure: &str, devices: Vec<GpuEvidence>) -> AdmissionEvidence {
-    let stalled = pressure.lines().find_map(|line| {
-        line.strip_prefix("full avg10=")?
-            .split_whitespace()
-            .next()?
-            .parse::<f64>()
-            .ok()
-    });
+    let stalled = stall(pressure);
     let free_memory = field(mem, "MemAvailable:")
         .and_then(|n| n.checked_mul(1024))
         .unwrap_or(0);

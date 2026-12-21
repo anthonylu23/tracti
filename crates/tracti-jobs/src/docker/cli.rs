@@ -1,7 +1,7 @@
 //! The only Docker command builder. A container operand is a verified full
 //! id, never a name, a user string, or an unchecked create response.
 use super::{
-    evidence::{self, Info},
+    evidence::Info,
     files::{self, Secrets},
     journal::{Journal, Record},
     process,
@@ -178,9 +178,10 @@ pub(super) struct Create {
 }
 
 pub(super) struct Owned {
-    id: String,
+    pub id: String,
     mounts: Vec<Mount>,
     pub container: Container,
+    pub pid: Option<u32>,
 }
 
 impl Owned {
@@ -213,13 +214,12 @@ impl Cli<'_> {
         Ok(cmd)
     }
 
-    pub fn info(&self) -> Option<Info> {
+    pub fn info(&self) -> Result<Info> {
         let bytes = run(
-            self.command("info").ok()?.args(["--format", "{{json .}}"]),
+            self.command("info")?.args(["--format", "{{json .}}"]),
             VERIFY,
-        )
-        .ok()?;
-        serde_json::from_slice(&bytes).ok()
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     fn controller(&self) -> &str {
@@ -431,13 +431,10 @@ impl Cli<'_> {
                 None
             }
         };
-        let resident = if state.pid != 0 && started_at.is_some() && exit.is_none() {
-            evidence::resident(state.pid, id)
-        } else {
-            None
-        };
+        let pid = (state.pid != 0 && started_at.is_some() && exit.is_none()).then_some(state.pid);
         mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
         Ok(Some(Owned {
+            pid,
             id: id.into(),
             mounts,
             container: Container {
@@ -445,7 +442,7 @@ impl Cli<'_> {
                 name,
                 digest: digest.clone(),
                 reservation: reservation.clone(),
-                resident,
+                resident: None,
                 unconfirmed_status,
                 started_at,
                 exit,

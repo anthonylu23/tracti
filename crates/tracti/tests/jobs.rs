@@ -1567,6 +1567,21 @@ fn collecting_holds_capacity_until_removal_is_recorded() {
 }
 
 #[test]
+fn failed_docker_probe_is_unavailable() {
+    let a = Agent::enrolled();
+    a.write("fault", "info-error");
+    assert_eq!(
+        a.launch(1, ""),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+    assert_eq!(
+        a.call(AgentCommand::Inspect),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+    assert!(!a.calls().iter().any(|args| args[2] == "create"));
+}
+
+#[test]
 fn dangling_protected_alias_blocks_named_volume() {
     let a = Agent::enrolled();
     let volume = a.path("data");

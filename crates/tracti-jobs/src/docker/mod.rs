@@ -33,12 +33,16 @@ struct Settings {
     worker: WorkerPolicy,
 }
 
+type Resident = dyn Fn(u32, &str) -> Option<u64> + Send + Sync;
+
 pub struct DockerWorker {
     root: PathBuf,
     config: PathBuf,
     docker: OsString,
     getent: OsString,
-    sample: Box<dyn Fn(Option<bool>) -> AdmissionEvidence + Send + Sync>,
+    resident: Box<Resident>,
+    devices: fn(Option<bool>) -> Vec<GpuEvidence>,
+    sample: Box<dyn Fn(Vec<GpuEvidence>) -> Result<AdmissionEvidence> + Send + Sync>,
 }
 
 impl DockerWorker {
@@ -48,7 +52,9 @@ impl DockerWorker {
             config,
             docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
             sample: Box::new(evidence::sample),
+            devices: evidence::devices,
             getent: "/usr/bin/getent".into(),
+            resident: Box::new(evidence::resident),
         }
     }
 
@@ -71,7 +77,7 @@ impl DockerWorker {
     pub fn status(&self) -> Result<WorkerStatus> {
         let mut session = self.lock()?;
         session.unlock();
-        Ok(session.status())
+        session.status(&mut Containers::new())
     }
 
     fn exchange(&self, request: AgentRequest) -> Result<AgentReply> {
@@ -97,7 +103,9 @@ impl DockerWorker {
         match request.command {
             AgentCommand::Hello => {
                 session.unlock();
-                Ok(AgentReply::Hello(session.status().capabilities))
+                Ok(AgentReply::Hello(
+                    session.status(&mut Containers::new())?.capabilities,
+                ))
             }
             AgentCommand::Enroll if !session.policy.enabled => {
                 Ok(AgentReply::Refused(PendingReason::Disabled))
@@ -262,22 +270,34 @@ impl Session<'_> {
         }
     }
 
-    fn status(&self) -> WorkerStatus {
-        let info = self.cli().info();
-        let cpu_count = info.as_ref().map(|i| i.cpus);
-        let registered = info.as_ref().map(|i| i.runtimes.contains_key("nvidia"));
-        // Missing runtime is a definite no. Registration alone proves
-        // nothing about device access. GPU qualification is a later phase.
-        let runtime = (registered == Some(false)).then_some(false);
+    fn status(&self, all: &mut Containers) -> Result<WorkerStatus> {
+        let info = self.cli().info()?;
+        let registered = info.runtimes.contains_key("nvidia");
+        // Registration alone proves nothing about device access.
+        let runtime = (!registered).then_some(false);
         let mut pool = self.policy.pool.clone();
-        if let Some(n) = cpu_count {
-            pool.cpus = pool.cpus.min(n);
+        pool.cpus = pool.cpus.min(info.cpus);
+
+        // Finish Docker, volume and GPU probes before pairing the host
+        // reading with cgroup readings. No credit if either side is absent.
+        let devices = (self.worker.devices)(runtime);
+        let resident = |o: &cli::Owned| o.pid.and_then(|pid| (self.worker.resident)(pid, &o.id));
+        for owned in all.values_mut() {
+            owned.container.resident = resident(owned);
         }
-        WorkerStatus {
+        let evidence = (self.worker.sample)(devices)?;
+        for owned in all.values_mut() {
+            owned.container.resident = owned
+                .container
+                .resident
+                .zip(resident(owned))
+                .map(|(before, after)| before.min(after));
+        }
+        Ok(WorkerStatus {
             capabilities: Capabilities {
                 worker_id: self.journal.worker_id.clone(),
                 enabled: self.policy.enabled,
-                docker: info.as_ref().is_some_and(evidence::Info::usable),
+                docker: info.usable(),
                 pool,
                 reserve: self.policy.reserve,
                 allowed_images: self.policy.allowed_images.clone(),
@@ -290,11 +310,11 @@ impl Session<'_> {
                 gpu_devices: Default::default(),
             },
             controller_id: self.journal.controller.clone(),
-            cpu_count,
-            nvidia_runtime_registered: registered,
+            cpu_count: Some(info.cpus),
+            nvidia_runtime_registered: Some(registered),
             nvidia_runtime: runtime,
-            evidence: (self.worker.sample)(runtime),
-        }
+            evidence,
+        })
     }
 
     fn record(&mut self, attempt: AttemptId, record: Record) -> Result<()> {
@@ -306,7 +326,7 @@ impl Session<'_> {
         use AgentCommand::*;
         match command {
             Inspect => {
-                let (all, status) = self.snapshot(None, |s, _| Ok(s.status()))?;
+                let (all, status) = self.snapshot(None, Self::status)?;
                 let containers = all.into_values().map(|o| o.container).collect();
                 let WorkerStatus {
                     capabilities,
@@ -454,11 +474,11 @@ impl Session<'_> {
             self.record(attempt, Record::Fenced { accepted: None })?;
             return Ok(AgentReply::Invalid);
         }
-        let (mut all, (status, prepared)) = self.snapshot(None, |session, _| {
+        let (mut all, (status, prepared)) = self.snapshot(None, |session, all| {
             let prepared = (session.policy.enabled
                 && !session.journal.attempts.contains_key(&name))
             .then(|| session.cli().prepare(&launch, &session.policy));
-            Ok((session.status(), prepared))
+            Ok((session.status(all)?, prepared))
         })?;
         if let Some(previous) = self.journal.attempts.get(&name) {
             if matches!(
