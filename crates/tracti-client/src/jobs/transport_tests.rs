@@ -120,6 +120,32 @@ fn every_dial_requires_the_exact_leaf_validity_name_and_signing_key() {
 }
 
 #[test]
+fn replacing_the_leaf_during_an_open_request_never_authorizes_the_next_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (client, first) = fixture(&listener);
+    let (_, replacement) = fixture(&listener);
+    std::thread::scope(|s| {
+        let pending = s.spawn(|| client.nodes());
+        let mut held = accept(&listener, &first);
+        let mut bytes = [0; 2048];
+        let len = held.read(&mut bytes).unwrap();
+        assert!(bytes[..len].starts_with(b"GET /v1/jobs/nodes "));
+
+        let next = s.spawn(|| client.nodes());
+        let mut changed = accept(&listener, &replacement);
+        assert!(matches!(changed.read(&mut bytes), Err(_) | Ok(0)));
+        drop(changed);
+        assert_eq!(
+            next.join().unwrap().unwrap_err().kind,
+            ApiErrorKind::Forbidden
+        );
+        held.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+            .unwrap();
+        assert!(pending.join().unwrap().unwrap().is_empty());
+    });
+}
+
+#[test]
 fn stalled_tls_only_receives_client_hello_on_every_attempt() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (client, _) = fixture(&listener);

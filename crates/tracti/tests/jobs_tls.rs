@@ -188,6 +188,37 @@ fn scheduler_alone_never_publishes_jobs_on_usage() {
 }
 
 #[test]
+fn serve_never_creates_or_repairs_the_identity() {
+    let f = Fixture::new();
+    let dir = f.0.path().join("state/orchestrator/tls");
+    for damaged in [false, true] {
+        if damaged {
+            f.token(&[], true);
+            fs::write(dir.join("key.der"), b"broken-key-marker").unwrap();
+        }
+        let mut server = f.serve("listen=['127.0.0.1:0']");
+        server.wait("run tracti jobs token");
+        let addr = server.address("usage.db on ");
+        assert!(usage(addr, "/v1/status").starts_with("HTTP/1.1 200"));
+        assert_eq!(usage(addr, "/v1/jobs"), usage(addr, "/unknown"));
+        let start = Instant::now();
+        while !dir.parent().unwrap().join("wake.sock").exists() {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.stop();
+        let log = server.log();
+        assert_eq!(log.matches("run tracti jobs token").count(), 1);
+        assert!(!log.contains("jobs: listening on ") && !log.contains("broken-key-marker"));
+        if damaged {
+            assert_eq!(fs::read(dir.join("key.der")).unwrap(), b"broken-key-marker");
+        } else {
+            assert!(!dir.exists());
+        }
+    }
+}
+
+#[test]
 fn tls_is_exclusive_and_a_restart_requires_the_new_pin() {
     let f = Fixture::new();
     let line = f.token(&[], true);
