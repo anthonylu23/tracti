@@ -12,9 +12,10 @@ use tracti_client::JobToken;
 
 pub(super) const TOKEN: &str = "jobs.token";
 
-pub(super) fn token(dir: &Path, rotate: bool) -> Result<JobToken> {
+pub(super) fn token(dir: &Path, rotate: bool, rotate_tls: bool) -> Result<String> {
     let lock = File::open(dir)?;
     lock.lock()?;
+    let pin = super::tls::provision(&lock, dir, rotate_tls)?;
     let path = dir.join(TOKEN);
     if rotate || !path.try_exists()? {
         let tmp = dir.join(format!(".token-{}", super::submit::nonce()?));
@@ -33,7 +34,7 @@ pub(super) fn token(dir: &Path, rotate: bool) -> Result<JobToken> {
         fs::rename(tmp, &path)?;
         lock.sync_all()?;
     }
-    Ok(JobToken::read(&path)?)
+    Ok(format!("tj1.{}.{pin}", JobToken::read(&path)?.expose()))
 }
 
 pub(super) fn key(dir: &Path) -> Result<String> {
@@ -109,7 +110,7 @@ pub(super) fn save_remote(url: &str, config: &Path) -> Result<()> {
     use std::io::IsTerminal;
     ensure!(
         !std::io::stdin().is_terminal(),
-        "redirect the token into stdin from a private source"
+        "redirect the registration line into stdin from a private source"
     );
     Ok(tracti_client::jobs_config::save_remote(
         config,

@@ -33,3 +33,7 @@ tracing = "0.1.44"
 ureq = { version = "3.6.0", features = ["json"] }
 tracti-release = { version = "0.1.0", path = "../tracti-release" }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
+
+[dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs"] }
+time = "0.3.55"

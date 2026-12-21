@@ -14,6 +14,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// A pinned jobs certificate identifies the service independently of the dialed address.
+pub const JOBS_TLS_NAME: &str = "tracti-jobs.invalid";
+
 /// The [client] table of jobs.toml, shared by hosts and remote-only clients.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

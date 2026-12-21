@@ -3,6 +3,7 @@ mod credentials;
 mod fetch;
 mod follow;
 mod submit;
+mod tls;
 use crate::render;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -109,10 +110,13 @@ pub enum Action {
         #[command(subcommand)]
         action: RemoteAction,
     },
-    /// Create or print this orchestrator's HTTP credential.
+    /// Create or print this orchestrator's registration line (bearer and certificate pin).
     Token {
         #[arg(long)]
         rotate: bool,
+        /// Replace the TLS identity while the jobs listener is stopped.
+        #[arg(long)]
+        rotate_tls: bool,
     },
     /// Create or print the public half of this orchestrator's dedicated SSH key.
     Key,
@@ -130,7 +134,7 @@ pub enum WorkerAction {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum RemoteAction {
-    /// Read one token from redirected stdin and save it for this exact endpoint.
+    /// Read one registration line from redirected stdin and save it for this exact endpoint.
     Add { url: String },
 }
 
@@ -318,14 +322,14 @@ fn configured(
     if matches!(action, Action::Token { .. } | Action::Key) {
         let dir = LocalJobs::load(state()?, &config)?.private_directory()?;
         return match action {
-            Action::Token { rotate } => {
-                let token = credentials::token(&dir, *rotate)?;
+            Action::Token { rotate, rotate_tls } => {
+                let token = credentials::token(&dir, *rotate, *rotate_tls)?;
                 if !json {
                     eprintln!(
                         "tracti jobs: allow a moment for the server to recognize a new or rotated token"
                     );
                 }
-                line(json, token.expose())
+                line(json, &token)
             }
             _ => line(json, &credentials::key(&dir)?),
         };

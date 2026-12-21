@@ -1982,6 +1982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "aws-lc-rs",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2759,6 +2771,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2935,7 +2957,9 @@ dependencies = [
  "clap",
  "comfy-table",
  "nix 0.29.0",
+ "rcgen",
  "rustix",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
@@ -2943,6 +2967,7 @@ dependencies = [
  "signal-hook",
  "tar",
  "tempfile",
+ "time",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -2964,6 +2989,7 @@ version = "0.1.7"
 dependencies = [
  "dirs",
  "httparse",
+ "rcgen",
  "rustix",
  "rustls",
  "serde",
@@ -2971,6 +2997,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "time",
  "toml",
  "tracing",
  "tracti-model",
@@ -3084,12 +3111,16 @@ dependencies = [
  "futures-util",
  "hyper",
  "hyper-util",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_html_form",
  "serde_json",
  "subtle",
  "tempfile",
+ "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "tracing",
@@ -3766,6 +3797,15 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

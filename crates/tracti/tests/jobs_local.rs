@@ -1218,7 +1218,7 @@ fn token_creation_and_rotation_explain_refresh_on_stderr() {
     let f = Fixture::new(false);
     for args in [&["token"][..], &["token", "--rotate"]] {
         let result = f.call(args, 0);
-        assert_eq!(result.stdout.len(), 65);
+        assert_eq!(result.stdout.len(), 134);
         assert!(String::from_utf8_lossy(&result.stderr).contains("moment"));
         assert!(!result.stderr.windows(64).any(|s| s == &result.stdout[..64]));
     }
@@ -1310,4 +1310,54 @@ fn fetch_collision_and_target_use_single_line_cleaning() {
     let err = f.call(&args, 1);
     assert!(String::from_utf8_lossy(&err.stderr).contains("café\\u{202e}"));
     assert!(String::from_utf8_lossy(&ok.stdout).contains("répertoire\\u{202e}"));
+}
+
+#[test]
+fn private_tls_pair_survives_concurrent_registration_and_rotates_together() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new(false);
+    let base = f.path("state/orchestrator");
+    let read = || String::from_utf8(f.call(&["token"], 0).stdout).unwrap();
+    let lines = std::thread::scope(|scope| {
+        let readers = (0..4).map(|_| scope.spawn(read)).collect::<Vec<_>>();
+        readers
+            .into_iter()
+            .map(|r| r.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let line = &lines[0];
+    assert!(line.starts_with("tj1.") && lines.iter().all(|l| l == line));
+    let dir = base.join("tls");
+    let key = dir.join("key.der");
+    let cert = dir.join("cert.der");
+    for (file, mode) in [(&dir, 0o700), (&key, 0o600), (&cert, 0o600)] {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+    }
+    let original = fs::read(&key).unwrap();
+    let pin = format!("{:x}", Sha256::digest(fs::read(&cert).unwrap()));
+    assert!(line.trim().ends_with(&pin));
+    let bearer = fs::read_to_string(base.join("jobs.token")).unwrap();
+    assert!(line == &format!("tj1.{}.{pin}\n", bearer.trim()));
+    let rotated = f.call(&["token", "--rotate-tls"], 0);
+    assert!(fs::read(&key).unwrap() != original);
+    assert!(!read().contains(&pin) && read().contains(bearer.trim()));
+    assert!(read().as_bytes() == rotated.stdout);
+    for file in [&key, &cert] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(f.call(&["token"], 1).stdout.is_empty());
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(&key, &original).unwrap();
+    let error = f.call(&["token"], 1);
+    assert!(
+        error.stdout.is_empty() && !error.stderr.windows(original.len()).any(|s| s == original)
+    );
+    assert!(fs::read(&key).unwrap() == original);
+    fs::remove_file(key).unwrap();
+    assert!(f.call(&["token"], 1).stdout.is_empty());
+    f.call(&["token", "--rotate-tls"], 0);
+    assert!(read().starts_with("tj1."));
 }
