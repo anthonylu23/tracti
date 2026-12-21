@@ -4,8 +4,8 @@
 candidate on Linux. The worker and scheduler are independently opt-in.
 The previous transport was reviewed and used once on a real second
 machine through Tailscale SSH. The dedicated TLS listener has been
-reviewed but has yet to run on a real second machine. Keep remote
-execution disabled pending that qualification.
+reviewed independently and has yet to run on a real second machine.
+Keep remote execution disabled pending that qualification.
 GPU launches remain out of scope. `tracti_model::jobs`
 owns the API types and paths. `tracti schema` includes job, output, artifact
 and protocol types. Job interfaces use `JobsApi`, independently of
@@ -247,9 +247,8 @@ no empty labels. Strip one final dot from the reported name and reject
 a trailing dot in the Host header. The usage server's startup tailnet
 label does not enter the jobs list. While the name is unknown, the
 credential thread retries at least 30 seconds after the previous lookup
-finishes. It keeps
-refreshing the token while polling status. Shutdown closes lookup
-admission and kills active lookup process groups. On Linux and macOS,
+finishes. It keeps refreshing the token while polling status. Shutdown
+closes lookup admission and kills active lookup process groups. On Linux and macOS,
 even a normal exit triggers group cleanup before reaping the leader.
 Keep the first full name in memory until restart. Match both that name
 and its first label, including when learned on a retry. Host checks
@@ -523,13 +522,16 @@ the protocol number. Never use foreign inventory or launch evidence.
 Registration cannot qualify GPU execution.
 
 For explicit SSH enrollment and probe exchanges, drain stderr alongside
-stdout. Retain up to 16 KiB in memory and discard oversized diagnostics.
+stdout. Retain up to 16 KiB in memory. Discard oversized diagnostics
+and continue draining up to 32 reads per poll while checking stdout.
 Map recognized OpenSSH exit 255 messages in the C locale to fixed
 classes for DNS, routing, refusal, timeout, unknown or changed host key
 and authentication. Distinguish an unusable agent or incompatible reply.
 Return only a fixed explanation in the enrollment error or the optional
 `probe.diagnostic`. Unknown failures can still report unreachable.
 These messages cannot authorize forced loss.
+We trust workers because a worker can exit 255 after authentication and
+mislead the classifier, although no diagnostic advises accepting a key.
 
 After Hello or a failed enrollment exchange, allow one second in total
 for destination resolution and local Tailscale status. Classify the
@@ -596,8 +598,8 @@ replay, worker failures, stalled maintenance, enrollment replacement,
 SSH deadline expiry, classified loss evidence and queue recovery. The
 opt-in BusyBox path uses local Docker with the same loopback and SSH
 substitute. The earlier real-machine run used Tailscale SSH and the
-previous transport. The reviewed TLS listener still needs a real-machine
-run. OpenSSH forced-command confinement, shared or tagged devices,
+previous transport. The independently reviewed TLS listener has yet to
+run on a real second machine. OpenSSH forced-command confinement, shared or tagged devices,
 an off-network worker and GPU execution remain untested on real machines.
 
 ## Inputs and identity
@@ -1447,8 +1449,15 @@ must match every recorded writer version. Replace the store atomically.
 An in-place rewrite in the same filesystem timestamp tick can escape
 detection. Literal matches fail closed when they overlap the requested
 bytes, even across chunk boundaries. Adjacent matches entirely outside
-the requested range leave it readable. For a literal secret match in
-logs, an output chunk or a manifest path, return the v1 agent reply
+the requested range leave it readable. Withhold only the overlapping
+chunk and keep other chunks of the same file readable. Screening guards
+against accidental disclosure in logs and outputs. A bearer holder can
+narrow requests to learn where a match sits and can read the file size
+and SHA-256 hash in the manifest, subject to the usual hashing limits.
+A literal match in a path withholds the manifest itself.
+
+For a literal secret match in logs, an output chunk or a manifest path,
+return the v1 agent reply
 `secret_withheld` without match details. The queue maps it to a
 forbidden error naming only the kind of read. Older workers cannot
 supply that reason. Fetch stops on refusal without publishing the

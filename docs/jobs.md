@@ -12,8 +12,8 @@ has joined a queue appears in it as a *node*. Start on one machine and
 run every step as the same Unix user. GPU launches are not available.
 
 The previous transport was reviewed and used once on a second machine
-through Tailscale SSH. The new jobs listener uses pinned TLS and has
-passed review. It still needs testing on a real second machine. See
+through Tailscale SSH. The jobs listener uses pinned TLS. It was
+reviewed independently and has yet to run on a real second machine. See
 [More than one machine](#more-than-one-machine).
 
 ## Set up
@@ -377,11 +377,18 @@ size and its SHA-256 digest, where one is available. A truncated manifest
 in a fetch can leave earlier verified files in place. Large files or
 manifests can exceed the worker's hashing budget.
 
-If a log chunk, output chunk or path in the manifest contains a literal
-secret, the worker withholds it. The error tells you which kind of data
-was withheld without identifying the secret. `fetch` stops at the first
-refusal. It never skips a file to continue the download. `run --local`
-warns you if logs are withheld and still returns the job's exit status.
+If a literal secret overlaps any part of a requested log or output
+chunk, the worker withholds that chunk. Other chunks of the same file
+remain readable. A literal secret in a path blocks the manifest. The
+error names the kind of data withheld without identifying the secret.
+`fetch` stops at the first refusal. `run --local` warns once about
+withheld logs and still returns the job's exit status.
+
+Screening guards against accidental disclosure in logs and outputs.
+Anyone with the bearer can use small requests to learn where a match
+sits. Even when the contents include a secret, the manifest still lists
+the file's size and its SHA-256 hash when available. Treat anyone who
+holds the bearer as trusted with this information.
 
 The last attempt's container, its logs and the shared output tree expire
 together, by default seven days after the scheduler observes that the job
@@ -569,8 +576,8 @@ any unexpected change with the owner before registering again.
 
 When creating or replacing both credentials, Tracti writes and syncs the
 new bearer before it changes the TLS identity. It publishes them
-separately. If the command fails after the
-identity changes, keep `serve` stopped and fix the reported error.
+separately. If the command fails after the identity changes, keep
+`serve` stopped and fix the reported error.
 A directory sync failure means that changes visible now may be lost
 in a crash. Follow the recovery command in the error message.
 

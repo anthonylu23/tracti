@@ -30,8 +30,9 @@ installed `tracti` version.
 ## Compute jobs (Linux)
 
 The previous transport was reviewed and used once on a second machine
-through Tailscale SSH. The pinned TLS listener has been reviewed.
-Keep remote execution disabled pending its real-machine qualification.
+through Tailscale SSH. The pinned TLS listener was reviewed independently
+and has yet to run on a real second machine. Keep remote execution
+disabled pending that qualification.
 
 The local CLI can open the queue directly. A jobs URL must use HTTPS,
 including on loopback. The owner sets `listen` under `[orchestrator]`
