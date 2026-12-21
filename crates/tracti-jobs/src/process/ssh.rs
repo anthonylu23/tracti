@@ -225,6 +225,7 @@ impl Frame {
             // a foreign protocol's payload, even on an apparent refusal.
             if self.hello {
                 return Ok(AgentResponse {
+                    worker_now: None,
                     protocol: h.protocol,
                     request_id: self.id,
                     reply: AgentReply::Invalid,
@@ -491,6 +492,7 @@ sys.stdout.buffer.flush()
             .unwrap();
         for id in 1..=2 {
             let mut bytes = serde_json::to_vec(&AgentResponse {
+                worker_now: None,
                 protocol: JOBS_AGENT_PROTOCOL,
                 request_id: id,
                 reply: AgentReply::Enrolled,

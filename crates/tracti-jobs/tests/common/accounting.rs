@@ -156,3 +156,46 @@ fn inverted_window_is_invalid() {
         assert_eq!(err.kind, ApiErrorKind::InvalidArgument);
     }
 }
+
+#[test]
+fn cancel_during_dispatch_recovers_both_times_after_lost_stop() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let gate = Arc::new(Paused {
+        w: time.worker(),
+        after: true,
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = time.open(&dir, gate.clone());
+    let id = q.submit(&request("cancel")).unwrap().id;
+    time.set(100);
+    std::thread::scope(|s| {
+        let ticking = s.spawn(|| q.tick().unwrap());
+        gate.ready.wait();
+        time.set(200);
+        gate.w.lose_next_stop_reply();
+        let result = q.cancel(id);
+        gate.resume.wait();
+        ticking.join().unwrap();
+        assert_eq!(result.unwrap().state, JobState::CancelRequested);
+    });
+    held(&q, 1, false);
+    assert_eq!(
+        q.get(id).unwrap().attempts[0].state,
+        AttemptState::Uncertain
+    );
+    assert_eq!(stats(&q).nodes["node"].core_ms, 0);
+    drop(q);
+    time.set(500);
+    let q = time.open(&dir, gate.w.clone());
+    q.tick().unwrap();
+    held(&q, 0, false);
+    let a = &q.get(id).unwrap().attempts[0];
+    assert_eq!(a.state, AttemptState::Cancelled);
+    assert_eq!(a.started_at, Some(at(100)));
+    assert_eq!(a.exit.as_ref().unwrap().finished_at, at(200));
+    let totals = &stats(&q).nodes["node"];
+    assert_eq!((totals.core_ms, totals.memory_byte_ms), (100, 100 << 32));
+    assert_eq!(gate.w.starts(), 1);
+}

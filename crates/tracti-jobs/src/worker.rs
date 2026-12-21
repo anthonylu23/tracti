@@ -244,11 +244,27 @@ impl Worker for FakeWorker {
         let response = AgentResponse {
             protocol: JOBS_AGENT_PROTOCOL,
             request_id: request.request_id,
+            worker_now: reply_clock(&reply, &*self.now),
             reply,
         };
         check_frame(&response)?;
         Ok(response)
     }
+}
+
+pub(crate) fn reply_clock(
+    reply: &AgentReply,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    matches!(
+        reply,
+        AgentReply::Launched { .. }
+            | AgentReply::Inventory(_)
+            | AgentReply::Observed(_)
+            | AgentReply::Stopped { .. }
+            | AgentReply::Fenced { .. }
+    )
+    .then(now)
 }
 
 fn chunk(data: &[u8], offset: u64, limit: u32) -> Option<LogChunk> {
@@ -478,14 +494,20 @@ impl Local {
         if std::mem::take(&mut self.lose_stop) {
             return Err(TransportError::Lost);
         }
+        let started_at = self.containers.get(&attempt).and_then(|c| c.started_at);
         if resolve {
             Ok(AgentReply::Fenced {
+                started_at,
                 attempt,
                 digest,
                 exit,
             })
         } else {
-            Ok(AgentReply::Stopped { attempt, exit })
+            Ok(AgentReply::Stopped {
+                attempt,
+                started_at,
+                exit,
+            })
         }
     }
 

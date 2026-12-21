@@ -183,12 +183,15 @@ impl DockerWorker {
 impl Worker for DockerWorker {
     fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
         check_frame(&request)?;
+        let request_id = request.request_id;
+        // Never propagate process diagnostics or mistake a lost Docker
+        // result for a definitive pre-launch refusal.
+        let reply = self.exchange(request).map_err(|_| TransportError::Lost)?;
         let response = AgentResponse {
             protocol: JOBS_AGENT_PROTOCOL,
-            request_id: request.request_id,
-            // Never propagate process diagnostics or mistake a lost Docker
-            // result for a definitive pre-launch refusal.
-            reply: self.exchange(request).map_err(|_| TransportError::Lost)?,
+            request_id,
+            worker_now: crate::worker::reply_clock(&reply, chrono::Utc::now),
+            reply,
         };
         check_frame(&response)?;
         Ok(response)
@@ -768,6 +771,7 @@ impl Session<'_> {
             return Ok(if fence && *expected == digest {
                 AgentReply::Fenced {
                     attempt,
+                    started_at: None,
                     digest,
                     exit: None,
                 }
@@ -780,6 +784,7 @@ impl Session<'_> {
         if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
             return Ok(CONFLICT);
         }
+        let started_at = owned.as_ref().and_then(|o| o.container.started_at);
         let exit = if let Some(owned) = owned {
             if owned.container.digest != digest {
                 return Ok(CONFLICT);
@@ -844,11 +849,16 @@ impl Session<'_> {
         Ok(if fence {
             AgentReply::Fenced {
                 attempt,
+                started_at,
                 digest,
                 exit,
             }
         } else {
-            AgentReply::Stopped { attempt, exit }
+            AgentReply::Stopped {
+                attempt,
+                started_at,
+                exit,
+            }
         })
     }
 

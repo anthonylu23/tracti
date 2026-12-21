@@ -34,6 +34,7 @@ impl Worker for Observed {
                 self.1.evictions.fetch_sub(1, SeqCst);
                 self.1.evicted.store(true, SeqCst);
                 return Ok(AgentResponse {
+                    worker_now: None,
                     protocol: req.protocol,
                     request_id: req.request_id,
                     reply: AgentReply::Refused(PendingReason::ArtifactMissing),
@@ -43,6 +44,7 @@ impl Worker for Observed {
         let kind = match &req.command {
             AgentCommand::HasArtifact { .. } if self.1.evicted.swap(false, SeqCst) => {
                 return Ok(AgentResponse {
+                    worker_now: None,
                     protocol: req.protocol,
                     request_id: req.request_id,
                     reply: AgentReply::Artifact { present: false },
@@ -54,6 +56,7 @@ impl Worker for Observed {
             AgentCommand::Inspect => "inspect",
             AgentCommand::Collect { .. } if self.1.missing.load(SeqCst) => {
                 return Ok(AgentResponse {
+                    worker_now: None,
                     protocol: req.protocol,
                     request_id: req.request_id,
                     reply: AgentReply::NotFound,
@@ -74,6 +77,7 @@ impl Worker for Observed {
             }
             AgentCommand::Collect { attempt, .. } if self.1.cleanup_failure.swap(false, SeqCst) => {
                 return Ok(AgentResponse {
+                    worker_now: None,
                     protocol: req.protocol,
                     request_id: req.request_id,
                     reply: AgentReply::OutputCleanupFailed {

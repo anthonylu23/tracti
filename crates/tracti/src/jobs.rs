@@ -398,6 +398,7 @@ fn serve(worker: &dyn Worker, mut input: impl BufRead, mut output: impl Write) -
         let response = result.unwrap_or_else(|error| {
             tracing::warn!(?error, "jobs agent exchange failed");
             AgentResponse {
+                worker_now: None,
                 protocol: JOBS_AGENT_PROTOCOL,
                 request_id,
                 reply: match error {

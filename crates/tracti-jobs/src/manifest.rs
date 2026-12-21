@@ -86,6 +86,7 @@ fn escaped_paths_leave_room_for_the_response_envelope() {
     assert!(matches!(&reply, AgentReply::OutputManifest(m)
         if m.truncated && !m.files.is_empty() && m.files.len() < MAX_VISITS));
     crate::worker::check_frame(&AgentResponse {
+        worker_now: None,
         protocol: JOBS_AGENT_PROTOCOL,
         request_id: u64::MAX,
         reply,

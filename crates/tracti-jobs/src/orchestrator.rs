@@ -757,6 +757,7 @@ impl Orchestrator {
             let a = current.attempts.last_mut().unwrap();
             if let Ok(AgentReply::Stopped {
                 attempt: stopped,
+                started_at,
                 exit,
             }) = response
                 && stopped == attempt.id
@@ -766,6 +767,7 @@ impl Orchestrator {
                 if a.state == AttemptState::Uncertain {
                     a.state = crate::attempt_transition(a.state, AttemptState::CancelRequested)?;
                 }
+                a.started_at = a.started_at.or(started_at);
                 a.exit = exit;
                 current.change(JobState::Cancelled, AttemptState::Cancelled)?;
                 db.save(&current, now, None)?;
@@ -796,6 +798,7 @@ impl Orchestrator {
                 attempt: id,
                 digest,
                 exit,
+                ..
             }) if id == attempt.id && digest == attempt.digest => Ok(exit),
             _ => Err(ApiError::unavailable(
                 "worker did not confirm the attempt fence",

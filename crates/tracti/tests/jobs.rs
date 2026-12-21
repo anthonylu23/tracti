@@ -2099,3 +2099,27 @@ fn zero_retention_inspection_keeps_a_just_published_worker_tree() {
     ));
     run_job(&a, &launch(1, "true", Some(hash), ""));
 }
+
+#[test]
+fn docker_stop_reports_the_confirmed_start_and_worker_clock() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    let AgentReply::Launched { container, .. } = a.call(AgentCommand::Launch(Box::new(l.clone())))
+    else {
+        panic!()
+    };
+    let mut bytes = serde_json::to_vec(&a.request(AgentCommand::Stop {
+        attempt: l.attempt,
+        digest: l.resolved.digest,
+        grace_period: 1,
+    }))
+    .unwrap();
+    bytes.push(b'\n');
+    let response = serde_json::to_value(&a.run(&bytes)[0]).unwrap();
+    assert!(container.started_at.is_some());
+    assert_eq!(
+        response["reply"]["stopped"]["started_at"],
+        serde_json::json!(container.started_at)
+    );
+    assert!(response["worker_now"].is_string());
+}

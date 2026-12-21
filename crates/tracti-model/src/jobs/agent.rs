@@ -271,6 +271,9 @@ pub struct OutputChunk {
 pub struct AgentResponse {
     pub protocol: u32,
     pub request_id: u64,
+    /// Worker clock sampled when preparing a reply with container evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_now: Option<DateTime<Utc>>,
     pub reply: AgentReply,
 }
 
@@ -287,10 +290,14 @@ pub enum AgentReply {
     Observed(Container),
     Stopped {
         attempt: AttemptId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
         exit: Option<ExitStatus>,
     },
     Fenced {
         attempt: AttemptId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
         digest: String,
         /// None confirms absence. Some confirms a stopped container.
         exit: Option<ExitStatus>,
