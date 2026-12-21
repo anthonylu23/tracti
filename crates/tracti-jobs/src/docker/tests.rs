@@ -18,7 +18,19 @@ use tracti_model::jobs::*;
 #[path = "../../tests/common/mod.rs"]
 mod common;
 
+// The test harness runs unrelated queues in one process. Between fork
+// and exec a sibling's subprocess can transiently hold a duplicate of
+// *this* queue's scheduler file description, even with CLOEXEC. Exclude
+// that interval from explicit handle drops. Calls still run in parallel,
+// and a new owner must still acquire the lock on its very first tick.
+static SUBPROCESSES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 mod queue {
+    fn drop_queue(q: crate::Orchestrator) {
+        let _guard = super::SUBPROCESSES.write().unwrap();
+        drop(q);
+    }
+
     use super::{TestWorker, common::*};
     use crate as tracti_jobs;
     include!("../../tests/common/queue.rs");
@@ -99,6 +111,7 @@ impl TestWorker {
 
     fn deliver_delayed(&self) -> Option<AgentReply> {
         let req = self.delayed.lock().unwrap().take()?;
+        let _guard = SUBPROCESSES.read().unwrap();
         Some(self.worker.call(req).unwrap().reply)
     }
 
@@ -178,6 +191,7 @@ impl Worker for TestWorker {
         if !fault.is_empty() {
             fs::write(&path, &fault).unwrap();
         }
+        let _guard = SUBPROCESSES.read().unwrap();
         let reply = self.worker.call(req);
         if !fault.is_empty() {
             fs::remove_file(path).unwrap();
