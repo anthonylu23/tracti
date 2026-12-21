@@ -317,10 +317,10 @@ impl SchedulerHost {
 impl Drop for SchedulerHost {
     fn drop(&mut self) {
         self.request_stop();
-        if let Some(handle) = self.handle.take() {
-            if handle.join().is_err() {
-                eprintln!("tracti jobs: scheduler thread interrupted");
-            }
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            eprintln!("tracti jobs: scheduler thread interrupted");
         }
     }
 }

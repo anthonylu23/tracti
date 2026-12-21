@@ -46,6 +46,9 @@ pub enum Action {
         id: u64,
         #[arg(long)]
         to: Option<PathBuf>,
+        /// Maximum total download size across the manifest.
+        #[arg(long,default_value="10GiB",value_parser=Resources::parse_size)]
+        max_size: u64,
         #[arg(long)]
         force: bool,
     },
@@ -200,7 +203,7 @@ pub fn run(action: &Action, json: bool) -> Result<i32> {
                 return Ok(0);
             }
             let caps = status.capabilities;
-            println!("Enabled  {}", caps.enabled);
+            println!("Enabled  {}", yes(Some(caps.enabled)));
             println!("Worker   {}", caps.worker_id);
             println!(
                 "Controller  {}",
@@ -211,8 +214,10 @@ pub fn run(action: &Action, json: bool) -> Result<i32> {
                     .escape_default()
             );
             println!(
-                "Pool  {} CPUs, {} bytes, {} bytes reserved",
-                caps.pool.cpus, caps.pool.memory, caps.reserve
+                "Pool  {} CPUs, {}, {} reserved",
+                caps.pool.cpus,
+                size(caps.pool.memory),
+                size(caps.reserve)
             );
             println!(
                 "Volumes  {}",
@@ -222,19 +227,19 @@ pub fn run(action: &Action, json: bool) -> Result<i32> {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            println!("Docker usable  {}", caps.docker);
+            println!("Docker usable  {}", yes(Some(caps.docker)));
+            println!("Free memory  {}", size(status.evidence.free_memory));
             println!(
-                "NVIDIA runtime  {}",
-                match status.nvidia_runtime_registered {
-                    Some(false) => "unavailable",
-                    Some(true) => "registered, unqualified",
-                    None => "unknown",
-                }
+                "NVIDIA runtime registered  {}",
+                yes(status.nvidia_runtime_registered)
             );
             for d in status.evidence.devices {
                 println!(
-                    "{}  free/total bytes {:?}/{:?}  outside CUDA {:?}",
-                    d.uuid, d.free_vram, d.total_vram, d.outside_cuda
+                    "{}  VRAM free/total {} / {}  outside CUDA {}",
+                    d.uuid.escape_default(),
+                    optional_size(d.free_vram),
+                    optional_size(d.total_vram),
+                    yes(d.outside_cuda)
                 );
             }
         }
@@ -296,47 +301,149 @@ fn print<T: serde::Serialize>(json: bool, response: &T, human: impl FnOnce(&T)) 
     Ok(())
 }
 
+fn size(bytes: u64) -> String {
+    for (scale, unit) in [
+        (1u64 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    ] {
+        if bytes >= scale {
+            return if bytes.is_multiple_of(scale) {
+                format!("{} {unit}", bytes / scale)
+            } else {
+                format!("{:.1} {unit}", bytes as f64 / scale as f64)
+            };
+        }
+    }
+    format!("{bytes} B")
+}
+fn optional_size(bytes: Option<u64>) -> String {
+    bytes.map(size).unwrap_or_else(|| "unknown".into())
+}
+fn yes(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+fn time(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+fn reason(r: PendingReason) -> String {
+    // Use the same names as the API, with word boundaries for people.
+    serde_json::to_value(r)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .replace('_', " ")
+}
 fn jobs(items: &[Job]) {
-    let mut table = render::table(&["id", "name", "state", "project", "pending"]);
-    for j in items {
+    rows(items.iter().map(|job| (job, None)));
+}
+fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
+    let mut table = render::table(&["id", "name", "state", "project", "node", "exit", "pending"]);
+    for (j, a) in items {
+        let spec = &j.resolved.spec;
         table.add_row([
             j.id.0.to_string(),
-            j.resolved.spec.name.escape_default().to_string(),
+            spec.name.escape_default().to_string(),
             format!("{:?}", j.state),
-            j.resolved
-                .spec
-                .project
+            spec.project
                 .as_deref()
-                .unwrap_or_default()
+                .unwrap_or(&j.context.project)
                 .escape_default()
                 .to_string(),
-            j.pending.map(|r| format!("{r:?}")).unwrap_or_default(),
+            a.map(|a| a.node.clone()).unwrap_or_default(),
+            a.and_then(|a| a.exit.as_ref())
+                .map(|e| e.code.to_string())
+                .unwrap_or_default(),
+            j.pending.map(reason).unwrap_or_default(),
         ]);
     }
     println!("{table}");
 }
-
-fn show(detail: &JobDetail) {
-    jobs(std::slice::from_ref(&detail.job));
+fn summary(resolved: &ResolvedJob) {
+    let spec = &resolved.spec;
     println!(
-        "Resolved job  {}",
-        serde_json::to_string_pretty(&detail.job.resolved).unwrap()
+        "Job         {}   {:?} priority",
+        spec.name.escape_default(),
+        spec.priority
     );
-    println!("Collection  {:?}", detail.collection);
+    println!("Image       {}", spec.image.escape_default());
+    println!(
+        "Command     {}",
+        spec.command
+            .iter()
+            .map(|s| s.escape_default().to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!(
+        "Resources   {} CPUs, {} memory, {} shared memory",
+        spec.resources.cpus,
+        size(spec.resources.memory),
+        size(spec.resources.shm_bytes())
+    );
+    println!("Outputs     {}", spec.outputs.escape_default());
+    if let Some(a) = &resolved.artifact {
+        println!(
+            "Commit      {}   dirty {}",
+            a.git_commit.escape_default(),
+            yes(Some(a.dirty))
+        );
+        println!("Snapshot    {}", a.sha256);
+    } else {
+        println!("Source      image only");
+    }
+    println!("Job digest  {}", resolved.digest);
+}
+fn show(detail: &JobDetail) {
+    rows(std::iter::once((&detail.job, detail.attempts.last())));
+    summary(&detail.job.resolved);
+    println!("Submitted   {}", time(detail.job.submitted_at));
+    let collection: String = match detail.collection {
+        Collection::Collected => "collected".into(),
+        Collection::Retained => "retained".into(),
+        Collection::OutputCleanupFailed { errno } => format!(
+            "cleanup failed{}, retry pending",
+            errno.map(|n| format!(" (errno {n})")).unwrap_or_default()
+        ),
+    };
+    println!("Collection  {collection}");
     for a in &detail.attempts {
         println!(
-            "Attempt {}.{}  {}  {:?}  exit {:?}  refusal {:?}  fence pending {}",
-            a.id.job.0,
-            a.id.number,
-            a.node,
-            a.state,
-            a.exit.as_ref().map(|e| e.code),
-            a.refusal,
-            a.fence_pending
+            "Attempt {}.{}  {}  {:?}",
+            a.id.job.0, a.id.number, a.node, a.state
         );
+        println!("  Dispatched  {}", time(a.dispatched_at));
+        if let Some(t) = a.started_at {
+            println!("  Started     {}", time(t));
+        }
+        if let Some(e) = &a.exit {
+            println!(
+                "  Finished    {}   exit {}   OOM {}",
+                time(e.finished_at),
+                e.code,
+                if e.oom { "yes" } else { "unknown" }
+            );
+        }
+        if let Some(r) = a.refusal {
+            println!("  Refused     {}", reason(r));
+        }
+        if a.fence_pending {
+            println!("  Worker fence pending");
+        }
     }
-    for event in &detail.events {
-        println!("{}  {:?}  {:?}", event.at, event.state, event.reason);
+    println!("Recent events");
+    for e in &detail.events[detail.events.len().saturating_sub(10)..] {
+        println!(
+            "  {}  {:?}  {}",
+            time(e.at),
+            e.state,
+            e.reason.map(reason).unwrap_or_default()
+        );
     }
 }
 
@@ -346,9 +453,9 @@ fn nodes(items: &[JobNode]) {
         table.add_row([
             n.name.clone(),
             n.worker_id.escape_default().to_string(),
-            n.draining.to_string(),
-            n.blocked.map(|r| format!("{r:?}")).unwrap_or_default(),
-            n.last_contact.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            yes(Some(n.draining)).to_string(),
+            n.blocked.map(reason).unwrap_or_default(),
+            n.last_contact.map(time).unwrap_or_default(),
         ]);
     }
     println!("{table}");
@@ -380,15 +487,15 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
         Action::Plan(input) => {
             let plan = api.plan(&input.prepare(api, false, None)?)?;
             print(json, &plan, |p| {
-                println!("{}", serde_json::to_string_pretty(&p.resolved).unwrap());
+                summary(&p.resolved);
                 for n in &p.candidates {
                     println!("{n}  eligible");
                 }
                 for (n, r) in &p.excluded {
-                    println!("{n}  {r:?}");
+                    println!("{n}  excluded, {}", reason(*r));
                 }
-                if let Some(reason) = p.pending {
-                    println!("Pending  {reason:?}");
+                if let Some(r) = p.pending {
+                    println!("Pending  {}", reason(r));
                 }
             })?;
         }
@@ -408,16 +515,32 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
             eprintln!("tracti jobs: following job {}", j.id.0);
             return follow::run(api, j.id, json, &interrupted, host);
         }
-        Action::List => print(json, &api.list()?, |items| jobs(items))?,
+        Action::List if !json => {
+            let mut details = vec![];
+            for j in api.list()? {
+                match api.get(j.id) {
+                    Ok(d) => details.push(d),
+                    Err(e) if e.kind == tracti_model::ApiErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            rows(details.iter().map(|d| (&d.job, d.attempts.last())));
+        }
+        Action::List => print(true, &api.list()?, |_| {})?,
         Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
         Action::Cancel { id } => job(api.cancel(JobId(*id))?)?,
         Action::Wait { id } => return follow::wait(api, JobId(*id), json),
         Action::Logs { id, follow } => follow::logs(api, JobId(*id), json, *follow)?,
-        Action::Fetch { id, to, force } => {
+        Action::Fetch {
+            id,
+            to,
+            force,
+            max_size,
+        } => {
             let target = to
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(format!("job-{id}")));
-            let manifest = fetch::download(api, JobId(*id), &target, *force)?;
+            let manifest = fetch::download(api, JobId(*id), &target, *force, *max_size)?;
             print(json, &manifest, |m| {
                 println!("Fetched {} files to {target:?}", m.files.len())
             })?;

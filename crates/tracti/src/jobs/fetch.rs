@@ -100,6 +100,7 @@ pub(super) fn download(
     id: JobId,
     target: &Path,
     force: bool,
+    max_size: u64,
 ) -> Result<OutputManifest> {
     let detail = api.get(id)?;
     let attempt = detail
@@ -109,6 +110,15 @@ pub(super) fn download(
         .id;
     let manifest = api.output_manifest(attempt)?;
     ensure!(!manifest.truncated, "worker output manifest is truncated");
+    let total = manifest
+        .files
+        .iter()
+        .map(|f| u128::from(f.size))
+        .sum::<u128>();
+    ensure!(
+        total <= u128::from(max_size),
+        "outputs total {total} bytes, above --max-size {max_size} bytes"
+    );
     let root = root(target)?;
     let mut paths = BTreeSet::new();
     for item in &manifest.files {

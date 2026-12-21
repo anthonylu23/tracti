@@ -731,3 +731,76 @@ fn rejected_submissions_never_publish_new_archives() {
     f.call(&["submit", "-f", "job.yaml", "--key", "two"], 1);
     assert_eq!(count(), 1);
 }
+
+#[test]
+fn human_summaries_have_units_consistent_times_and_attempt_details() {
+    let f = Fixture::new(false);
+    f.git();
+    let gpu = f.path("nvidia-smi");
+    fs::remove_file(&gpu).unwrap();
+    f.write(
+        "nvidia-smi",
+        r#"#!/bin/sh
+case "$1" in
+--query-gpu=*) echo 'GPU-A, 4096, 3072' ;;
+--query-compute-apps=*) exit 0 ;;
+esac
+"#,
+    );
+    fs::set_permissions(gpu, fs::Permissions::from_mode(0o700)).unwrap();
+    let human = |args: &[&str]| String::from_utf8(f.call(args, 0).stdout).unwrap();
+    let worker = human(&["worker"]);
+    assert!(
+        worker.contains("128 MiB")
+            && worker.contains("3 GiB")
+            && worker.contains("outside CUDA no")
+            && !worker.contains("Some("),
+        "{worker}"
+    );
+    let added = human(&["nodes", "add"]);
+    assert_eq!(added, human(&["nodes"]));
+    let plan = human(&["plan", "-f", "job.yaml"]);
+    assert!(
+        plan.contains("eligible")
+            && plan.contains("64 MiB")
+            && plan.contains("Commit")
+            && !plan.contains('{'),
+        "{plan}"
+    );
+    f.write("fault", "exit:23");
+    f.call(&["run", "--local", "-f", "job.yaml"], 23);
+    let list = human(&["list"]);
+    assert!(list.contains("local") && list.contains("23"), "{list}");
+    let detail = human(&["show", "1"]);
+    for text in [
+        "Attempt 1.1",
+        "Recent events",
+        "Commit",
+        "Collection",
+        "exit 23",
+        "OOM unknown",
+        "UTC",
+    ] {
+        assert!(detail.contains(text), "{detail}");
+    }
+    assert!(!detail.contains("Some(") && !detail.contains('{'));
+}
+
+#[test]
+fn fetch_applies_the_total_limit_before_creating_the_destination() {
+    let f = Fixture::new(false);
+    f.enroll();
+    f.write("fault", "exit:0");
+    f.call(&["run", "--local", "-f", "image.yaml"], 0);
+    f.write("state/outputs/1/a", "abc");
+    f.write("state/outputs/1/b", "def");
+    let err = f.call(&["fetch", "1", "--max-size", "5"], 1);
+    assert!(String::from_utf8_lossy(&err.stderr).contains("--max-size"));
+    assert!(!f.path("code/job-1").exists());
+    f.call(&["fetch", "1", "--max-size", "6"], 0);
+    assert_eq!(fs::read(f.path("code/job-1/b")).unwrap(), b"def");
+    let sparse = fs::File::create(f.path("state/outputs/1/large")).unwrap();
+    sparse.set_len((10u64 << 30) + 1).unwrap();
+    f.call(&["fetch", "1", "--to", "limit"], 1);
+    assert!(!f.path("code/limit").exists());
+}
