@@ -184,6 +184,8 @@ reconcile any jobs that finished in the meantime.
 `list` shows state, node, exit code and pending reason in one queue read.
 Repeat `--state` for multiple states. `--finished-limit N` keeps the N most
 recent completions among matches, including failures and cancellations.
+Completion is when the queue first records a terminal outcome. A later
+confirmed exit stays on the attempt.
 Use zero to see only unfinished jobs. `--newest-first` sorts by submission
 time. Without flags the list contains every visible job in ID order.
 Each JSON row includes the last attempt if any, its reservation, timestamps
@@ -223,8 +225,8 @@ prints the API response. `logs` emits one compact JSON object per chunk
 with base64 bytes. Its optional `total` gives the length of one worker
 read for a bounded tail request. A session can reuse that read. Rotation
 can change the bytes at an offset even if the length stays the same.
-Jobs with secrets omit the length. `run --json` streams logs on stderr and prints the
-final job detail on stdout. An accepted removal prints JSON `null`,
+Jobs with secrets omit the length. `run --json` streams logs on stderr
+and prints the final job detail on stdout. An accepted removal prints JSON `null`,
 including when remote cleanup is still pending.
 
 ## Compute by project and node
@@ -249,6 +251,11 @@ have separate counts and contribute no estimated runtime. Reconciliation
 can replace an uncertain result with a confirmed one. If a worker later
 confirms both times for a lost attempt, the report includes its runtime.
 The job stays lost and keeps its original finish order.
+
+The worker's own clock measures completed runtime. The queue adjusts
+timestamps to its clock when it receives a reply. A delayed reply can
+shift a run near a range boundary. Older workers omit the clock sample,
+so their placement within a range is less precise.
 
 The queue keeps accounting history across output expiry and `jobs rm`.
 An upgrade includes jobs still present at migration time. Jobs removed

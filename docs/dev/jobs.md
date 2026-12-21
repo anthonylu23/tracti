@@ -577,9 +577,9 @@ and indexes keys across principals. Migration 6 adds removal intent and
 the requested resolution attempt number to jobs. Migration 7 adds optional
 forced-loss evidence to events. Migration 8 adds nullable inventory
 capacity to nodes. Migration 9 adds the accounting history described
-below. Writes use immediate
-transactions. Read-only operations use deferred transactions on the same
-connection. The queue never syncs.
+below. Migration 10 adds `worker_times` and bounds timestamps on retained
+attempts. Writes use immediate transactions. Read-only operations use
+deferred transactions on the same connection. The queue never syncs.
 
 The queue row binds the controller and stores project cursors and a request
 generation. `jobs` enforces uniqueness of (submitter, key). Under the
@@ -679,9 +679,11 @@ A launch reply can change job state only while its dispatch is current.
 - Queued cancellation completes locally. Otherwise commit cancel intent
   first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
-  A matching stop acknowledgement completes cancellation and releases
-  capacity. A delayed launch cannot undo the
-  worker's stop fence. An unconfirmed stop leaves the job cancel requested
+  A matching stop acknowledgement saves the confirmed start and exit
+  together, completes cancellation and releases capacity. This recovers
+  a start even when cancellation caused the queue to discard a launch
+  reply. A delayed launch cannot undo the worker's stop fence.
+  An unconfirmed stop leaves the job cancel requested
   and its attempt uncertain. An accepted container that vanished without
   exit evidence remains unresolved. Active reservations prevent removal.
   After forced loss, an SSH route can be retired with its fence pending.
@@ -768,6 +770,32 @@ submission keys and worker credentials. Previously removed jobs have no
 remaining spec or attempts to backfill and are skipped. Subsequent output
 collection and removal leave this history intact.
 
+For each accepted container observation that changes state, the same
+transaction stores the worker's original start and exit readings, when
+present, in `worker_times` under the event sequence. It also saves the
+worker's reply time and the queue's receipt time. These rows survive
+removal. Earlier `job_accounting` events retain the raw worker timestamps
+recorded before migration 10.
+
+Launch, Inspect, Wait, Stop and Fence replies carry an optional
+`AgentResponse.worker_now` sampled after the operation. For each exchange
+the queue adds `receipt time − worker_now` to the worker timestamps.
+Capture receipt before checking enrollment or waiting for other nodes.
+With stable clocks the residual placement error is bounded by the round
+trip of that exchange, plus millisecond rounding. An older v1 reply
+without a sample uses the raw times with the same bounds. Its clock
+offset remains unknown.
+
+Keep the first converted start between dispatch and observation. Live
+time runs from that start through the earlier of the query end and now.
+For a completed interval subtract the two raw readings on the worker
+clock and place that duration immediately before the converted exit.
+When necessary move an early exit forward just enough to avoid charging
+before dispatch. Never move it beyond receipt. A clock jump that makes
+the measured duration longer than dispatch through receipt limits the
+charge to that span. Different reply delays can shift the interval
+relative to the first live start.
+
 Fold the history in job and sequence order. A later observation replaces
 the previous one for that attempt. Count a job once per project and once
 per participating node, even across retries. Sum each spell in `queued`
@@ -782,10 +810,16 @@ exit, non-delivery, refusal and uncertainty yield no inferred runtime.
 A fence can establish both endpoints for a manually or forcibly lost
 attempt. Charge the confirmed interval once and keep the lost outcome.
 The later exit belongs to the attempt and leaves the job's first
-terminal time unchanged. Compute sums use checked integer
-arithmetic. JSON gives `core_ms`, `memory_byte_ms` and `gpu_ms` as decimal
-strings for exact wide integers, `queue_wait_ms` in milliseconds, and
-floating-point hour totals converted once per group after aggregation.
+terminal time unchanged.
+
+Compute sums use checked integer arithmetic. JSON gives `core_ms`,
+`memory_byte_ms` and `gpu_ms` as decimal strings for exact wide integers.
+`queue_wait_ms` remains a JSON number. Convert floating-point hour
+totals once per group after aggregation.
+
+**Known limit.** Even a short stats range folds the entire accounting
+history under the queue connection lock. Large histories can delay
+other reads and writes on that connection.
 
 ## Output access and retention
 
@@ -937,8 +971,11 @@ also refer to the original bytes.
   launch and prevent late starts. Stop refuses to infer an outcome for a
   vanished, previously started container. Fence can confirm its absence
   for explicit loss resolution. `Fenced` echoes attempt id and digest, with
-  an exit status for a stopped container. The fake keeps these records in memory
-  across orchestrator reopens. The Linux worker journals them across processes.
+  an exit status for a stopped container. Both `Stopped` and `Fenced`
+  include an optional confirmed `started_at`. Old v1 agents omit it.
+  Keep a previously confirmed start if the reply lacks one. The fake
+  keeps fence records in memory across orchestrator reopens. The Linux
+  worker journals them across processes.
 - Logs use a flat query, e.g. `GET /v1/jobs/7/logs?attempt=2&offset=0&limit=4096`.
   The worker receives the full attempt id. Log and output reads take a byte
   offset and a limit from 1 through 65536. Replies return bytes, the next

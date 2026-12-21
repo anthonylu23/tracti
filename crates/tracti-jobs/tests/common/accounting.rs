@@ -241,3 +241,216 @@ fn worker_ahead() {
 fn worker_behind() {
     skewed(-300_000);
 }
+
+/// Strip the optional fields on the wire the way an original v1 agent would.
+struct Legacy(Arc<FakeWorker>);
+impl Worker for Legacy {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let mut wire = serde_json::to_value(self.0.call(request)?).unwrap();
+        wire.as_object_mut().unwrap().remove("worker_now");
+        for kind in ["stopped", "fenced"] {
+            if let Some(reply) = wire["reply"].get_mut(kind) {
+                reply.as_object_mut().unwrap().remove("started_at");
+            }
+        }
+        Ok(serde_json::from_value(wire).unwrap())
+    }
+}
+
+#[test]
+fn legacy_clock_bounds_and_absent_stop_start() {
+    for skew in [-300_000, 300_000] {
+        let dir = tempdir().unwrap();
+        let local = Time::default();
+        let remote = Time::default();
+        let w = Arc::new(Legacy(remote.worker()));
+        let q = local.open(&dir, w.clone());
+        let id = q.submit(&request("legacy")).unwrap().id;
+        local.set(100);
+        remote.set(skew + 100);
+        q.tick().unwrap();
+        assert_eq!(q.get(id).unwrap().attempts[0].started_at, Some(at(100)));
+        local.set(140);
+        assert_eq!(stats(&q).nodes["node"].core_ms, 40);
+        remote.set(skew + 140);
+        q.cancel(id).unwrap();
+        assert_eq!(
+            q.get(id).unwrap().attempts[0]
+                .exit
+                .as_ref()
+                .unwrap()
+                .finished_at,
+            at(140)
+        );
+        assert_eq!(stats(&q).nodes["node"].core_ms, 40);
+        w.0.next_launch(LaunchFault::LoseAfter);
+        let lost = q.submit(&request("legacy-lost")).unwrap().id;
+        q.tick().unwrap();
+        local.set(200);
+        remote.set(skew + 200);
+        q.resolve_lost(attempt(lost)).unwrap();
+        let a = &q.get(lost).unwrap().attempts[0];
+        assert!(a.started_at.is_none() && a.exit.is_some());
+        assert_eq!(stats(&q).nodes["node"].core_ms, 40);
+    }
+}
+
+#[test]
+fn exit_sample_places_the_worker_duration_and_preserves_raw_evidence() {
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let q = local.open(&dir, w.clone());
+    let id = q.submit(&request("drift")).unwrap().id;
+    local.set(100);
+    remote.set(1100);
+    q.tick().unwrap();
+    // Delay the exit reply by 30 ms relative to the launch reply.
+    remote.set(1220);
+    w.finish(attempt(id), 0);
+    remote.set(1260);
+    local.set(290);
+    q.tick().unwrap();
+    assert_eq!(stats(&q).nodes["node"].core_ms, 120);
+    let range = JobStatsQuery {
+        since: Some(at(100)),
+        until: Some(at(150)),
+    };
+    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 20);
+    let a = &q.get(id).unwrap().attempts[0];
+    assert_eq!(a.started_at, Some(at(100)));
+    assert_eq!(a.exit.as_ref().unwrap().finished_at, at(250));
+    q.remove(id).unwrap();
+    drop(q);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let evidence: [i64;4] = db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times WHERE worker_finished IS NOT NULL",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
+    assert_eq!(
+        evidence,
+        [1100, 1220, 1260, 290].map(|n| at(n).timestamp_millis())
+    );
+    drop(db);
+    let q = local.open(&dir, w);
+    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 20);
+}
+
+#[test]
+fn fence_supplies_both_times_after_missing_launch() {
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let q = local.open(&dir, w.clone());
+    w.next_launch(LaunchFault::LoseAfter);
+    let id = q.submit(&request("lost")).unwrap().id;
+    local.set(10);
+    remote.set(2010);
+    q.tick().unwrap();
+    let a = &q.get(id).unwrap().attempts[0];
+    assert!(a.started_at.is_none() && a.exit.is_none());
+    local.set(45);
+    remote.set(2045);
+    q.resolve_lost(attempt(id)).unwrap();
+    let a = &q.get(id).unwrap().attempts[0];
+    assert_eq!(a.started_at, Some(at(10)));
+    assert_eq!(a.exit.as_ref().unwrap().finished_at, at(45));
+    assert_eq!(stats(&q).nodes["node"].core_ms, 35);
+}
+
+#[test]
+fn v8_backfills_nonzero_retry_on_another_node_and_splits_wait() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let a = time.worker();
+    let b = time.worker();
+    let reopen = || {
+        Orchestrator::open(
+            dir.path(),
+            settings(),
+            [
+                ("a".into(), Arc::new(Pressure(a.clone())) as Arc<dyn Worker>),
+                ("b".into(), b.clone() as Arc<dyn Worker>),
+            ]
+            .into(),
+            time.clock(),
+        )
+        .unwrap()
+    };
+    let q = reopen();
+    q.add_node(&node("a")).unwrap();
+    let id = q.submit(&request("retry")).unwrap().id;
+    time.set(20);
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Queued);
+    q.add_node(&node("b")).unwrap();
+    time.set(90);
+    q.tick().unwrap();
+    time.set(240);
+    b.finish(AttemptId { job: id, number: 2 }, 0);
+    time.set(270);
+    q.tick().unwrap();
+    drop(q);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER append_accounting; DROP VIEW accounting_event;
+        DROP TABLE worker_times; DROP TABLE job_accounting; PRAGMA user_version=8;",
+    )
+    .unwrap();
+    drop(db);
+    let q = reopen();
+    let full = stats(&q);
+    let first = &full.nodes["a"];
+    let second = &full.nodes["b"];
+    assert_eq!((first.queue_wait_ms, first.core_ms), (20, 0));
+    assert_eq!(first.attempts, [(AttemptState::Failed, 1)].into());
+    assert_eq!(
+        (second.queue_wait_ms, second.core_ms, second.memory_byte_ms),
+        (70, 150, 150 << 32)
+    );
+    assert_eq!(second.attempts, [(AttemptState::Succeeded, 1)].into());
+    let project = &full.projects["alpha"];
+    assert_eq!(project.jobs, [(JobState::Succeeded, 1)].into());
+    assert_eq!((project.queue_wait_ms, project.core_ms), (90, 150));
+    let slice = q
+        .stats(&JobStatsQuery {
+            since: Some(at(10)),
+            until: Some(at(150)),
+        })
+        .unwrap();
+    assert_eq!(slice.nodes["a"].queue_wait_ms, 10);
+    assert_eq!(slice.nodes["b"].queue_wait_ms, 70);
+    assert_eq!(slice.nodes["b"].core_ms, 60);
+    q.remove(id).unwrap();
+    drop(q);
+    assert_eq!(stats(&reopen()), full);
+}
+
+#[test]
+fn contradictory_clock_jump_cannot_accrue_compute_after_closure() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let q = time.open(&dir, w.clone());
+    let id = q.submit(&request("jump")).unwrap().id;
+    time.set(100);
+    q.tick().unwrap();
+    remote.set(500);
+    time.set(200);
+    w.finish(attempt(id), 0);
+    q.tick().unwrap();
+    let closed = stats(&q).nodes["node"].core_ms;
+    time.set(2000);
+    assert_eq!(stats(&q).nodes["node"].core_ms, closed);
+    assert_eq!(
+        q.stats(&JobStatsQuery {
+            since: Some(at(200)),
+            until: None
+        })
+        .unwrap()
+        .nodes
+        .get("node")
+        .map_or(0, |t| t.core_ms),
+        0
+    );
+}
