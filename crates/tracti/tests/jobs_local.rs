@@ -286,7 +286,7 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
     );
     assert!(
         String::from_utf8_lossy(&f.call(&["list", "--remote", "http://localhost"], 1).stderr)
-            .contains("private jobs token")
+            .contains("no credential saved for this endpoint")
     );
     f.write("code/data", "dirty\n");
     let flags = &[
@@ -323,8 +323,17 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
     let job = f.json(&submit);
     assert_eq!(job["resolved"], plan["resolved"]);
     assert_eq!(job, f.json(&submit));
-    assert_eq!(job, f.json(&["list"])[0]);
     let api = f.api();
+    let mut list = f.json(&["list"]);
+    assert_eq!(list, serde_json::to_value(api.list().unwrap()).unwrap());
+    assert_eq!(
+        list[0].as_object_mut().unwrap().remove("summary"),
+        Some(serde_json::json!({
+            "last_attempt": null, "finished_at": null, "cancel_requested": false,
+            "removal_requested": false, "resolution_requested": null
+        }))
+    );
+    assert_eq!(job, list[0]);
     assert_eq!(
         f.json(&["show", "1"]),
         serde_json::to_value(api.get(JobId(1)).unwrap()).unwrap()
