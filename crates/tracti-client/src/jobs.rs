@@ -1,6 +1,7 @@
 //! A jobs client never falls back to another queue or follows a redirect.
 mod wire;
-use super::{CONNECT_TIMEOUT, DEFAULT_TIMEOUT, JobToken, encode_segment, normalize_base};
+use super::{CONNECT_TIMEOUT, JobToken, encode_segment, normalize_base};
+use finl_unicode::categories::CharacterCategories;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,6 +37,16 @@ fn endpoint(url: &str) -> ApiResult<(String, String, u16)> {
         .host()
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
+    if host.ends_with('.') || host.is_empty() {
+        return Err(invalid());
+    }
+    let host = if host.contains(':') {
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid())?
+            .to_string()
+    } else {
+        host
+    };
     let tls = uri.scheme_str() == Some("https");
     let port = match authority.port_u16() {
         Some(n) if n > 0 => n,
@@ -182,33 +193,28 @@ impl JobsClient {
         self.check_payload(body)?;
         self.check_payload(path.as_bytes())?;
         let (status, bytes) = self.exchange(&method, path, body, end)?;
-        let unavailable =
-            || ApiError::unavailable("incomplete reply, outcome unknown. Check job state");
-        self.check_payload(&bytes)?;
+        let invalid = || unknown(ApiError::internal("invalid job server reply"));
+        self.check_payload(&bytes).map_err(unknown)?;
         if status != 200 {
-            let mut error: ApiError = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| ApiError::internal(format!("job server answered {status}")));
-            self.check_payload(error.message.as_bytes())?;
-            error.message = error
-                .message
-                .chars()
-                .flat_map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                    {
-                        c.escape_default().collect::<Vec<_>>()
-                    } else {
-                        vec![c]
-                    }
-                })
-                .collect();
+            let mut error: ApiError = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            self.check_payload(error.message.as_bytes())
+                .map_err(unknown)?;
+            let mut safe = String::new();
+            for c in error.message.chars() {
+                if c.is_control() || c.is_format() {
+                    safe.extend(c.escape_default());
+                } else {
+                    safe.push(c);
+                }
+            }
+            error.message = safe;
             return Err(error);
         }
         serde_json::from_slice(&bytes).map_err(|e| {
             if e.is_eof() {
-                unavailable()
+                unknown(ApiError::unavailable("incomplete reply"))
             } else {
-                ApiError::internal("invalid job server reply")
+                invalid()
             }
         })
     }
@@ -217,18 +223,30 @@ impl JobsClient {
         let end = Instant::now() + wire::budget(&m, path);
         match self.request_until(m.clone(), path, body, end) {
             Err(e) if e.kind == ApiErrorKind::Unavailable && Instant::now() < end => {
-                self.request_until(m, path, body, end)
+                // A second failure does not disprove delivery of the first.
+                self.request_until(m, path, body, end).map_err(unknown)
             }
             other => other,
         }
     }
 }
 
+fn unknown(mut error: ApiError) -> ApiError {
+    const NOTE: &str =
+        " (outcome pending or unknown. Check jobs show, list or nodes before retrying)";
+    if !error.message.ends_with(NOTE) {
+        error.message.push_str(NOTE);
+    }
+    error
+}
+
 fn same<T>(item: T, ok: bool) -> ApiResult<T> {
     if ok {
         Ok(item)
     } else {
-        Err(ApiError::internal("job response identity mismatch"))
+        Err(unknown(ApiError::internal(
+            "job response identity mismatch",
+        )))
     }
 }
 fn job_reply(item: Job, id: JobId) -> ApiResult<Job> {
@@ -348,6 +366,8 @@ mod tests {
         let cfg = Path::new("jobs.toml");
         let token = |u| JobsClient::token_path(u, cfg).unwrap();
         assert_eq!(token("http://PEER"), token("http://peer:80"));
+        assert_eq!(token("http://[::1]"), token("http://[0:0:0:0:0:0:0:1]:80"));
+        assert!(endpoint("http://peer.:80").is_err());
         for url in ["https://peer", "http://peer:81", "http://another"] {
             assert_ne!(token("http://peer"), token(url));
         }

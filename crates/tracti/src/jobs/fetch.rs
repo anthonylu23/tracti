@@ -138,8 +138,8 @@ pub(super) fn download(
             Mode::empty(),
         ) {
             Ok(_) if !force => bail!(
-                "output {:?} exists, pass --force to overwrite",
-                item.path.as_str()
+                "output \"{}\" exists, pass --force to overwrite",
+                item.path.as_str().escape_default()
             ),
             Ok(fd) => ensure!(
                 File::from(fd).metadata()?.is_file(),

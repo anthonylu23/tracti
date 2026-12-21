@@ -82,21 +82,19 @@ fn limit(method: &Method, path: &str) -> usize {
 }
 
 pub(super) fn budget(method: &Method, path: &str) -> Duration {
-    if path.ends_with("/cancel") || path.ends_with("resolve-lost") {
-        Duration::from_secs(465)
-    } else if *method == Method::DELETE
-        || path.starts_with("/v1/jobs/nodes/")
-        || path == routes::PROBE
-    {
-        Duration::from_secs(165)
-    } else if path == routes::PLAN
+    if path.ends_with("/force-resolve-lost") || path.ends_with("/loss-evidence") {
+        Duration::from_secs(40)
+    } else if path == routes::PROBE {
+        Duration::from_secs(85)
+    } else if (*method == Method::PUT && path.starts_with("/v1/jobs/nodes/"))
+        || path == routes::PLAN
         || path.contains("/logs?")
         || path.contains("/output?")
         || path.ends_with("/outputs")
     {
-        Duration::from_secs(150)
+        Duration::from_secs(145)
     } else {
-        DEFAULT_TIMEOUT
+        Duration::from_secs(20)
     }
 }
 
@@ -108,17 +106,8 @@ impl JobsClient {
         body: &[u8],
         end: Instant,
     ) -> ApiResult<(u16, Vec<u8>)> {
-        let ambiguous = *method != Method::GET
-            && !matches!(path, routes::PREFLIGHT | routes::PLAN | routes::PROBE);
-        let interrupted = |_: io::Error| {
-            if ambiguous {
-                ApiError::unavailable(
-                    "reply interrupted, outcome pending or unknown. Check jobs show, list or nodes before retrying",
-                )
-            } else {
-                ApiError::unavailable("job server unreachable or reply interrupted")
-            }
-        };
+        let interrupted =
+            |_: io::Error| ApiError::unavailable("job server unreachable or reply interrupted");
         if path.bytes().any(|b| b <= 32 || b >= 127) {
             return Err(ApiError::invalid("invalid job path"));
         }
@@ -136,8 +125,8 @@ impl JobsClient {
             .write_all(&head)
             .and_then(|_| socket.write_all(body))
             .and_then(|_| socket.flush())
-            .map_err(interrupted)?;
-        Self::read_response(socket, method, path, interrupted)
+            .map_err(|e| unknown(interrupted(e)))?;
+        Self::read_response(socket, method, path, interrupted).map_err(unknown)
     }
 
     fn read_response(
@@ -334,18 +323,21 @@ mod tests {
     }
 
     #[test]
-    fn mutation_budgets_include_agent_and_authentication() {
+    fn durable_intent_has_a_short_budget() {
         for path in [
             routes::CANCEL,
             routes::RESOLVE_LOST,
-            routes::FORCE_RESOLVE_LOST,
+            routes::DRAIN,
+            routes::RESUME,
         ] {
-            assert!(
-                budget(&Method::POST, path).as_secs() >= 120 + u64::from(MAX_GRACE_SECONDS) + 13
-            );
+            assert_eq!(budget(&Method::POST, path).as_secs(), 20);
         }
-        assert!(budget(&Method::DELETE, routes::JOB).as_secs() >= 120 + 13);
-        assert!(budget(&Method::POST, routes::DRAIN).as_secs() >= 13);
+        assert_eq!(budget(&Method::DELETE, routes::JOB).as_secs(), 20);
+        assert_eq!(budget(&Method::DELETE, routes::NODE).as_secs(), 20);
+        assert_eq!(
+            budget(&Method::POST, routes::FORCE_RESOLVE_LOST).as_secs(),
+            40
+        );
         assert_eq!(limit(&Method::GET, routes::OUTPUT), 128 * 1024);
     }
 }

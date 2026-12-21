@@ -2933,6 +2933,7 @@ dependencies = [
  "chrono",
  "clap",
  "comfy-table",
+ "finl_unicode",
  "nix 0.29.0",
  "rustix",
  "schemars",
@@ -2961,6 +2962,7 @@ dependencies = [
 name = "tracti-client"
 version = "0.1.7"
 dependencies = [
+ "finl_unicode",
  "httparse",
  "rustix",
  "rustls",

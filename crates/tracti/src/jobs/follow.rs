@@ -2,6 +2,7 @@
 //! Once terminal, do one final drain against the retained container.
 use super::{jobs, print};
 use anyhow::{Result, ensure};
+use finl_unicode::categories::CharacterCategories;
 use std::{
     io::{self, IsTerminal, Write},
     sync::atomic::{AtomicBool, Ordering},
@@ -221,9 +222,7 @@ fn render_terminal(out: &mut impl Write, data: &mut Vec<u8>, eof: bool) -> io::R
             ),
         };
         for ch in text.chars() {
-            if (ch.is_control() && !matches!(ch, '\n' | '\t'))
-                || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            {
+            if (ch.is_control() && !matches!(ch, '\n' | '\t')) || ch.is_format() {
                 write!(out, "{}", ch.escape_default())?;
             } else {
                 write!(out, "{ch}")?;

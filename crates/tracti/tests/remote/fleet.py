@@ -82,6 +82,7 @@ source: {mode: worktree, include: [data]}
 """)
 (code / 'sleep.yaml').write_text(spec + "command: [sleep, '300']\nsource: {mode: none}\n")
 token = b''
+formats = '\u061c\u200e\u200f\u200b\u200d\ufeff\U000e007f'
 
 
 def environment(host):
@@ -211,11 +212,22 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             assert response.status == 200
             self.close_connection = True
             return
+        if self.path.endswith('/drain'):
+            if fault == 'length':
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.send_header('Content-Length', '1')
+                self.end_headers()
+                return
+            if fault == 'syntax':
+                data = b'!'
+            if fault == 'identity':
+                data = json.dumps(dict(json.loads(data), name='other')).encode()
         if fault == 'error':
-            data = json.dumps(dict(kind='internal', message='agent\x1b[2J\r\x07')).encode()
+            data = json.dumps(dict(kind='internal', message='agent\x1b[2J\r\x07' + formats)).encode()
         elif fault == 'node' and self.path.endswith('/nodes'):
             nodes = json.loads(data)
-            nodes[0]['name'] = 'main\x1b[2J\r\x07'
+            nodes[0]['name'] = 'main\x1b[2J\r\x07' + formats
             data = json.dumps(nodes).encode()
         elif fault in ('job', 'attempt', 'digest') and self.path == '/v1/jobs/1':
             detail = json.loads(data)
@@ -290,11 +302,13 @@ def lifecycle():
                     result = call('nodes', *via, status=int(fault == 'error'))
                     text = result.stderr + result.stdout
                     assert b'[2J' in text and not any(x in text for x in [b'\x1b', b'\x07', b'\r'])
-                LoseReplies.fault = 'interrupt'
-                msg = call('drain', 'main', *via, status=1).stderr
-                assert b'outcome pending or unknown' in msg
-                assert api('nodes')[0]['draining']
-                api('resume', 'main')
+                    assert all(c.encode() not in text for c in formats)
+                for fault in ('interrupt', 'length', 'syntax', 'identity'):
+                    LoseReplies.fault = fault
+                    msg = call('drain', 'main', *via, status=1).stderr
+                    assert b'outcome pending or unknown' in msg and b'nodes' in msg, msg
+                    assert api('nodes')[0]['draining']
+                    api('resume', 'main')
                 LoseReplies.fault = None
         finally:
             proxy.shutdown()
@@ -310,11 +324,12 @@ def lifecycle():
             assert [offset for _, offset in chunks[:3]] == ['0', '65536', '65536'], chunks
             assert chunks[0][0] == chunks[1][0] != chunks[2][0]
             assert len(set(pid for pid, _ in chunks)) == 2
-        unsafe = b'ok\t\n\x1b[2J\x07\x80\r' + 'é'.encode()
+        unsafe = b'ok\t\n\x1b[2J\x07\x80\r' + (formats + 'é').encode()
         (state / (cid + '.log')).write_bytes(unsafe)
         assert call('logs','1').stdout == unsafe
         assert terminal_logs(True) == unsafe
         safe = terminal_logs(False)
+        assert all(c.encode() not in safe for c in formats)
         assert safe.startswith(b'ok\t\n') and safe.endswith('é'.encode())
         assert not any(x in safe for x in [b'\x1b', b'\x07', b'\x80', b'\r'])
         assert base64.b64decode(api('logs', '1')['bytes']) == unsafe
@@ -560,7 +575,7 @@ if real:
 log = (server / 'log').open('wb')
 serving = subprocess.Popen([exe, 'serve', '--listen', '127.0.0.1:0', '--no-poll',
                             '--no-pull', '--machine', 'fixture'],
-                           cwd=server, env=environment(server), stderr=log)
+                           cwd=server, env=dict(environment(server), TRACTI_LOG='trace'), stderr=log)
 try:
     while True:
         assert serving.poll() is None
@@ -653,4 +668,9 @@ finally:
         for cid in containers():
             docker('rm', '--force', '--volumes', cid)
         assert not containers()
-    assert token not in (server / 'log').read_bytes()
+    trace = (server / 'log').read_bytes()
+    compact = re.sub(rb'\s', b'', trace.lower())
+    for secret in [token, globals().get('old', token)]:
+        for i in range(len(secret) - 7):
+            part = secret[i:i+8]
+            assert part not in trace and part.hex().encode() not in compact
