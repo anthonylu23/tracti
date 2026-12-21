@@ -333,6 +333,7 @@ impl Orchestrator {
             for node in &nodes {
                 if schedule::blocked_by_attempt(&node.worker_id, &records)
                     && let Some(sample) = fleet.get_mut(&node.name)
+                    && sample.usable().is_ok()
                 {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
