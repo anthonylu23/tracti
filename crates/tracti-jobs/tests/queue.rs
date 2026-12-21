@@ -1,6 +1,5 @@
 mod common;
 use common::*;
-use std::mem::drop as drop_queue;
 use tracti_jobs::FakeWorker as TestWorker;
 
 include!("common/queue.rs");

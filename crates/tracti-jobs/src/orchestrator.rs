@@ -30,6 +30,16 @@ pub struct Orchestrator {
     scheduler: File,
 }
 
+impl Drop for Orchestrator {
+    fn drop(&mut self) {
+        // A forked child may still share the open file description. Release
+        // ownership explicitly, including after a panic during tick.
+        if *self.tick_guard.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            let _ = self.scheduler.unlock();
+        }
+    }
+}
+
 impl Orchestrator {
     pub fn open(
         directory: &Path,
@@ -870,4 +880,33 @@ impl JobsApi for Orchestrator {
     fn resume(&self, name: &str) -> ApiResult<JobNode> {
         self.set_drain(name, false)
     }
+}
+
+#[test]
+fn scheduler_drop_unlocks_even_with_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        Orchestrator::open(
+            dir.path(),
+            OrchestratorSettings {
+                controller_id: "scheduler".into(),
+                max_queued_per_submitter: 1,
+                max_running_per_submitter: 1,
+                bypass_limit: 1,
+                max_launch_refusals: 1,
+            },
+            BTreeMap::new(),
+            Arc::new(chrono::Utc::now),
+        )
+        .unwrap()
+    };
+    let first = open();
+    first.tick().unwrap();
+    // try_clone shares the open file description just as fork does.
+    let inherited = first.scheduler.try_clone().unwrap();
+    let next = open();
+    assert!(next.tick().is_err());
+    drop(first);
+    next.tick().unwrap();
+    drop(inherited);
 }

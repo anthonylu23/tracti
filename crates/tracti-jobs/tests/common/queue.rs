@@ -141,7 +141,7 @@ fn lost_before_effect_and_late_arrival_are_fenced_by_stop() {
         w.next_launch(fault);
         let id = q.submit(&request("key")).unwrap().id;
         q.tick().unwrap();
-        drop_queue(q);
+        drop(q);
         let q = open(&dir, w.clone(), settings());
         q.tick().unwrap();
         assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
@@ -172,7 +172,7 @@ fn cancel_retries_after_restart_and_keeps_capacity_until_confirmed() {
         q.plan(&request("next")).unwrap().pending,
         Some(PendingReason::InventoryConflict)
     );
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, w.clone(), settings());
     let second = q.submit(&request("next")).unwrap().id;
     q.tick().unwrap();
@@ -225,7 +225,7 @@ fn fast_exit_retained_and_bounded_logs_never_enter_sqlite() {
     let output =
         serde_json::to_string(&(parse_error, submit_error, req, detail, q.list().unwrap()))
             .unwrap();
-    drop_queue(q);
+    drop(q);
     let db = std::fs::read(dir.path().join("jobs.db")).unwrap();
     for value in [sentinel, "hello-log-sentinel"] {
         assert!(!output.contains(value));
@@ -350,7 +350,7 @@ fn reopen_before_reservation_before_and_after_effect_and_after_ack() {
     for after in [false, true] {
         let (dir, w, q) = setup();
         let id = q.submit(&request("key")).unwrap().id;
-        drop_queue(q);
+        drop(q);
         let q = open(
             &dir,
             Arc::new(Crash {
@@ -360,7 +360,7 @@ fn reopen_before_reservation_before_and_after_effect_and_after_ack() {
             settings(),
         );
         assert!(catch_unwind(AssertUnwindSafe(|| q.tick())).is_err());
-        drop_queue(q);
+        drop(q);
         let q = open(&dir, w.clone(), settings());
         assert_eq!(q.get(id).unwrap().job.state, JobState::Dispatching);
         q.tick().unwrap();
@@ -381,11 +381,11 @@ fn reopen_before_reservation_before_and_after_effect_and_after_ack() {
     let (dir, w, q) = setup();
     let id = q.submit(&request("ack")).unwrap().id;
     q.tick().unwrap();
-    drop_queue(q);
+    drop(q);
     w.finish(attempt(id), 0);
     let q = open(&dir, w.clone(), settings());
     q.tick().unwrap();
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, w.clone(), settings());
     q.tick().unwrap();
     assert_eq!(q.get(id).unwrap().job.state, JobState::Succeeded);
@@ -407,7 +407,7 @@ fn class_rotation_and_fifo_survive_reopen() {
     let a2 = submit("a2", "a", Priority::Normal);
     let b1 = submit("b1", "b", Priority::Normal);
     let high = submit("high", "b", Priority::High);
-    drop_queue(q);
+    drop(q);
     for expected in [high, a1, b1, a2, low] {
         let q = open(&dir, w.clone(), settings());
         q.tick().unwrap();
@@ -447,7 +447,7 @@ fn protect_a_feasible_large_job_after_one_bypass() {
         q.get(d).unwrap().job.pending,
         Some(PendingReason::BypassLimit)
     );
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, w.clone(), settings());
     w.finish(attempt(a), 0);
     q.tick().unwrap();
@@ -530,7 +530,7 @@ fn created_is_not_proof_of_start_after_restart() {
     w.next_launch(LaunchFault::LoseAfterCreate);
     let id = q.submit(&request("created")).unwrap().id;
     q.tick().unwrap();
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, w.clone(), settings());
     q.tick().unwrap();
     let detail = q.get(id).unwrap();
@@ -697,7 +697,7 @@ fn invalid_worker_frames_are_protocol_errors() {
             .message
             .contains("protocol")
     );
-    drop_queue(q);
+    drop(q);
     let q = open(
         &dir,
         Arc::new(Bad {
@@ -764,7 +764,7 @@ fn fenced_capacity_refusal_keeps_history_across_restart() {
     assert_eq!(first.job.pending, Some(PendingReason::Pressured));
     assert_eq!(first.attempts[0].state, AttemptState::Failed);
     assert_eq!(w.starts(), 0);
-    drop_queue(q);
+    drop(q);
     w.set_evidence(gpu_evidence(0));
     let q = open(&dir, w.clone(), settings());
     q.tick().unwrap();
@@ -809,7 +809,7 @@ fn only_owner_resolution_of_current_uncertainty_releases_a_missing_attempt() {
         );
         assert!(q.resolve_lost(attempt(id)).is_err());
         assert_eq!(q.nodes().unwrap()[0].blocked, None);
-        drop_queue(q);
+        drop(q);
         let q = open(&dir, w.clone(), settings());
         let detail = q.get(id).unwrap();
         assert_eq!(detail.events.last().unwrap().state, JobState::ManuallyLost);
@@ -899,7 +899,7 @@ fn node_address_and_command_survive_reopen() {
     let added = q.add_node(&input).unwrap();
     assert_eq!(added.ssh, "owner@node");
     assert_eq!(added.command, input.command);
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, w, settings());
     assert_eq!(q.nodes().unwrap(), std::slice::from_ref(&added));
     assert_eq!(q.add_node(&input).unwrap(), added);
@@ -1025,7 +1025,7 @@ fn uncertainty_skips_the_rest_of_this_node_only() {
     );
     assert_eq!(detail.attempts[0].refusal, None);
     q.resolve_lost(attempt(id)).unwrap();
-    drop_queue(q);
+    drop(q);
     let q = Orchestrator::open(
         dir.path(),
         settings(),
@@ -1091,7 +1091,7 @@ fn opaque_credential_variables_never_reach_submission_storage() {
             .len(),
         4
     );
-    drop_queue(q);
+    drop(q);
     let bytes = std::fs::read(dir.path().join("jobs.db")).unwrap();
     assert!(
         !bytes
@@ -1160,7 +1160,7 @@ fn scheduler_ownership_lasts_until_handle_drop() {
     q.tick().unwrap();
     let other = open(&dir, w, settings());
     assert!(other.tick().unwrap_err().message.contains("scheduler"));
-    drop_queue(q);
+    drop(q);
     other.tick().unwrap();
 }
 
@@ -1168,7 +1168,7 @@ fn scheduler_ownership_lasts_until_handle_drop() {
 fn poisoned_tick_requires_reopening() {
     let (dir, w, q) = setup();
     q.submit(&request("crash")).unwrap();
-    drop_queue(q);
+    drop(q);
     let q = open(&dir, Arc::new(Crash { w, after: false }), settings());
     assert!(catch_unwind(AssertUnwindSafe(|| q.tick())).is_err());
     assert!(q.tick().unwrap_err().message.contains("reopen"));
@@ -1340,7 +1340,7 @@ fn forced_loss_is_durable_and_requires_a_fence_when_the_node_returns() {
             q.get(next).unwrap().job.pending,
             Some(PendingReason::Unreachable)
         );
-        drop_queue(q);
+        drop(q);
 
         let q = open(&dir, w.clone(), config.clone());
         let detail = q.get(id).unwrap();
@@ -1357,7 +1357,7 @@ fn forced_loss_is_durable_and_requires_a_fence_when_the_node_returns() {
             q.nodes().unwrap()[0].blocked,
             Some(PendingReason::InventoryConflict)
         );
-        drop_queue(q);
+        drop(q);
 
         let q = open(&dir, w.clone(), config);
         q.tick().unwrap();
@@ -1604,7 +1604,7 @@ fn pending_fence_prevents_removal_and_alias_enrollment() {
     q.tick().unwrap();
     w.set_online(false);
     q.force_resolve_lost(attempt(id)).unwrap();
-    drop_queue(q);
+    drop(q);
     w.set_online(true);
     let q = Orchestrator::open(
         dir.path(),
@@ -1677,7 +1677,7 @@ fn swapped_workers_cannot_clear_or_evade_a_pending_fence() {
     q.tick().unwrap();
     a.set_online(false);
     q.force_resolve_lost(attempt(id)).unwrap();
-    drop_queue(q);
+    drop(q);
     a.set_online(true);
     let q = pair(b.clone(), a.clone());
     let mut next = request("next");
@@ -1688,7 +1688,7 @@ fn swapped_workers_cannot_clear_or_evade_a_pending_fence() {
     assert!(q.get(job).unwrap().attempts.is_empty());
     assert!(q.plan(&next).unwrap().candidates.is_empty());
     assert_eq!(a.starts(), 0);
-    drop_queue(q);
+    drop(q);
     let q = pair(a.clone(), b);
     q.tick().unwrap();
     assert!(!q.get(id).unwrap().attempts[0].fence_pending);
