@@ -1965,3 +1965,85 @@ fn late_stop_after_collection_retires_the_lock_again() {
     assert!(matches!(a.call(fence(&l)), AgentReply::Fenced { .. }));
     assert!(!lock.exists());
 }
+#[test]
+fn worker_replays_every_chunk_after_an_interleaved_publication() {
+    let a = Agent::enrolled();
+    let bytes = archive();
+    let hash = hash(&bytes);
+    let put = |start: usize, end: usize| {
+        let last = end == bytes.len();
+        assert_eq!(
+            a.call(AgentCommand::PutArtifact {
+                sha256: hash.clone(),
+                offset: start as u64,
+                bytes: bytes[start..end].to_vec(),
+                last
+            }),
+            AgentReply::Artifact { present: last }
+        );
+    };
+    put(0, 512);
+    put(0, 512);
+    put(512, 1024);
+    put(1024, bytes.len());
+    put(512, 1024);
+    put(1024, bytes.len());
+    put(0, 512);
+    assert!(!a.path(&format!("state/artifacts/{hash}.part")).exists());
+}
+
+#[test]
+fn worker_refreshes_duplicate_chunks_and_sweeps_partials_with_pinned_trees() {
+    let a = Agent::enrolled();
+    let hash = "c".repeat(64);
+    let part = a.path(&format!("state/artifacts/{hash}.part"));
+    let put = || {
+        assert_eq!(
+            a.call(AgentCommand::PutArtifact {
+                sha256: hash.clone(),
+                offset: 0,
+                bytes: vec![1],
+                last: false
+            }),
+            AgentReply::Artifact { present: false }
+        );
+    };
+    let age = || {
+        fs::File::open(&part)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap()
+    };
+    put();
+    age();
+    put();
+    assert!(part.metadata().unwrap().modified().unwrap() > std::time::UNIX_EPOCH);
+    let l = job(1, "");
+    run_job(&a, &l);
+    let path = a.path("state/journal.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let rec = &mut journal["attempts"][l.attempt.container_name()]["Accepted"];
+    rec.as_object_mut().unwrap().remove("snapshot").unwrap();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    age();
+    assert!(matches!(
+        a.call(AgentCommand::Inspect),
+        AgentReply::Inventory(_)
+    ));
+    assert!(!part.exists());
+}
+
+#[test]
+fn zero_retention_inspection_keeps_a_just_published_worker_tree() {
+    let a = Agent::enrolled();
+    a.write(
+        "jobs.toml",
+        &format!("{POLICY}\n[orchestrator]\nretention_secs=0\n"),
+    );
+    let hash = a.upload(&archive());
+    assert!(matches!(
+        a.call(AgentCommand::Inspect),
+        AgentReply::Inventory(_)
+    ));
+    run_job(&a, &launch(1, "true", Some(hash), ""));
+}

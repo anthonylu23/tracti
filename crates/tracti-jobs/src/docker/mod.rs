@@ -365,9 +365,12 @@ impl Session<'_> {
                     Record::Accepted { snapshot: None, .. } | Record::Collecting { .. } => false,
                     _ => true,
                 });
-                if known {
-                    artifacts::expire(&self.root, &keep, self.retention);
-                }
+                artifacts::expire(
+                    &self.root,
+                    known.then_some(&keep),
+                    self.retention,
+                    std::time::SystemTime::now(),
+                );
                 let (all, status) = self.snapshot(None, Self::status)?;
                 let containers = all.into_values().map(|o| o.container).collect();
                 let WorkerStatus {

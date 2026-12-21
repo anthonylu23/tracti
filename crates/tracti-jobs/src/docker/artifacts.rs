@@ -7,6 +7,7 @@ use std::{
     io::{self, Seek},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::SystemTime,
 };
 use tracti_model::jobs::*;
 
@@ -21,8 +22,12 @@ pub(super) fn upload(
     fs::create_dir_all(&dir)?;
     let lock = super::operation_lock(&dir.join(format!("{hash}.lock")))?;
     let spool = dir.join(format!("{hash}.part"));
-    if last && !spool.try_exists()? && dir.join(hash).is_dir() {
-        return Ok(AgentReply::Artifact { present: true });
+    let dest = dir.join(hash);
+    // A parallel transfer may already have published and retired the
+    // partial. Preserve the per-chunk acknowledgement expected by stage.
+    if dest.is_dir() {
+        File::open(dest)?.set_modified(SystemTime::now())?;
+        return Ok(AgentReply::Artifact { present: last });
     }
     if offset != 0 && !spool.try_exists()? {
         return Ok(AgentReply::Invalid);
@@ -36,6 +41,8 @@ pub(super) fn upload(
     if !crate::spool::append(&mut file, offset, bytes, last)? {
         return Ok(AgentReply::Invalid);
     }
+    // A fully overlapping replay performs no write.
+    file.set_modified(SystemTime::now())?;
     if last {
         fs::remove_file(spool)?;
         file.rewind()?;
@@ -44,21 +51,19 @@ pub(super) fn upload(
         if format!("{:x}", digest.finalize()) != hash {
             return Ok(AgentReply::Invalid);
         }
-        let dest = dir.join(hash);
-        if !dest.is_dir() {
-            let tmp = dir.join(format!("{hash}.unpacking"));
-            if tmp.exists() {
-                fs::remove_dir_all(&tmp)?;
-            }
-            fs::create_dir(&tmp)?;
-            file.rewind()?;
-            if unpack(file, &tmp).is_err() {
-                fs::remove_dir_all(tmp)?;
-                return Ok(AgentReply::Invalid);
-            }
-            fs::rename(tmp, dest)?;
-            File::open(dir)?.sync_all()?;
+        let tmp = dir.join(format!("{hash}.unpacking"));
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp)?;
         }
+        fs::create_dir(&tmp)?;
+        file.rewind()?;
+        if unpack(file, &tmp).is_err() {
+            fs::remove_dir_all(tmp)?;
+            return Ok(AgentReply::Invalid);
+        }
+        File::open(&tmp)?.set_modified(SystemTime::now())?;
+        fs::rename(tmp, dest)?;
+        File::open(dir)?.sync_all()?;
     }
     drop(lock);
     Ok(AgentReply::Artifact { present: last })
@@ -123,7 +128,12 @@ fn unpack(file: File, dest: &Path) -> Result<()> {
 
 // The caller holds launch.lock. Never wait here for a digest uploader.
 // Only worker-created digest paths can be removed.
-pub(super) fn expire(root: &Path, keep: &std::collections::BTreeSet<&str>, retention: u32) {
+pub(super) fn expire(
+    root: &Path,
+    keep: Option<&std::collections::BTreeSet<&str>>,
+    retention: u32,
+    now: SystemTime,
+) {
     let dir = root.join("artifacts");
     let Ok(items) = fs::read_dir(&dir) else {
         return;
@@ -136,7 +146,9 @@ pub(super) fn expire(root: &Path, keep: &std::collections::BTreeSet<&str>, reten
             .or_else(|| name.strip_suffix(".unpacking"))
             .unwrap_or(name);
         let published = name == hash;
-        if !crate::input::valid_digest(hash) || (published && keep.contains(hash)) {
+        if !crate::input::valid_digest(hash)
+            || (published && keep.is_none_or(|hashes| hashes.contains(hash)))
+        {
             continue;
         }
         let Ok(lock) = File::options()
@@ -149,16 +161,12 @@ pub(super) fn expire(root: &Path, keep: &std::collections::BTreeSet<&str>, reten
         if lock.try_lock().is_err() {
             continue;
         }
-        let ttl = if published {
-            retention
-        } else {
-            retention.max(60)
-        };
+        let ttl = retention.max(60);
         let Ok(modified) = item.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        if modified
-            .elapsed()
+        if now
+            .duration_since(modified)
             .is_ok_and(|d| d.as_secs() >= u64::from(ttl))
         {
             if name.ends_with(".part") {
@@ -167,5 +175,37 @@ pub(super) fn expire(root: &Path, keep: &std::collections::BTreeSet<&str>, reten
                 let _ = fs::remove_dir_all(item.path());
             }
         }
+    }
+}
+
+#[test]
+fn worker_expiry_is_inclusive_at_the_exact_grace_or_retention_cutoff() {
+    use std::time::{Duration, UNIX_EPOCH};
+    for retention in [0u32, 180] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("artifacts");
+        fs::create_dir(&dir).unwrap();
+        let hash = "a".repeat(64);
+        File::create(dir.join(format!("{hash}.lock"))).unwrap();
+        let tree = dir.join(&hash);
+        let part = dir.join(format!("{hash}.part"));
+        let unpack = dir.join(format!("{hash}.unpacking"));
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(&unpack).unwrap();
+        File::create(&part).unwrap();
+        for item in [&tree, &part, &unpack] {
+            File::open(item).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        }
+        let cutoff = UNIX_EPOCH + Duration::from_secs(retention.max(60).into());
+        let keep = std::collections::BTreeSet::new();
+        expire(
+            root.path(),
+            Some(&keep),
+            retention,
+            cutoff - Duration::from_nanos(1),
+        );
+        assert!(tree.exists() && part.exists() && unpack.exists());
+        expire(root.path(), Some(&keep), retention, cutoff);
+        assert!(!tree.exists() && !part.exists() && !unpack.exists());
     }
 }
