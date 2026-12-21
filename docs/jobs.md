@@ -431,13 +431,14 @@ Prefix each command in this section with `tracti jobs`.
   JSON, the output includes device names when the worker reports them and
   `in_pool` for each GPU. A visible GPU alone does not enable GPU jobs.
   The table shows the age of the last successful inventory the scheduler
-  received. In JSON, `probe.observed_at` gives its receipt time. Even a
-  blocked worker can have an old inventory. Until the first inventory,
-  you may see a last contact from enrollment and `unknown` for every
-  check. An individual check stays unknown if the worker omitted it.
-  Use `nodes probe` for a live check, and read each result
-  separately. A worker whose two remote request slots are both in use
-  reports `unreachable` for that probe.
+  received. A time up to 5 seconds ahead of this machine's clock shows as
+  `0s ago`; further ahead shows as `clock skew`. In JSON,
+  `probe.observed_at` gives its receipt time. Even a blocked worker can
+  have an old inventory. Until the first inventory, you may see a last
+  contact from enrollment and `unknown` for every check. An individual
+  check stays unknown if the worker omitted it. Use `nodes probe` for a
+  live check, and read each result separately. A worker whose two remote
+  request slots are both in use reports `unreachable` for that probe.
 - `nodes remove NODE` requires all active reservations on the node to
   clear, so fetch or remove finished jobs first if you can. A node reached
   over SSH can be removed while a forced-loss fence is still pending. A
@@ -758,9 +759,10 @@ shows both commands. Opening Settings only checks the saved file. It does
 not contact the orchestrator, Tailscale or DNS.
 
 For each node, the Jobs view shows the age of the stored inventory (or
-"clock skew" if its time is in the future), any diagnostic and the
-Tailscale SSH notice, as `tracti jobs nodes` does. If a worker withholds
-a log, the view shows that reason in place of the missing text.
+"clock skew" if its time is more than 5 seconds ahead of this machine's
+clock), any diagnostic and the Tailscale SSH notice, as `tracti jobs
+nodes` does. If a worker withholds a log, the view shows that reason in
+place of the missing text.
 
 An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
 under `[client]` lets the client use ordinary DNS and skips the client's

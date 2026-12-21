@@ -665,10 +665,11 @@ impl Facts {
         }
     }
 
-    /// Stored later than `now`, even by a millisecond: the clocks disagree
-    /// and no age can be given.
+    /// Stored more than 5 seconds after `now`: the clocks disagree and no
+    /// age can be given. Less than that is ordinary drift and reads as
+    /// `0s ago`. The CLI's `inventory_age` uses the same limit.
     fn skewed(self, now: DateTime<Utc>) -> bool {
-        matches!(self, Facts::Stored(at) if (now - at).num_milliseconds() < 0)
+        matches!(self, Facts::Stored(at) if at - now > chrono::TimeDelta::seconds(5))
     }
 
     /// `3s ago`, `4m ago`, `clock skew`, `live`, or `–`.
@@ -1423,14 +1424,17 @@ mod tests {
     }
 
     #[test]
-    fn facts_say_their_age_and_a_time_in_the_future_is_clock_skew() {
+    fn facts_say_their_age_and_more_than_five_seconds_ahead_is_clock_skew() {
         let now = Utc::now();
         let ago = |ms| Facts::Stored(now - Duration::milliseconds(ms));
-        for ms in [-60_000, -1000, -999, -1] {
+        for ms in [-60_000, -6000, -5001] {
             assert_eq!(ago(ms).text(now), "clock skew", "{ms} ms");
             assert_eq!(ago(ms).tone(now), Tone::Warn);
         }
         for (ms, want) in [
+            (-5000, "0s ago"),
+            (-1000, "0s ago"),
+            (-1, "0s ago"),
             (0, "0s ago"),
             (999, "0s ago"),
             (3000, "3s ago"),

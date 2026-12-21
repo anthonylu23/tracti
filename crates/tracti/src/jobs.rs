@@ -678,25 +678,34 @@ fn show(detail: &JobDetail) {
 }
 
 fn inventory_age(elapsed: chrono::TimeDelta) -> String {
-    if elapsed.num_milliseconds() < 0 {
+    // Up to 5 seconds ahead is ordinary drift, as in the desktop app.
+    if elapsed < -chrono::TimeDelta::seconds(5) {
         "inventory (clock skew)".into()
     } else {
-        format!("inventory {}s ago", elapsed.num_seconds())
+        format!("inventory {}s ago", elapsed.num_seconds().max(0))
     }
 }
 
 #[test]
-fn inventory_age_detects_subsecond_clock_skew() {
-    for ms in [-1000, -999, -1] {
+fn inventory_age_allows_five_seconds_of_clock_skew() {
+    for ms in [-60_000, -6000, -5001] {
         assert_eq!(
             inventory_age(chrono::TimeDelta::milliseconds(ms)),
             "inventory (clock skew)"
         );
     }
-    for ms in [0, 1, 999, 1000] {
+    for (ms, seconds) in [
+        (-5000, 0),
+        (-1000, 0),
+        (-1, 0),
+        (0, 0),
+        (1, 0),
+        (999, 0),
+        (1000, 1),
+    ] {
         assert_eq!(
             inventory_age(chrono::TimeDelta::milliseconds(ms)),
-            format!("inventory {}s ago", ms / 1000)
+            format!("inventory {seconds}s ago")
         );
     }
 }

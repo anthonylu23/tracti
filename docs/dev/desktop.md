@@ -153,7 +153,8 @@ details. Nodes show reserved against capacity when `JobNode` reports
 both, else reserved figures summed from the active attempts; a fence
 pending is its own condition. `tracti_view::jobs::Facts` words the age of
 a node's stored facts (`NodeProbe.observed_at`): `3s ago`, or `clock
-skew` when the time is even a millisecond in the future. It has the
+skew` when the time is more than 5 seconds ahead of the local clock (up to
+that reads `0s ago`, as in the CLI's `inventory_age`). It has the
 Inventory column, or a line under the node when the window is too narrow
 for one. The probe's diagnostic (escaped) and the Tailscale SSH notice
 follow under the node's row. The board reloads every 5 s while the view
