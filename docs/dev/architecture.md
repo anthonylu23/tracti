@@ -77,14 +77,14 @@ desktop app, agents through the CLI).
 | Crate | Role |
 |---|---|
 | `tracti-model` | Shared types, `TractiApi` and `JobsApi`. Serde + JSON Schema. No I/O. |
-| `tracti-jobs` | [Compute jobs](jobs.md), a local queue and scheduler host, process transport, a fake worker and a Linux Docker worker. |
+| `tracti-jobs` | [Compute jobs](jobs.md), a local queue and scheduler host, local and SSH transports, a fake worker and a Linux Docker worker. |
 | `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
 | `tracti-release` | GitHub release lookup, version comparison and local package installation. |
-| `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
+| `tracti-client` | Blocking HTTP clients for `TractiApi` and `JobsApi`. |
 | `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
 | `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
@@ -97,9 +97,10 @@ on every number and label; it computes from API responses, never from the
 store.
 
 Compute jobs have their own `JobsApi` and unsynced `jobs.db`. On Linux, the
-CLI submits and manages local CPU jobs. An enabled scheduler runs in
-`tracti serve` or a foreground `jobs run --local` and contacts the local
-Docker worker through `jobs agent`. See [jobs.md](jobs.md) for the
+CLI submits and manages CPU jobs locally or over HTTP. An enabled
+scheduler runs in `tracti serve` or a foreground `jobs run --local` and
+contacts Docker workers through `jobs agent` locally or over dedicated
+SSH connections. See [jobs.md](jobs.md) for the
 contracts and recovery rules.
 
 ## Sync protocol
@@ -247,10 +248,13 @@ A machine's name is detected once and remembered in its database.
 `tracti serve` resolves every non-loopback caller with `tailscale whois`;
 only nodes owned by an allowed login (default: this node's owner) may call.
 Loopback callers are trusted unless relayed by a proxy (`X-Forwarded-For`,
-`Tailscale-User-Login`, …). The API is read-only except `PUT`/`DELETE
+`Tailscale-User-Login`, …). The usage API is read-only except `PUT`/`DELETE
 /v1/allocations`. Browser requests are refused (any `Origin`, a `Host` that
 is not an IP, `localhost` or the machine's own names, a non-JSON `PUT`), so
 a web page can neither read nor write it.
+
+The separate opt-in [jobs routes](jobs.md#job-http-api) have their
+own owner check and require a bearer credential on every request.
 
 ## API
 

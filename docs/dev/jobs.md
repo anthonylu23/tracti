@@ -1,35 +1,36 @@
 # Compute job contracts
 
-[Local CPU jobs](../jobs.md) use one Linux machine. The worker and
-scheduler are independently opt-in. There are no job HTTP routes, SSH
-transport, GPU launches or jobs UI. `tracti_model::jobs` owns the API
-types and reserved paths. `tracti schema` includes job, output, artifact
+[CPU jobs](../jobs.md) support local execution and an opt-in remote
+candidate on Linux. The worker and scheduler are independently opt-in.
+GPU launches and a jobs UI remain out of scope. `tracti_model::jobs`
+owns the API types and paths. `tracti schema` includes job, output, artifact
 and protocol types. Job interfaces use `JobsApi`, independently of
 `TractiApi`, usage sync and the usage engine.
 
 ## Local scheduler and transport
 
-The CLI opens `LocalJobs` for queue commands. Both sides parse the same
+Local queue commands open `LocalJobs`. Both sides parse the same
 strict `jobs.toml`. The `[orchestrator]` table supplies `OrchestratorSettings`
-plus host-only `enabled`, `tick_ms` and `retention_secs`. A queue needs an
-explicit controller id. `enabled` controls scheduling. Opening a client,
-reading and enqueueing never acquire the scheduling lock. A route with
-`ssh = "local"` and no command represents the local worker. Production
-rejects all other destinations and commands. The injectable worker map
-remains available for contract tests.
+plus `enabled`, `tick_ms`, `retention_secs` and `allow_unspecified_listen`.
+A queue needs an explicit controller id. `enabled` controls scheduling
+and HTTP publication. Opening a client, reading and enqueueing never
+acquire the scheduling lock. A route with `ssh = "local"` and no command
+represents the local worker. Production also accepts validated SSH
+destinations. Custom commands are refused.
+The injectable worker map remains available for contract tests.
 
 The controller uses `orchestrator/` under the private worker state root,
 alongside the worker journal. This keeps the database and snapshot store
 inside the worker's protected mount boundary. `jobs.db` and `snapshots/`
 are local only. Neither the CLI nor the agent opens the usage database
-for job commands. `--remote` is an error.
+for job commands.
 
-On Linux the CLI gives `serve_with_background` a startup callback.
+On Linux the CLI gives `serve_with_jobs` a startup callback.
 After the usage listeners bind, a companion thread loads the settings
 and opens the queue independently of HTTP startup. Missing, unreadable
 or invalid settings produce one diagnostic. Valid disabled settings
 create no queue. If the scheduler lock is held, log once and retry every
-500 ms until takeover or shutdown. No HTTP routes are added.
+500 ms until takeover or shutdown. Job requests use a separate handle.
 
 The owner ticks immediately, then every `tick_ms` (default two seconds)
 or on a local queue change. Clients send nonblocking empty Unix datagrams
@@ -75,6 +76,169 @@ Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
 the requested wait for Wait, 120 for Inspect, Collect, Logs and final
 artifact chunks, and 60 for other requests.
 
+## Job HTTP API
+
+On Linux the enabled companion publishes a separate router after the queue
+opens. Until publication every request follows the original usage router,
+including its responses to unknown paths. If any listener uses an
+unspecified address, including IPv4-mapped zero, publication fails unless
+`[orchestrator] allow_unspecified_listen = true`. Scheduling can still
+run. Any binding outside loopback and the tailnet exposes this interface
+on that network. HTTP has no transport encryption of its own. Use direct
+loopback or a trusted encrypted tailnet connection.
+
+All paths below are relative to `/v1/jobs`. The model owns the constants.
+Responses are the corresponding `JobsApi` results in JSON with the usual
+`ApiError` mapping. Unit returns JSON `null`. POST and PUT require
+`application/json`. The client sends `null` for actions without input.
+
+| Method | Suffix | Input | JobsApi |
+| --- | --- | --- | --- |
+| GET | empty | | `list` |
+| POST | empty | `SubmitJob` | `submit` |
+| POST | `/plan` | `SubmitJob` | `plan` |
+| POST | `/preflight` | `SubmitJob` | `preflight` |
+| PUT | `/artifact` | `ArtifactChunk` | `put_artifact` |
+| GET | `/{id}` | | `get` |
+| DELETE | `/{id}` | | `remove` |
+| POST | `/{id}/cancel` | | `cancel` |
+| POST | `/{id}/attempts/{number}/resolve-lost` | | `resolve_lost` |
+| POST | `/{id}/attempts/{number}/force-resolve-lost` | | `force_resolve_lost` |
+| GET | `/{id}/logs` | flat `LogQuery` | `logs` |
+| GET | `/{id}/attempts/{number}/outputs` | | `output_manifest` |
+| GET | `/{id}/attempts/{number}/output` | flat `OutputQuery` | `read_output` |
+| GET | `/nodes` | | `nodes` |
+| PUT | `/nodes/{name}` | matching `JobNodeInput` | `add_node` |
+| DELETE | `/nodes/{name}` | | `remove_node` |
+| POST | `/nodes/{name}/drain` | | `drain` |
+| POST | `/nodes/{name}/resume` | | `resume` |
+
+Authentication runs before body consumption. Up to 32 job calls can be
+in flight. Blocking tasks perform credential and identity lookups, decode
+the request, call the synchronous API and serialize its reply. Each body
+has a 10-second read timeout and a 1 MiB limit. The existing decoded
+64 KiB chunks feed the snapshot spool. No HTTP call needs a whole archive.
+
+### Who can use it
+
+Reject browser origins, unrecognized hosts and proxy markers, including
+forwarded and Tailscale user headers. Only direct loopback or the owner
+of the local tailnet node qualifies. Never consult usage `allow_logins`.
+For remote callers compare Tailscale status and WhoIs for the socket IP.
+Require agreement on the nonzero owner id, login, peer address and DNS
+name. Reject shared and tagged identities. Missing ownership evidence
+denies access. Cache successful reads for up to ten seconds. Every POST,
+PUT and DELETE checks ownership afresh. Replace the submission context's
+submitter and machine for plan, preflight and submit. Use the owner login
+and peer DNS label, or `loopback` and the server name. Quotas and
+idempotency use the submitter, so clients of one login share a namespace.
+
+Also require exactly one `Authorization: Bearer …` header on every call.
+A networked container can appear to be its worker's owner. Keep the token
+off workers and out of all job data. The orchestrator stores 256 random
+bits as 64 lowercase hex characters in `orchestrator/jobs.token`. Only
+`jobs token` prints it. `--rotate` replaces it atomically. Reopen on
+each request and compare the fixed size in constant time. The client
+reads `jobs.token` beside its `jobs.toml`. Both readers require a regular,
+singly linked file owned by the effective user with mode 0600, opened
+without following symlinks. Do not log or propagate authorization headers.
+The CLI checks job files and archives for the literal token before sending.
+The server checks decoded metadata and each decoded upload chunk. This
+cannot prevent a trusted client from deliberately encoding a credential
+or an operator from putting a credential in an allowed volume.
+
+Access failures share a generic 403. Reserve one of 16 attempts per
+canonical address per 60-second window before checking credentials and
+refund successful authentications. Keep at most 4096 address records.
+A caller sharing an address can temporarily exhaust that address's budget.
+
+### Client and recovery
+
+`--remote` overrides `[client] orchestrator`. Without either the CLI opens
+the local queue. `run --local` always stays local, as do worker, agent
+and credential commands. Human output names the selected orchestrator.
+Trust that destination with the credential. `JobsClient` disables proxies
+and redirects, marks the header sensitive and uses the usage client's
+two-second connect and ten-second total timeouts. No error falls back
+to a different queue.
+
+On an unavailable or interrupted reply retry once with identical bytes
+for submit, preflight, job detail and chunk or manifest transfers. The
+same submit key reaches the queue, even if the first reply was lost after
+commit. Advance offsets only on confirmation. The CLI checks lengths,
+offsets and available hashes before publishing downloads. Resume is
+within the invocation. A fresh invocation starts transfers at zero.
+Use an explicit key when retrying a submission across invocations.
+
+## SSH worker transport
+
+`jobs key` uses `ssh-keygen` (or `TRACTI_SSH_KEYGEN`) once for the
+dedicated `orchestrator/jobs_ed25519` pair. Only the public line is
+printed. `jobs worker authorize` validates one Ed25519 public key, discards
+the comment and prints a `restrict,command=` entry for the worker's
+absolute executable and `jobs agent --forced`. Optional `--config` and
+`--state` paths must be absolute. Refuse controls, quotes and backslashes
+that could interfere with the two levels of quoting. Installation and
+host key verification belong to the owner. See [setup](../jobs.md#more-than-one-machine).
+
+Forced mode re-execs the Linux binary with an empty environment before
+logging and worker path discovery. Ignore `SSH_ORIGINAL_COMMAND`, inherited
+`HOME`, `PATH`, XDG and Tracti overrides. Use the effective uid and
+`/usr/bin/getent` for the account home. Defaults are
+`~/.config/tracti/jobs.toml` and `~/.local/share/tracti/worker`. Docker is
+`/usr/bin/docker` with a fixed program search path. Synthetic integration tests
+pin the CLI executable and require a test-only `fixture_docker` policy
+and a worker-state fixture executable.
+A normal build rejects the policy. A missing fixture stops the test agent.
+The worker owner must secure the account, shell startup, binaries, state
+and policy. The forced command cannot secure a compromised login shell.
+
+Revalidate the enrolled `USER@HOST` (at most 320 bytes, restricted ASCII,
+no leading dash) before spawning system `ssh` or `TRACTI_SSH`. No job field
+enters argv. Ignore SSH configuration, require strict known host checks
+and the dedicated private identity, disable the agent, forwarding and
+PTY, use public-key batch mode, a five-second connect timeout and
+keepalives. Send protocol v1 on pipes. Reap failed children and terminate
+their process groups. Only a proven failure before writing can be
+`NotSent`. After one byte even a host key error, disconnect or invalid
+reply leaves a launch uncertain. Hold its reservation until matching
+inspection evidence or explicit resolution. An SSH exit code cannot
+establish `Unreachable` for forced loss.
+
+Probe nodes with Hello. `JobNode.probe` reports reachability, protocol,
+enabled and enrollment state, Docker and NVIDIA runtime registration.
+Unknown facts remain absent or unknown. A foreign Hello supplies only
+the protocol number for diagnostics. Never use foreign inventory or
+launch evidence. Registration cannot qualify GPU execution.
+
+A handle backs off failed destinations exponentially from one to 30
+seconds. Hello can still probe. Keep at most one outstanding scheduler
+inspection per SSH node. A ready inventory permits progress while other
+nodes remain pending. Consume each sample once with its event boundary,
+worker, route and removal generation. Ignore pending nodes for placement.
+After the reservation transaction, deliver in order per worker with
+different workers proceeding concurrently. A stalled exchange can still
+cost its deadline during staging, maintenance or while joining deliveries.
+
+Only `PutArtifact`, `ReadOutput` and `Logs` share a serial session per
+handle and destination. Retire it at 256 requests or 15 seconds idle.
+Keep the per-frame deadline, size and request id checks. Retry a broken
+session once at the same offset. All other operations use one exchange
+per child, including Launch, Stop, Fence and Collect. Locked agents can
+read ahead up to 8 MiB of sequential logs for jobs without secrets.
+Secret-bearing logs keep the individual screening path.
+
+### Qualification boundary
+
+Hermetic tests use ephemeral loopback HTTP, injected identities, a
+fault-injecting SSH substitute, the real forced agent and fake Docker.
+They exercise authorization, interrupted replies, chunk replay, worker
+failures and queue recovery. The opt-in BusyBox path uses local Docker
+with the same loopback and SSH substitute. This does not qualify live
+tailnet identities, SSH servers, remote host keys, large-transfer
+throughput, GPU execution or deployment. Keep the feature disabled
+pending independent adversarial review.
+
 ## Inputs and identity
 
 `tracti_jobs::parse_yaml` deserializes one strict `JobSpec`. Unknown fields
@@ -118,7 +282,7 @@ An omitted idempotency key gets 128 random bits per invocation.
 
 `SubmitJob` includes submitter, machine, project, tags, session, Rex pane,
 an idempotency key and the optional artifact. The in-process caller supplies
-identity. A future authenticated service must bind it. Resolution inherits
+identity. HTTP binds it to the authenticated caller. Resolution inherits
 the context project when absent, merges tags and fills shared memory.
 For the v1 digest, sort and deduplicate tags, nodes and includes, sort
 secret names and sort volumes by target. Keep argv order and use the sorted
@@ -310,16 +474,16 @@ Both operations below require the exact current uncertain attempt, even
 when its job is cancel requested. Check it before the worker exchange and
 again inside the commit. The commit releases the reservation and records
 the terminal decision on the job, attempt and event history. Neither
-operation retries the job. The in-process caller is trusted. A future
-service must enforce ownership.
+operation retries the job. The in-process caller is trusted. HTTP
+requires fresh owner authentication and the token for both operations.
 
-- `JobsApi::resolve_lost(AttemptId)` reserves
+- `JobsApi::resolve_lost(AttemptId)` uses
   `POST /v1/jobs/{id}/attempts/{number}/resolve-lost`. Ask the worker to
   stop the matching container and fence all later launches of this attempt.
   A matching `Fenced` reply must confirm absence or a stopped container
   before committing `manually_lost`. A lost, invalid or refused reply
   leaves the reservation in place.
-- `JobsApi::force_resolve_lost(AttemptId)` reserves
+- `JobsApi::force_resolve_lost(AttemptId)` uses
   `POST /v1/jobs/{id}/attempts/{number}/force-resolve-lost`. It probes the
   worker with Hello during this call. Only a transport result of
   `Unreachable` permits `forced_lost`. Any response, a lost reply,
@@ -504,7 +668,7 @@ also refer to the original bytes.
   Both use `OutputPath`, which rejects absolute paths, empty or
   dot components (`.` or `..`), backslashes and NUL at construction and
   decoding.
-  A bulk transport may replace chunk reads later.
+  SSH reuses the connection for successive chunks.
 - Collect acknowledges a retained exited container after the caller has
   durably recorded its outcome. Matching completed collection replays
   return `collected`. Wait and Logs on missing or already collected
@@ -519,8 +683,9 @@ during launch, missing evidence and delayed delivery.
 
 ### Entry points and settings
 
-Job commands bypass the usage engine entirely. Global CLI options
-cannot redirect the agent. Set the environment locally in a trusted process.
+Job commands bypass the usage engine entirely. The following environment
+settings apply to the ordinary local agent. Forced mode uses the fixed
+[SSH worker rules](#ssh-worker-transport).
 Each request rereads `jobs.toml` under the worker lock. `TRACTI_JOBS_CONFIG`
 overrides its path. Otherwise use the directory of `TRACTI_CONFIG`, falling
 back to `$XDG_CONFIG_HOME/tracti` or `~/.config/tracti`. No worker settings
@@ -555,8 +720,8 @@ rest or acting on a prefix. A frame that cannot be decoded receives
 delivered launch uncertain. Only fixed diagnostics reach the log filter
 on stderr. Worker and controller checks precede Docker access. Controller
 identity fences an already trusted connection. It provides no transport
-authentication. Keep the agent local until the remote trust boundary is
-implemented and reviewed.
+authentication. Require the restricted SSH key for remote access. Keep
+remote execution disabled pending adversarial review.
 
 ### State and recovery
 

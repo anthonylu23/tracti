@@ -103,7 +103,7 @@ User guides:
 
 - [Install](docs/install.md): building from source, the desktop app, upgrading
 - [Usage](docs/usage.md): the CLI, node ids, plans, forecasts, allocations, tags
-- [Local CPU jobs](docs/jobs.md) with Docker on Linux
+- [CPU jobs](docs/jobs.md) with Docker on Linux, including a remote candidate pending review
 - [Terminal UI](docs/tui.md): views, keys, editing allocations
 - [Desktop app](docs/desktop.md): running it, settings, keys
 - [Several machines](docs/multi-machine.md): peers over SSH, `tracti serve`

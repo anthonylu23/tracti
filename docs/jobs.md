@@ -1,8 +1,9 @@
-# Local CPU jobs on Linux
+# CPU jobs on Linux
 
-Run commands in Docker on **one Linux machine**. Both the worker and
-scheduler are opt-in. There are no HTTP job routes, SSH nodes or GPU
-launches yet. Use the local CLI as the same Unix user for all steps.
+Run commands in Docker under a local worker policy. Start on one
+machine with the same Unix user for all steps. The scheduler and worker
+are independently opt-in. GPU launches are unavailable. See
+[More than one machine](#more-than-one-machine) for the remote candidate.
 
 ## Set up
 
@@ -59,9 +60,12 @@ its enrolled controller.
 For unattended dispatch, start or restart `tracti serve` with your usual
 usage settings. For a loopback-only usage server you can run
 `tracti serve --listen 127.0.0.1:7878`. It still runs the usage service.
-The scheduler starts alongside it when enabled. A missing, unreadable or
-invalid jobs configuration produces one jobs diagnostic. Usage stays
-available. If a foreground run owns the queue, the server keeps trying
+Enabling the scheduler also publishes job routes on eligible listeners.
+Without a token file they deny access. See the [network and credential
+requirements](#more-than-one-machine) before creating one.
+A missing, unreadable or invalid jobs configuration produces one jobs
+diagnostic. Usage stays available. If a foreground run owns the queue,
+the server keeps trying
 to take over after the owner exits. Local queue commands work
 without the service. Jobs stay queued until a scheduler runs. A foreground
 `run --local` can drive the queue itself.
@@ -194,7 +198,8 @@ a forced stop. Without positive evidence, `show` reports `OOM unknown`.
 In JSON, `oom_evidence` is `inspect`, `event` or `unknown`. The legacy
 `oom` boolean is true for a confirmed OOM. False is inconclusive.
 
-All commands except the protocol endpoint support `--json`. The CLI
+All commands except the protocol endpoint support `--json`. The token,
+public key and authorization line print as JSON strings. The CLI
 prints the API response. `logs` emits one compact JSON object per chunk
 with base64 bytes. `run --json` streams logs on stderr and prints the
 final job detail on stdout. Successful removals print JSON `null`.
@@ -250,7 +255,123 @@ disk quota. The fence journal persists.
   authorize this override. Both variants ask for confirmation unless
   given `--yes`.
 
-Prefix each command above with `tracti jobs`. Remote commands are unavailable.
+Prefix each command above with `tracti jobs`.
+
+## More than one machine
+
+**Keep remote execution disabled pending adversarial review.** These
+setup instructions describe the candidate for Linux CPU jobs. The
+orchestrator owns the queue. A client packages files locally and talks
+to the orchestrator over HTTP. The orchestrator alone connects to workers
+over SSH. None of these roles needs a usage sync peer.
+
+### Orchestrator
+
+Use the `[orchestrator]` settings above on one machine. Only enable
+`[worker]` there if you want to run containers there too. Protect the
+state directory and keep it out of your source repositories. Install
+the same build of Tracti on all three machines.
+
+Generate the HTTP credential and the separate worker SSH key on the
+orchestrator. Run the first command privately. Its output grants access
+to job submission, logs, outputs and worker administration when combined
+with an admitted network identity.
+
+```sh
+tracti jobs token
+tracti jobs key
+```
+
+Both commands reuse the existing files in private orchestrator state.
+The key command prints only the public SSH key. Keep the private key on
+the orchestrator. Share the token **only with trusted submitting clients**.
+Keep it out of job files, mounted data, snapshots, worker secret stores,
+shell arguments and logs. Use `tracti jobs token --rotate` to replace it.
+Update each trusted client's file. The next request uses the new token.
+
+After review, run `tracti serve` on the orchestrator. Use the default
+tailnet and loopback addresses. Binding beyond these networks exposes
+the routes on that network too. HTTP itself is unencrypted. Connect
+directly over the tailnet or loopback, never through a proxy. A wildcard
+listen address (`0.0.0.0` or `::`) disables job routes on **all**
+listeners unless `[orchestrator] allow_unspecified_listen = true`.
+Usage and scheduling continue independently.
+
+Job routes require the token even on direct loopback. Otherwise the
+calling tailnet device must belong to the same login as the orchestrator.
+Shared and tagged devices are refused. Usage `--allow-login` and
+`allow_logins` grant no job rights. Networked containers may reach the
+port under the host's identity. Protect the second credential accordingly.
+
+### Worker
+
+Set up the worker policy above on the Docker machine. The forced agent
+uses `~/.config/tracti/jobs.toml` and `~/.local/share/tracti/worker`
+under the account's home directory. It uses `/usr/bin/docker`.
+Run this on the worker with the single public line from `jobs key`
+in place of the example.
+
+```sh
+tracti jobs worker authorize 'ssh-ed25519 AAAA… tracti-jobs'
+```
+
+If you keep policy or state elsewhere, supply absolute paths with
+`--config` and `--state` on that command. Inspect the one line it
+prints. It starts with `restrict,command=` and pins this installation's
+absolute path to `jobs agent --forced`. The worker owner adds that line
+to the intended account's `~/.ssh/authorized_keys` after review. Tracti
+never edits it. Keep the executable, login shell startup files and
+directories under trusted control. Use an OpenSSH server that enforces
+the forced command and key restrictions. Keep this key separate from
+sync and interactive access.
+
+### Enrollment and submission
+
+First verify the worker's SSH host key independently and pin it in
+the orchestrator account's known hosts. Use a real hostname or address.
+Jobs ignore SSH configuration aliases, forwarding and agent identities.
+From the orchestrator, enroll and probe the worker.
+
+```sh
+tracti jobs nodes add build --ssh user@worker.example.ts.net
+tracti jobs nodes
+```
+
+Check reachability, enrollment, protocol, worker policy and Docker.
+NVIDIA runtime registration is diagnostic only. An incompatible
+protocol cannot run jobs. On a lost launch reply, the queue holds the
+reservation and pauses placements on that node. Wait for inspection
+to confirm the original container before considering manual resolution.
+An SSH error alone cannot authorize forced loss.
+
+On the client, put the token's one line in `jobs.token` beside
+`jobs.toml`. Transfer it privately into a file owned by you with
+mode 0600. Links and broader permissions are refused. Set the
+orchestrator in that client's `jobs.toml`.
+
+```toml
+[client]
+orchestrator = "http://queue.example.ts.net:7878"
+```
+
+```sh
+tracti jobs plan -f job.yaml --node build
+tracti jobs submit -f job.yaml --node build --idempotency-key example-001
+tracti jobs list
+```
+
+`--remote URL` on a jobs command overrides that setting and sends the
+token to the specified server. Verify the destination first. Without
+either setting the CLI opens the local queue. Human output names the
+orchestrator on stderr. Foreground `run --local`, worker, agent, token
+and key commands always use local state.
+
+An interrupted submission retries with the same key. After a persistent
+failure use the same explicit key and unchanged inputs to retry by hand.
+Chunk transfers retry the current offset in the same invocation. A new
+fetch starts over and still verifies sizes and available digests. Reads
+of running jobs can change while downloading. Use stable completed
+outputs for reproducible results.
 
 ## Locations
 
