@@ -12,14 +12,23 @@ use std::{
 };
 use tracti_model::jobs::*;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Journal {
     pub worker_id: String,
     pub controller: Option<String>,
     pub attempts: BTreeMap<String, Record>,
+    // Retire the container without erasing the protection of files it left behind.
+    #[serde(default)]
+    retired: BTreeMap<String, Protection>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Protection {
+    pub secrets: Vec<SecretName>,
+    pub store: Option<super::files::StoreVersion>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Record {
     Fenced {
         accepted: Option<String>,
@@ -27,9 +36,11 @@ pub(super) enum Record {
     Accepted {
         digest: String,
         reservation: Reservation,
-        secrets: Vec<SecretName>,
-        store: Option<super::files::StoreVersion>,
+        #[serde(flatten)]
+        protection: Protection,
         stopped: bool,
+        #[serde(default)]
+        stopping: bool,
     },
     Collecting {
         digest: String,
@@ -84,6 +95,7 @@ impl Journal {
                     worker_id: format!("{:032x}", u128::from_be_bytes(bytes)),
                     controller: None,
                     attempts: BTreeMap::new(),
+                    retired: BTreeMap::new(),
                 };
                 state.save(root)?;
                 state
@@ -91,6 +103,29 @@ impl Journal {
             Err(e) => return Err(e.into()),
         };
         Ok((lock, state))
+    }
+
+    pub fn replace(&mut self, attempt: AttemptId, record: Record) {
+        let name = attempt.container_name();
+        if let Some(Record::Accepted { protection, .. }) =
+            self.attempts.insert(name.clone(), record)
+            && !protection.secrets.is_empty()
+        {
+            self.retired.insert(name, protection);
+        }
+    }
+
+    pub fn writers(&self, job: JobId) -> impl Iterator<Item = &Protection> {
+        let prefix = format!("tracti-{}-a", job.0);
+        self.attempts
+            .iter()
+            .filter_map(|(key, record)| match record {
+                Record::Accepted { protection, .. } => Some((key, protection)),
+                _ => None,
+            })
+            .chain(&self.retired)
+            .filter(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, protection)| protection)
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {

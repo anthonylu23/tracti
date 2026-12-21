@@ -14,10 +14,10 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use cli::Cli;
-use journal::{Journal, Record};
+use journal::{Journal, Protection, Record};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File},
     io::ErrorKind,
@@ -204,9 +204,7 @@ impl Session<'_> {
     }
 
     fn record(&mut self, attempt: AttemptId, record: Record) -> Result<()> {
-        self.journal
-            .attempts
-            .insert(attempt.container_name(), record);
+        self.journal.replace(attempt, record);
         self.journal.save(&self.root)
     }
 
@@ -270,13 +268,24 @@ impl Session<'_> {
                 let Some(owned) = self.cli().find(attempt)? else {
                     return Ok(AgentReply::NotFound);
                 };
-                let Some(Record::Accepted { secrets, store, .. }) =
-                    self.journal.attempts.get(&attempt.container_name())
-                else {
+                if !matches!(
+                    self.journal.attempts.get(&attempt.container_name()),
+                    Some(Record::Accepted { .. })
+                ) {
                     return Ok(AgentReply::NotFound);
-                };
-                let (secrets, version) = files::secrets(&self.root, secrets)?;
-                if version != *store {
+                }
+                let names: BTreeSet<_> = self
+                    .journal
+                    .writers(attempt.job)
+                    .flat_map(|w| w.secrets.iter().cloned())
+                    .collect();
+                let (secrets, version) =
+                    files::secrets(&self.root, &names.into_iter().collect::<Vec<_>>())?;
+                if self
+                    .journal
+                    .writers(attempt.job)
+                    .any(|w| !w.secrets.is_empty() && w.store != version)
+                {
                     return Ok(AgentReply::Refused(PendingReason::Policy));
                 }
                 match command {
@@ -352,6 +361,32 @@ impl Session<'_> {
             return Ok(AgentReply::Refused(PendingReason::ArtifactMissing));
         }
         let all = self.cli().inventory()?;
+        for owned in all.values() {
+            let c = &owned.container;
+            if c.exit.is_some()
+                && let Some(Record::Accepted { stopped, .. }) =
+                    self.journal.attempts.get_mut(&c.name)
+            {
+                *stopped = true;
+            }
+        }
+        let prefix = format!("tracti-{}-a", attempt.job.0);
+        if self.journal.attempts.iter().any(|(key, r)| {
+            key.starts_with(&prefix)
+                && (r.digest().is_some_and(|d| d != resolved.digest)
+                    || matches!(
+                        r,
+                        Record::Accepted { stopped: false, .. }
+                            | Record::Accepted { stopping: true, .. }
+                            | Record::Collecting { .. }
+                            | Record::CleanupFailed { .. }
+                    ))
+        }) || all
+            .values()
+            .any(|o| o.container.attempt.job == attempt.job && o.container.exit.is_none())
+        {
+            return Ok(CONFLICT);
+        }
         let status = self.status();
         let held = self.held(&all);
         if let Err(reason) = validate_reservation(
@@ -371,9 +406,12 @@ impl Session<'_> {
             Record::Accepted {
                 digest: resolved.digest.clone(),
                 reservation: launch.reservation,
-                secrets: spec.secrets.clone(),
-                store: create.store,
+                protection: Protection {
+                    secrets: spec.secrets.clone(),
+                    store: create.store,
+                },
                 stopped: false,
+                stopping: false,
             },
         )?;
         let container = self.cli().create_start(create, attempt)?;

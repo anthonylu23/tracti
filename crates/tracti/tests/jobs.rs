@@ -1029,3 +1029,85 @@ fn failed_cleanup_is_distinct_and_can_be_retried() {
     fs::remove_file(a.path("state/outputs/1")).unwrap();
     assert_eq!(a.call(collect(&l)), AgentReply::Collected);
 }
+
+fn store(a: &Agent, data: &str) {
+    a.write("state/secrets.toml", data);
+    fs::set_permissions(
+        a.path("state/secrets.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
+fn read(l: &Launch, path: &str, offset: u64, limit: u32) -> AgentCommand {
+    AgentCommand::ReadOutput {
+        attempt: l.attempt,
+        path: OutputPath::try_from(path.to_string()).unwrap(),
+        offset,
+        limit,
+    }
+}
+
+#[test]
+fn shared_tree_requires_all_writer_store_versions_even_after_collection() {
+    let a = Agent::enrolled();
+    a.write("fault", "exit:0");
+    store(&a, "HF_TOKEN='private-test-value'");
+    let one = job(1, "secrets: [HF_TOKEN]");
+    run_job(&a, &one);
+    a.write("state/outputs/1/result", "private-test-value");
+    fs::rename(a.path("state/secrets.toml"), a.path("old")).unwrap();
+    store(&a, "HF_TOKEN='private-test-value'");
+    let two = job(2, "secrets: [HF_TOKEN]");
+    run_job(&a, &two);
+    assert_eq!(a.call(collect(&one)), AgentReply::Collected);
+    for cmd in [
+        read(&two, "result", 0, 1),
+        AgentCommand::OutputManifest {
+            attempt: two.attempt,
+        },
+        AgentCommand::Logs {
+            attempt: two.attempt,
+            offset: 0,
+            limit: 1,
+        },
+    ] {
+        assert_eq!(a.call(cmd), AgentReply::Refused(PendingReason::Policy));
+    }
+}
+
+#[test]
+fn older_writer_names_still_screen_a_shared_tree() {
+    let a = Agent::enrolled();
+    a.write("fault", "exit:0");
+    store(&a, "FIRST='value-one'\nSECOND='value-two'");
+    let one = job(1, "secrets: [FIRST]");
+    let two = job(2, "secrets: [FIRST]");
+    run_job(&a, &one);
+    run_job(&a, &two);
+    // Simulate retained state from a worker that admitted disjoint name sets.
+    let path = a.path("state/journal.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["attempts"][two.attempt.container_name()]["Accepted"]["secrets"] =
+        serde_json::json!(["SECOND"]);
+    fs::write(path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert_eq!(a.call(collect(&one)), AgentReply::Collected);
+    for value in ["value-one", "value-two"] {
+        a.write("state/outputs/1/result", value);
+        a.write(&format!("{:056x}00000002.log", 1), value);
+        for cmd in [
+            read(&two, "result", 3, 1),
+            AgentCommand::Logs {
+                attempt: two.attempt,
+                offset: 3,
+                limit: 1,
+            },
+        ] {
+            assert!(matches!(a.call(cmd), AgentReply::Refused(_)));
+        }
+    }
+    a.write("state/outputs/1/result", "safe");
+    assert!(
+        matches!(a.call(read(&two,"result",0,4)), AgentReply::OutputChunk(c) if c.bytes == b"safe")
+    );
+}

@@ -451,3 +451,112 @@ fn hello_reports_a_stable_distinct_worker_identity() {
     assert_eq!(id(&w), first);
     assert_ne!(id(&worker()), first);
 }
+
+#[test]
+fn shared_outputs_require_identical_non_overlapping_attempts() {
+    use AgentCommand::*;
+    let w = worker();
+    let call = |c| exchange(&w, c);
+    assert_eq!(call(Enroll), AgentReply::Enrolled);
+    let first = AttemptId {
+        job: JobId(22),
+        number: 1,
+    };
+    let resolved = resolve(&request("outputs")).unwrap();
+    let run = |number, resolved| {
+        call(Launch(Box::new(tracti_model::jobs::Launch {
+            attempt: AttemptId { number, ..first },
+            resolved,
+            reservation: Reservation {
+                cpus: 1,
+                memory: 4 << 30,
+                devices: vec![],
+            },
+        })))
+    };
+    assert!(matches!(
+        run(1, resolved.clone()),
+        AgentReply::Launched { .. }
+    ));
+    assert_eq!(
+        run(2, resolved.clone()),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    w.set_output(first, "saved", b"abc".to_vec());
+    w.finish(first, 0);
+    let mut changed = request("other");
+    changed.spec.command.push("changed".into());
+    assert_eq!(
+        run(3, resolve(&changed).unwrap()),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert!(matches!(
+        run(4, resolved.clone()),
+        AgentReply::Launched { .. }
+    ));
+    assert_eq!(
+        call(Collect {
+            attempt: first,
+            digest: resolved.digest.clone()
+        }),
+        AgentReply::Collected
+    );
+    let fourth = AttemptId { number: 4, ..first };
+    let read = ReadOutput {
+        attempt: fourth,
+        path: OutputPath::try_from("saved".to_string()).unwrap(),
+        offset: 0,
+        limit: 3,
+    };
+    assert!(matches!(call(read),AgentReply::OutputChunk(c) if c.bytes==b"abc"));
+    w.vanish(fourth);
+    assert_eq!(
+        run(5, resolved.clone()),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert!(matches!(
+        call(Fence {
+            attempt: fourth,
+            digest: resolved.digest.clone(),
+            grace_period: 1
+        }),
+        AgentReply::Fenced { .. }
+    ));
+    assert!(matches!(run(6, resolved), AgentReply::Launched { .. }));
+}
+
+#[test]
+fn missing_unconfirmed_create_still_excludes_another_writer() {
+    let w = worker();
+    assert_eq!(exchange(&w, AgentCommand::Enroll), AgentReply::Enrolled);
+    let attempt = AttemptId {
+        job: JobId(77),
+        number: 1,
+    };
+    let launch = |number| {
+        AgentCommand::Launch(Box::new(Launch {
+            attempt: AttemptId { number, ..attempt },
+            resolved: resolve(&request("exclusive")).unwrap(),
+            reservation: Reservation {
+                cpus: 1,
+                memory: 4 << 30,
+                devices: vec![],
+            },
+        }))
+    };
+    w.next_launch(LaunchFault::LoseAfterCreate);
+    let result = w.call(AgentRequest {
+        protocol: JOBS_AGENT_PROTOCOL,
+        request_id: 1,
+        worker_id: Some(w.worker_id()),
+        controller_id: "owner".into(),
+        command: launch(1),
+    });
+    assert_eq!(result, Err(TransportError::Lost));
+    w.vanish(attempt);
+    assert_eq!(
+        exchange(&w, launch(2)),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert_eq!(w.starts(), 0);
+}

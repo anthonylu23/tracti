@@ -57,9 +57,11 @@ struct Local {
     // Survives disappearance/collection of a container. Never recreate an
     // accepted attempt. Stop also fences launches that have not arrived yet.
     accepted: BTreeMap<AttemptId, String>,
+    starts: usize,
+    resolved: BTreeSet<AttemptId>,
     fenced: BTreeSet<AttemptId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
-    outputs: BTreeMap<AttemptId, BTreeMap<OutputPath, Vec<u8>>>,
+    outputs: BTreeMap<JobId, BTreeMap<OutputPath, Vec<u8>>>,
     artifacts: BTreeSet<String>,
     uploads: BTreeMap<String, Vec<u8>>,
     lose_stop: bool,
@@ -95,6 +97,8 @@ impl FakeWorker {
                 delayed: VecDeque::new(),
                 containers: BTreeMap::new(),
                 accepted: BTreeMap::new(),
+                starts: 0,
+                resolved: BTreeSet::new(),
                 fenced: BTreeSet::new(),
                 logs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
@@ -146,9 +150,9 @@ impl FakeWorker {
     }
 
     pub fn finish(&self, id: AttemptId, code: i32) {
-        self.state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        state.resolved.insert(id);
+        state
             .containers
             .get_mut(&id)
             .unwrap()
@@ -174,13 +178,13 @@ impl FakeWorker {
             .lock()
             .unwrap()
             .outputs
-            .entry(id)
+            .entry(id.job)
             .or_default()
             .insert(path, data);
     }
 
     pub fn starts(&self) -> usize {
-        self.state.lock().unwrap().accepted.len()
+        self.state.lock().unwrap().starts
     }
 }
 
@@ -277,6 +281,7 @@ impl Local {
                         oom: false,
                         finished_at: now,
                     });
+                    self.resolved.insert(container.attempt);
                     self.containers.insert(container.attempt, container.clone());
                 }
                 reply
@@ -319,7 +324,7 @@ impl Local {
                     return Ok(AgentReply::NotFound);
                 }
                 let mut list = crate::manifest::Listing::new(attempt);
-                for (path, data) in self.outputs.get(&attempt).into_iter().flatten() {
+                for (path, data) in self.outputs.get(&attempt.job).into_iter().flatten() {
                     if !list.visit()
                         || !list
                             .add(path.clone(), data.len() as u64, || Ok(sha256(data)))
@@ -341,7 +346,7 @@ impl Local {
                 }
                 let Some(data) = self
                     .outputs
-                    .get(&attempt)
+                    .get(&attempt.job)
                     .and_then(|files| files.get(&path))
                 else {
                     return Ok(AgentReply::NotFound);
@@ -392,7 +397,10 @@ impl Local {
                 }
                 self.containers.remove(&attempt);
                 self.logs.remove(&attempt);
-                self.outputs.remove(&attempt);
+                self.resolved.insert(attempt);
+                if !self.containers.keys().any(|id| id.job == attempt.job) {
+                    self.outputs.remove(&attempt.job);
+                }
                 AgentReply::Collected
             }
             _ => AgentReply::Invalid,
@@ -409,6 +417,7 @@ impl Local {
         let exit = match self.containers.get_mut(&attempt) {
             Some(c) if c.digest == digest && c.started_at.is_none() => {
                 self.containers.remove(&attempt);
+                self.accepted.remove(&attempt);
                 None
             }
             Some(c) if c.digest == digest => {
@@ -429,6 +438,7 @@ impl Local {
             }
             _ => return Ok(AgentReply::Refused(PendingReason::InventoryConflict)),
         };
+        self.resolved.insert(attempt);
         self.fenced.insert(attempt);
         if std::mem::take(&mut self.lose_stop) {
             return Err(TransportError::Lost);
@@ -461,6 +471,11 @@ impl Local {
             };
         }
         if self.accepted.contains_key(&attempt) || !self.fenced.insert(attempt) {
+            return AgentReply::Refused(PendingReason::InventoryConflict);
+        }
+        if self.accepted.iter().any(|(id, digest)| {
+            id.job == attempt.job && (digest != &resolved.digest || !self.resolved.contains(id))
+        }) {
             return AgentReply::Refused(PendingReason::InventoryConflict);
         }
         if !self.caps.enabled {
@@ -503,8 +518,9 @@ impl Local {
             started_at,
             exit: None,
         };
+        self.accepted.insert(attempt, container.digest.clone());
         if started_at.is_some() {
-            self.accepted.insert(attempt, container.digest.clone());
+            self.starts += 1;
         }
         self.containers.insert(attempt, container.clone());
         AgentReply::Launched {
