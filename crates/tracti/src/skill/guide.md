@@ -31,7 +31,7 @@ installed `tracti` version.
 
 Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
 queue instead of ad hoc SSH and tmux. If it fails, report the error.
-Keep remote execution disabled pending review. Never put secrets in a job file.
+Never put secrets in a job file.
 
 Run `tracti jobs plan -f job.yaml --json` first. Check the inputs, resources
 and eligible nodes. Then use `tracti jobs submit -f job.yaml --json` and the
