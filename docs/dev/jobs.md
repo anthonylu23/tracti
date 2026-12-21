@@ -248,8 +248,9 @@ a trailing dot in the Host header. The usage server's startup tailnet
 label does not enter the jobs list. While the name is unknown, the
 credential thread retries at least 30 seconds after the previous lookup
 finishes. It keeps refreshing the token while polling status. Shutdown
-closes lookup admission and kills active lookup process groups. On Linux and macOS,
-even a normal exit triggers group cleanup before reaping the leader.
+closes lookup admission and kills active lookup process groups. On Linux
+and macOS, even a normal exit triggers group cleanup before reaping the
+leader.
 Keep the first full name in memory until restart. Match both that name
 and its first label, including when learned on a retry. Host checks
 never perform a lookup. Ignore case and allow an optional decimal port.
@@ -315,10 +316,11 @@ require a singly linked regular file owned by the effective user with mode
 0600 and open without following symlinks. Require exactly 0700 on the
 private state, orchestrator and TLS directories. Set 0600 on the open
 staged token file before writing. Sync it before any TLS exchange. Sync
-the parent after publishing TLS, then rename the staged bearer and sync
-the parent again. On failure before bearer publication, unlink only that
-staging name. Report any completed change and how to recover, including
-uncertain durability on a directory sync error. A plain token retry syncs
+the parent after publishing TLS and before removing the previous pair.
+Then rename the staged bearer and sync the parent again. On failure
+before bearer publication, unlink only that staging name. Report any
+completed change and how to recover, including uncertain durability on
+a directory sync error. A plain token retry syncs
 the parent even if both files already exist.
 
 The CLI checks job files and archives before upload. The server checks
@@ -530,8 +532,8 @@ and authentication. Distinguish an unusable agent or incompatible reply.
 Return only a fixed explanation in the enrollment error or the optional
 `probe.diagnostic`. Unknown failures can still report unreachable.
 These messages cannot authorize forced loss.
-We trust workers because a worker can exit 255 after authentication and
-mislead the classifier, although no diagnostic advises accepting a key.
+A trusted worker can still exit 255 after authentication and mislead
+the classifier, though no diagnostic advises accepting a key.
 
 After Hello or a failed enrollment exchange, allow one second in total
 for destination resolution and local Tailscale status. Classify the
@@ -599,8 +601,9 @@ SSH deadline expiry, classified loss evidence and queue recovery. The
 opt-in BusyBox path uses local Docker with the same loopback and SSH
 substitute. The earlier real-machine run used Tailscale SSH and the
 previous transport. The independently reviewed TLS listener has yet to
-run on a real second machine. OpenSSH forced-command confinement, shared or tagged devices,
-an off-network worker and GPU execution remain untested on real machines.
+run on a real second machine. OpenSSH forced-command confinement,
+shared or tagged devices, an off-network worker and GPU execution
+remain untested on real machines.
 
 ## Inputs and identity
 
@@ -1451,16 +1454,16 @@ detection. Literal matches fail closed when they overlap the requested
 bytes, even across chunk boundaries. Adjacent matches entirely outside
 the requested range leave it readable. Withhold only the overlapping
 chunk and keep other chunks of the same file readable. Screening guards
-against accidental disclosure in logs and outputs. A bearer holder can
-narrow requests to learn where a match sits and can read the file size
-and SHA-256 hash in the manifest, subject to the usual hashing limits.
+against accidental disclosure in logs and outputs. It offers no defense
+against a bearer holder, who can narrow requests to learn where a match
+sits and read the file size and SHA-256 hash in the manifest, subject
+to the usual hashing limits.
 A literal match in a path withholds the manifest itself.
 
 For a literal secret match in logs, an output chunk or a manifest path,
-return the v1 agent reply
-`secret_withheld` without match details. The queue maps it to a
-forbidden error naming only the kind of read. Older workers cannot
-supply that reason. Fetch stops on refusal without publishing the
+return the v1 agent reply `secret_withheld` without match details.
+The queue maps it to a forbidden error naming only the kind of read.
+Older workers cannot supply that reason. Fetch stops on refusal without publishing the
 partial file. Earlier verified files can remain. A job can still disclose
 credentials through transformed data, the network or Docker's own logs.
 Trust the workload with every secret named in the job.

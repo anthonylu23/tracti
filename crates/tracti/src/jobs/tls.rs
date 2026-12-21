@@ -96,9 +96,14 @@ fn generate(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Return the pin and whether we published a new identity. The caller
-/// syncs the parent and reports any subsequent failure as a partial update.
-pub(super) fn provision(parent: &File, root: &Path, rotate: bool) -> Result<(String, bool)> {
+/// After a successful rename, let the caller record publication and sync
+/// the parent before cleaning up the old pair.
+pub(super) fn provision(
+    parent: &File,
+    root: &Path,
+    rotate: bool,
+    sync_published: impl FnOnce() -> Result<()>,
+) -> Result<String> {
     let exists = match fs::symlink_metadata(root.join(DIR)) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -107,8 +112,11 @@ pub(super) fn provision(parent: &File, root: &Path, rotate: bool) -> Result<(Str
     let _held = if exists {
         let old = directory(parent, DIR)?;
         if !rotate {
-            return config(&old).map(|(_,pin)|(pin, false)).map_err(|_|anyhow::anyhow!(
-                "invalid jobs TLS identity. Check permissions or replace with tracti jobs token --rotate-tls"));
+            return config(&old).map(|(_, pin)| pin).map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid jobs TLS identity. Check permissions or replace with tracti jobs token --rotate-tls"
+                )
+            });
         }
         old.try_lock()
             .context("stop the jobs listener before replacing its TLS identity")?;
@@ -131,7 +139,8 @@ pub(super) fn provision(parent: &File, root: &Path, rotate: bool) -> Result<(Str
             RenameFlags::NOREPLACE
         };
         renameat_with(parent, stage.as_str(), parent, DIR, flags)?;
-        Ok((pin, true))
+        sync_published()?;
+        Ok(pin)
     })();
     // After exchange the exact staging path holds our previous pair.
     // Do not traverse or remove unrelated files from an invalid identity.

@@ -385,10 +385,10 @@ error names the kind of data withheld without identifying the secret.
 withheld logs and still returns the job's exit status.
 
 Screening guards against accidental disclosure in logs and outputs.
-Anyone with the bearer can use small requests to learn where a match
-sits. Even when the contents include a secret, the manifest still lists
-the file's size and its SHA-256 hash when available. Treat anyone who
-holds the bearer as trusted with this information.
+It cannot protect secrets from someone who holds the bearer. That
+person can use small requests to learn where a match sits. The manifest
+still lists the size and, when available, the SHA-256 hash of a file
+that contains a secret.
 
 The last attempt's container, its logs and the shared output tree expire
 together, by default seven days after the scheduler observes that the job

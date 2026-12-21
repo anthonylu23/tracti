@@ -26,8 +26,8 @@ pub(super) fn token(
     }
     let existing = path.try_exists()?;
     let mut staged = None;
-    let mut changed = false;
-    let mut published = false;
+    let mut tls_changed = false;
+    let mut bearer_published = false;
     let result = (|| -> Result<()> {
         if rotate || !existing {
             let tmp = dir.join(format!(".token-{}", super::submit::nonce()?));
@@ -57,23 +57,21 @@ pub(super) fn token(
 
         #[cfg(test)]
         tests::inject("tls")?;
-        let pin;
-        (pin, changed) = super::tls::provision(&lock, dir, rotate_tls)?;
-        if changed {
-            // Make the new identity durable before publishing the bearer.
+        let pin = super::tls::provision(&lock, dir, rotate_tls, || {
+            tls_changed = true;
             #[cfg(test)]
-            tests::inject("tls_sync").context(SYNC_ERROR)?;
-            lock.sync_all().context(SYNC_ERROR)?;
-        }
+            tests::before_tls_sync(dir, rotate_tls).context(SYNC_ERROR)?;
+            lock.sync_all().context(SYNC_ERROR)
+        })?;
         if let Some(tmp) = &staged {
             #[cfg(test)]
             tests::inject("rename")?;
             fs::rename(tmp, &path)?;
-            published = true;
+            bearer_published = true;
         }
         // A plain retry must also confirm durability after a previous
         // directory sync failure, even if both files are already present.
-        if published || !changed {
+        if bearer_published || !tls_changed {
             #[cfg(test)]
             tests::inject("parent_sync").context(SYNC_ERROR)?;
             lock.sync_all().context(SYNC_ERROR)?;
@@ -85,20 +83,20 @@ pub(super) fn token(
         emit(&format!("tj1.{}.{pin}", bearer.expose()))
     })();
     if let Some(tmp) = staged
-        && !published
+        && !bearer_published
     {
         let _ = fs::remove_file(tmp);
     }
-    if changed || published {
+    if tls_changed || bearer_published {
         return result.with_context(|| {
-            let identity = if changed && !existing {
+            let identity = if tls_changed && !existing {
                 "The TLS identity has been created. "
-            } else if changed {
+            } else if tls_changed {
                 "The TLS identity has already changed. "
             } else {
                 ""
             };
-            let (state, retry) = if published {
+            let (state, retry) = if bearer_published {
                 ("The new bearer is in place", "tracti jobs token")
             } else if !existing {
                 ("There is no bearer", "tracti jobs token")
@@ -211,6 +209,24 @@ mod tests {
     pub(super) fn inject(step: &str) -> Result<()> {
         ensure!(FAILURE.get() != step, "injected {step} failure");
         Ok(())
+    }
+
+    pub(super) fn before_tls_sync(dir: &Path, rotate: bool) -> Result<()> {
+        if rotate && FAILURE.get() == "tls_sync" {
+            assert!(
+                dir.read_dir()?.any(|e| {
+                    let path = e.unwrap().path();
+                    path.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b".tls-")
+                        && path.join("key.der").exists()
+                        && path.join("cert.der").exists()
+                }),
+                "old pair removed before the TLS directory sync"
+            );
+        }
+        inject("tls_sync")
     }
 
     fn publication_failure(step: &'static str, first: bool) {
