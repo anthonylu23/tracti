@@ -419,20 +419,26 @@ impl Orchestrator {
                 if let Ok(inv) = &sample.inventory {
                     node.last_contact = Some(now);
                     let caps = &inv.capabilities;
+                    let devices: BTreeMap<_, _> = inv
+                        .evidence
+                        .devices
+                        .iter()
+                        .map(|g| (&g.uuid, g.name.clone()))
+                        .collect();
+                    let ids: BTreeSet<_> = caps
+                        .gpu_devices
+                        .iter()
+                        .chain(devices.keys().copied())
+                        .collect();
                     node.capacity = Some(NodeCapacity {
                         cpus: caps.pool.cpus,
                         memory: caps.pool.memory,
-                        gpus: caps
-                            .gpu_devices
-                            .iter()
+                        gpus: ids
+                            .into_iter()
                             .map(|uuid| NodeGpu {
                                 uuid: uuid.clone(),
-                                name: inv
-                                    .evidence
-                                    .devices
-                                    .iter()
-                                    .find(|g| g.uuid == *uuid)
-                                    .and_then(|g| g.name.clone()),
+                                name: devices.get(uuid).cloned().flatten(),
+                                in_pool: caps.gpu_devices.contains(uuid),
                             })
                             .collect(),
                     });

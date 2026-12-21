@@ -199,7 +199,8 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
         type(self).received += 1
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         conn = http.client.HTTPConnection('127.0.0.1', port)
-        conn.request(self.command, self.path, body, {
+        old = self.fault == 'legacy-list' and self.path.startswith('/v1/jobs?')
+        conn.request(self.command, '/v1/jobs' if old else self.path, body, {
             'Authorization': self.headers['Authorization'], 'Content-Type': 'application/json'})
         response = conn.getresponse()
         data = response.read()
@@ -220,6 +221,11 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         fault = self.fault
+        if old:
+            rows = json.loads(data)
+            for row in rows:
+                row.pop('summary')
+            data = json.dumps(rows).encode()
         if fault == 'wrong-row' and self.path.startswith('/v1/jobs?'):
             rows=json.loads(data)
             rows[0]['summary']['last_attempt']['id']['job'] += 1
@@ -304,6 +310,9 @@ def lifecycle():
             assert api('nodes')[0]['capacity']['cpus']==1
             assert api('stats','--since','all')['nodes']['main']['attempts']=={'succeeded':1}
             assert b'core' in call('stats','--since','1d').stdout.lower()
+            LoseReplies.fault='legacy-list'
+            assert not api('list','--finished-limit','0',*via)
+            assert api('list','--state','succeeded',*via)[0]['id']==1
             LoseReplies.fault='wrong-row'
             assert b'identity mismatch' in call('list','--newest-first',*via,status=1).stderr
             LoseReplies.fault=None

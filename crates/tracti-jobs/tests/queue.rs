@@ -511,6 +511,7 @@ fn board_inventory_tail_and_filters_are_queue_reads() {
     let node = &q.nodes().unwrap()[0];
     let cap = node.capacity.as_ref().unwrap();
     assert_eq!((cap.cpus, cap.memory, cap.gpus.len()), (4, 16 << 30, 2));
+    assert!(cap.gpus.iter().all(|gpu| gpu.in_pool));
     assert_eq!(cap.gpus[0].name.as_deref(), Some("Synthetic GPU"));
     let held = node.reserved.as_ref().unwrap();
     assert_eq!(
@@ -817,4 +818,16 @@ fn stats_exclude_disappeared_running_attempt_and_split_cancelled_queue_wait() {
     assert_eq!(row.queue_wait_ms, 50_000);
     assert_eq!(row.jobs[&JobState::Cancelled], 1);
     assert_eq!(stats().nodes["node"].queue_wait_ms, 0);
+}
+
+#[test]
+fn observed_devices_are_visible_even_on_a_cpu_only_worker() {
+    let (_dir, w, q) = setup();
+    w.set_evidence(gpu_evidence(24 << 30));
+    q.tick().unwrap();
+    let nodes = q.nodes().unwrap();
+    let gpus = &nodes[0].capacity.as_ref().unwrap().gpus;
+    assert_eq!(gpus.len(), 2);
+    assert!(gpus.iter().all(|gpu| !gpu.in_pool));
+    assert_eq!(gpus[1].name.as_deref(), Some("Synthetic GPU"));
 }

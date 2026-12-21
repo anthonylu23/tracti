@@ -307,6 +307,9 @@ pub struct NodeCapacity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeGpu {
+    /// A device in the hardware inventory may be excluded from scheduling.
+    #[serde(default)]
+    pub in_pool: bool,
     pub uuid: String,
     pub name: Option<String>,
 }

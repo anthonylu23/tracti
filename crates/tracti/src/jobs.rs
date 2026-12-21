@@ -640,7 +640,7 @@ fn nodes(items: &[JobNode]) {
                     .unwrap_or_else(|| "?".into()),
                 n.capacity
                     .as_ref()
-                    .map(|c| c.gpus.len().to_string())
+                    .map(|c| c.gpus.iter().filter(|g| g.in_pool).count().to_string())
                     .unwrap_or_else(|| "?".into())
             ),
             yes(p.map(|p| p.reachable)).to_string(),
