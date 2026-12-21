@@ -23,6 +23,7 @@ use tracti_engine::tailnet::{self, Caller};
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
 const REFRESH: Duration = Duration::from_millis(100);
+const DNS_RETRY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(1);
 const WORKERS: usize = 16;
 const DELAYS: usize = 32;
@@ -33,13 +34,15 @@ const HEADERS: Duration = Duration::from_secs(10);
 type Api = dyn JobsApi + Send + Sync;
 struct Service {
     api: Arc<Api>,
-    dns_name: Option<String>,
     token: Mutex<(Instant, Option<[u8; 64]>)>,
 }
 #[derive(Clone)]
 pub struct JobRoutes(Arc<Inner>);
 struct Inner {
     service: OnceLock<Service>,
+    dns_name: OnceLock<String>,
+    #[cfg(unix)]
+    dns_lookup: tracti_tailnet::Lookup,
     unspecified: bool,
     local: String,
     identify_owner: Identify,
@@ -62,6 +65,9 @@ impl JobRoutes {
     fn new(listen: &[SocketAddr], local: String, identify_owner: Identify) -> Self {
         Self(Arc::new(Inner {
             service: OnceLock::new(),
+            dns_name: OnceLock::new(),
+            #[cfg(unix)]
+            dns_lookup: Default::default(),
             unspecified: listen
                 .iter()
                 .any(|a| a.ip().to_canonical().is_unspecified()),
@@ -85,18 +91,8 @@ impl JobRoutes {
         if (self.0.unspecified && !allow_unspecified) || self.0.service.get().is_some() {
             return false;
         }
-        // The usage engine supplies just the short label. Capture the exact
-        // local DNS name once on the publishing thread, never on requests.
-        let dns_name = tracti_tailnet::tailscale_bin().and_then(|bin| {
-            let status =
-                tracti_tailnet::read(&bin, &["status", "--json"], tracti_tailnet::deadline())?;
-            Some(
-                status["Self"]["DNSName"]
-                    .as_str()?
-                    .trim_end_matches('.')
-                    .to_owned(),
-            )
-        });
+        self.0.learn_dns_name(|| {});
+        let mut retry = Instant::now() + DNS_RETRY;
         let first = (Instant::now(), token());
         let weak = Arc::downgrade(&self.0);
         if std::thread::Builder::new()
@@ -105,11 +101,23 @@ impl JobRoutes {
                 loop {
                     std::thread::sleep(REFRESH);
                     let Some(inner) = weak.upgrade() else { break };
-                    // Never hold the comparison lock during I/O. A stalled reader
-                    // cannot extend the lifetime of the previous credential.
-                    let next = (Instant::now(), token());
-                    if let Some(service) = inner.service.get() {
-                        *service.token.lock().unwrap() = next;
+                    let Some(service) = inner.service.get() else {
+                        continue;
+                    };
+                    // Keep refreshing even if a daemon query stalls. Never
+                    // hold the comparison lock during either kind of I/O.
+                    let mut due = Instant::now();
+                    let mut refresh = || {
+                        if Instant::now() >= due {
+                            let next = (Instant::now(), token());
+                            *service.token.lock().unwrap() = next;
+                            due = Instant::now() + REFRESH;
+                        }
+                    };
+                    refresh();
+                    if inner.dns_name.get().is_none() && Instant::now() >= retry {
+                        inner.learn_dns_name(refresh);
+                        retry = Instant::now() + DNS_RETRY;
                     }
                 }
             })
@@ -119,7 +127,6 @@ impl JobRoutes {
                 .service
                 .set(Service {
                     api,
-                    dns_name,
                     token: Mutex::new(first),
                 })
                 .is_err()
@@ -132,6 +139,11 @@ impl JobRoutes {
 
     pub(crate) fn published(&self) -> bool {
         self.0.service.get().is_some()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stop_lookup(&self) {
+        self.0.dns_lookup.stop();
     }
 
     pub(crate) fn activation(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -177,6 +189,31 @@ impl JobRoutes {
 
 const WINDOW: Duration = Duration::from_secs(60);
 impl Inner {
+    // The usage engine supplies only the short label. Never discover
+    // or replace the exact local name on a request thread.
+    fn learn_dns_name(&self, tick: impl FnMut()) {
+        let Some(bin) = tracti_tailnet::tailscale_bin() else {
+            return;
+        };
+        let args = &["status", "--json"];
+        let end = tracti_tailnet::deadline();
+        #[cfg(unix)]
+        let status = self.dns_lookup.read(&bin, args, end, tick);
+        #[cfg(not(unix))]
+        let status = {
+            let _ = tick;
+            tracti_tailnet::read(&bin, args, end)
+        };
+        if let Some(status) = status
+            && let Some(name) = status["Self"]["DNSName"].as_str()
+        {
+            let name = name.trim_end_matches('.');
+            if name.contains('.') && name.split('.').all(|label| !label.is_empty()) {
+                let _ = self.dns_name.set(name.to_owned());
+            }
+        }
+    }
+
     // Rate-limit the failed response path only. A shared address is
     // never evidence against a request with the correct credential.
     fn throttled(&self, ip: IpAddr) -> bool {
@@ -362,7 +399,7 @@ async fn authorize_and_dispatch(
         || !headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| job_host(s, &hosts, service.dns_name.as_deref()))
+            .is_some_and(|s| job_host(s, &hosts, jobs.0.dns_name.get().map(String::as_str)))
     {
         return Err(forbidden());
     }

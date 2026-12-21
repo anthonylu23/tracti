@@ -93,6 +93,10 @@ impl ServerState {
 
     /// Ask every server, event stream and the scanner to stop.
     pub fn shutdown(&self) {
+        #[cfg(unix)]
+        if let Some(jobs) = &self.jobs {
+            jobs.stop_lookup();
+        }
         self.shutdown.send_replace(true);
     }
 

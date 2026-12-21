@@ -25,8 +25,8 @@ chunk = json.dumps(dict(sha256=digest, offset=0, last=True,
 headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
 
 
-def until(condition):
-    end = time.monotonic() + 15
+def until(condition, timeout=15):
+    end = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < end, 'fixture failed to reach checkpoint'
         time.sleep(.01)
@@ -73,6 +73,64 @@ def alive(pid):
         return Path(f'/proc/{pid}/stat').read_text().split(') ')[1][0] not in 'ZX'
     except FileNotFoundError:
         return False
+
+
+def late_magicdns(stall):
+    fake = root / 'tailscale'
+    fake.write_text("""#!/bin/sh
+cd "${0%/*}" || exit 1
+[ "$*" = 'status --json' ] || exit 1
+[ -f ready ] || exit 1
+echo $$ >> retries
+if [ -f stall ]; then
+    sleep 15 &
+    echo "$$ $!" > pids
+    wait
+fi
+echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
+""")
+    fake.chmod(0o700)
+    with server(TRACTI_TAILSCALE=str(fake)) as proc:
+        request_headers = headers.copy()
+
+        def status(host):
+            with contextlib.closing(http.client.HTTPConnection(*proc.addr, timeout=3)) as conn:
+                conn.request('HEAD', '/v1/jobs', headers=dict(request_headers, Host=host))
+                return conn.getresponse().status
+
+        assert status('queue.ours.ts.net') == status('queue.other.ts.net') == 403
+        if stall:
+            (root / 'stall').touch()
+        (root / 'ready').touch()
+        # Allow the production 30 s retry interval. Repeated requests alone
+        # must never start a lookup, even for the right label.
+        for _ in range(5):
+            assert status('queue.ours.ts.net') == status('queue.other.ts.net') == 403
+        assert not (root / 'retries').exists()
+        until((root / 'retries').exists, 36)
+        if not stall:
+            until(lambda: status('Queue.Ours.ts.net:7878') == 200)
+            assert status('queue.other.ts.net') == 403
+            assert len((root / 'retries').read_text().splitlines()) == 1
+            return
+        until(lambda: (root / 'pids').exists() and (root / 'pids').read_text())
+        pids = list(map(int, (root / 'pids').read_text().split()))
+        assert len(pids) == 2 and all(map(alive, pids))
+        # The credential refresher must keep running during the stalled read.
+        rotated = subprocess.check_output([cli, 'jobs', 'token', '--rotate'], timeout=2)
+        request_headers['Authorization'] = 'Bearer ' + rotated.decode().strip()
+        until(lambda: status('localhost') == 200, 1)
+        assert status('queue.other.ts.net') == 403
+        assert all(map(alive, pids))
+        started = time.monotonic()
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.2, elapsed
+    assert not any(map(alive, pids)), 'status group survived serve'
+
+
+if len(sys.argv) > 2:
+    late_magicdns(sys.argv[2] == 'stall')
+    sys.exit(0)
 
 
 # The fake has committed the effect of start but hasn't returned to the

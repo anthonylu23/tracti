@@ -208,8 +208,13 @@ All additions default to absent or false on old responses.
 Reject browser origins, unrecognized hosts and proxy markers, including
 forwarded and Tailscale user headers. Require exactly one Host. Match
 `localhost`, IP literals (bracket IPv6), an exact local host name, the
-local MagicDNS label or the full `Self.DNSName` read from bounded Tailscale
-status at publication. Ignore case and allow an optional decimal port.
+local MagicDNS label or the full `Self.DNSName`. Read bounded Tailscale
+status at publication. While the name is unknown, the credential thread
+retries at least 30 seconds after the previous lookup finishes. It keeps
+refreshing the token while polling status. Shutdown closes lookup
+admission and kills the active status process group. The first full
+name stays in memory until restart. Host checks read only that cached
+name. Ignore case and allow an optional decimal port.
 A short label alone cannot authorize another tailnet's full name.
 The usage browser guard retains its original rules. Require exactly one
 `Authorization: Bearer …` header. The companion loads the token before

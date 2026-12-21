@@ -551,7 +551,12 @@ host name would have to be `queue.example.org` and the endpoint would
 need separate TLS support. Plain `tracti serve` does not provide TLS.
 Job routes accept a single Host with an IP literal, `localhost`, the
 server's host name, its MagicDNS label or the full name reported by
-Tailscale at publication. Matching only the label of a full name fails.
+Tailscale. If the full name is unknown when job routes open, the server
+retries about every 30 seconds. Requests using that name receive 403
+until the server learns it. The server keeps the first full name it
+learns until restart. Restart `tracti serve` after renaming the machine
+or the tailnet. A different tailnet's full name with the same label
+does not match.
 The client exception bypasses the same-owner network check for that exact URL and allows
 ordinary name resolution. You still have to register its token. The
 endpoint receives that credential and all submitted data. Plain HTTP on

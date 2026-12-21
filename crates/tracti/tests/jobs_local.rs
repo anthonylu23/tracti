@@ -1218,6 +1218,28 @@ fn token_creation_and_rotation_explain_refresh_on_stderr() {
 }
 
 #[test]
+fn serve_learns_magicdns_after_publication() {
+    late_magicdns("learn");
+}
+
+#[test]
+fn serve_stops_a_stalled_magicdns_retry() {
+    late_magicdns("stall");
+}
+
+fn late_magicdns(case: &str) {
+    let f = Fixture::new(false);
+    fs::remove_file(f.path("usage.db")).unwrap();
+    let status = f
+        .env(Command::new("/usr/bin/python3"))
+        .args(["-B", "-c", include_str!("jobs_shutdown.py"), CLI, case])
+        .env("TOKIO_WORKER_THREADS", "2")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn serve_shutdown_owns_blocked_launch_and_replays_interrupted_upload() {
     shutdown_during_launch(false);
 }

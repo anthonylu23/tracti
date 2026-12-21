@@ -36,55 +36,113 @@ pub fn tailscale_bin() -> Option<PathBuf> {
 /// Limit stdout and elapsed time even when a daemon or a CLI gets stuck.
 #[cfg(unix)]
 pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_json::Value> {
-    use std::os::unix::process::CommandExt;
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let mut child = Command::new(program)
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn_managed()
-        .ok()?;
-    let result = (|| {
-        let mut stdout = child.stdout.take()?;
-        fcntl_setfl(&stdout, OFlags::NONBLOCK).ok()?;
-        let mut data = Vec::new();
-        let mut buf = [0; 16384];
-        let mut done = false;
-        while Instant::now() < deadline {
-            if !done {
-                match stdout.read(&mut buf) {
-                    Ok(0) => done = true,
-                    Ok(n) if data.len() + n <= 4 * 1024 * 1024 => {
-                        data.extend_from_slice(&buf[..n]);
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                    _ => return None,
-                }
+    Lookup::default().read(program, args, deadline, || {})
+}
+
+/// A single bounded lookup whose owner can interrupt its process group.
+/// Hold the lock only for spawn, nonblocking reap and cancellation.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Lookup(std::sync::Mutex<Slot>);
+
+#[cfg(unix)]
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Idle,
+    Running(child::ManagedChild),
+    Stopped,
+}
+
+#[cfg(unix)]
+impl Slot {
+    fn cancel(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Self::Running(child) = self {
+            if let Some(pid) = Pid::from_raw(child.id() as i32) {
+                let _ = kill_process_group(pid, Signal::KILL);
             }
-            if done && let Some(status) = child.try_wait().ok()? {
-                return Some((status, data));
-            }
-            std::thread::sleep(Duration::from_millis(2));
+            let _ = child.kill();
+            *self = Self::Idle;
         }
-        None
-    })();
-    if let Some((status, data)) = result {
-        return status
+    }
+}
+
+#[cfg(unix)]
+impl Lookup {
+    pub fn stop(&self) {
+        let mut slot = self.0.lock().unwrap();
+        slot.cancel();
+        *slot = Slot::Stopped;
+    }
+
+    pub fn read(
+        &self,
+        program: &Path,
+        args: &[&str],
+        deadline: Instant,
+        mut tick: impl FnMut(),
+    ) -> Option<serde_json::Value> {
+        use std::os::unix::process::CommandExt;
+        let mut stdout = {
+            let mut slot = self.0.lock().unwrap();
+            if !matches!(*slot, Slot::Idle) || Instant::now() >= deadline {
+                return None;
+            }
+            let mut child = Command::new(program)
+                .args(args)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn_managed()
+                .ok()?;
+            let stdout = child.stdout.take().expect("piped stdout");
+            *slot = Slot::Running(child);
+            stdout
+        };
+        let result = (|| {
+            fcntl_setfl(&stdout, OFlags::NONBLOCK).ok()?;
+            let mut data = Vec::new();
+            let mut buf = [0; 16384];
+            let mut done = false;
+            while Instant::now() < deadline {
+                tick();
+                if !done {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => done = true,
+                        Ok(n) if data.len() + n <= 4 * 1024 * 1024 => {
+                            data.extend_from_slice(&buf[..n]);
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                        _ => return None,
+                    }
+                }
+                if done {
+                    let mut slot = self.0.lock().unwrap();
+                    let Slot::Running(child) = &mut *slot else {
+                        return None;
+                    };
+                    if let Some(status) = child.try_wait().ok()? {
+                        // Unregister under the same lock as reap, before PID reuse.
+                        *slot = Slot::Idle;
+                        return Some((status, data));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        })();
+        if result.is_none() {
+            self.0.lock().unwrap().cancel();
+        }
+        let (status, data) = result?;
+        status
             .success()
             .then(|| serde_json::from_slice(&data).ok())
-            .flatten();
+            .flatten()
     }
-    use rustix::process::{Pid, Signal, kill_process_group};
-    if let Some(pid) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
-    let _ = child.kill();
-    None
 }
 
 #[cfg(not(unix))]
