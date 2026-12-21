@@ -125,6 +125,7 @@ impl JobRoutes {
         use routes::*;
         let jobs = Router::new()
             .route(JOBS, any(handle))
+            .route(STATS, any(handle))
             .route(PLAN, any(handle))
             .route(PREFLIGHT, any(handle))
             .route(ARTIFACT, any(handle))
@@ -219,7 +220,7 @@ fn allowed(route: &str, method: &Method) -> bool {
     use routes::*;
     match *method {
         Method::GET | Method::HEAD => {
-            matches!(route, JOBS | JOB | LOGS | NODES | MANIFEST | OUTPUT)
+            matches!(route, JOBS | STATS | JOB | LOGS | NODES | MANIFEST | OUTPUT)
         }
         Method::POST => matches!(
             route,
@@ -477,6 +478,7 @@ fn dispatch(
             Json(api.submit_screened(&submission()?, &|bytes| body.screen(bytes).is_ok())?)
                 .into_response()
         }
+        STATS => Json(api.stats(&query(qs)?)?).into_response(),
         JOBS => Json(api.list_filtered(&query(qs)?)?).into_response(),
         PLAN => Json(api.plan(&submission()?)?).into_response(),
         PREFLIGHT => Json(api.preflight(&submission()?)?).into_response(),

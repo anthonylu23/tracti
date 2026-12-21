@@ -28,6 +28,12 @@ pub enum Action {
         #[arg(long, required = true)]
         local: bool,
     },
+    /// Reserved compute and queue wait by project and node.
+    Stats {
+        /// Look back from now (e.g. 24h, 7d, today, all).
+        #[arg(long, default_value = "7d")]
+        since: String,
+    },
     /// List queued, active and finished jobs.
     List {
         /// Include these states only (repeatable).
@@ -760,6 +766,31 @@ fn client(
             let j = api.submit(&request)?;
             eprintln!("tracti jobs: following job {}", j.id.0);
             return follow::run(api, j.id, json, &interrupted, host);
+        }
+        Action::Stats { since } => {
+            let query = JobStatsQuery {
+                since: crate::time::parse_since(since, chrono::Utc::now())?,
+                until: None,
+            };
+            print(json, &api.stats(&query)?, |stats| {
+                for (label, groups) in [("Project", &stats.projects), ("Node", &stats.nodes)] {
+                    println!(
+                        "{label}    core-hours    GiB-hours    GPU-hours    queued (s)    jobs    attempts"
+                    );
+                    for (name, t) in groups {
+                        println!(
+                            "{}    {:.4}    {:.4}    {:.4}    {:.3}    {:?}    {:?}",
+                            name.escape_default(),
+                            t.core_hours,
+                            t.memory_gib_hours,
+                            t.gpu_hours,
+                            t.queue_wait_ms as f64 / 1000.,
+                            t.jobs,
+                            t.attempts
+                        );
+                    }
+                }
+            })?;
         }
         Action::List {
             states,

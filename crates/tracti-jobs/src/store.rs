@@ -11,6 +11,8 @@ use std::{
 };
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
+mod stats;
+
 const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         controller TEXT NOT NULL, cursors TEXT NOT NULL DEFAULT '{}',
@@ -54,6 +56,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
      ALTER TABLE jobs ADD COLUMN resolve_number INTEGER;",
     "ALTER TABLE events ADD COLUMN loss_evidence TEXT;",
     "ALTER TABLE nodes ADD COLUMN capacity TEXT;",
+    include_str!("store/accounting.sql"),
 ];
 
 #[derive(Clone)]

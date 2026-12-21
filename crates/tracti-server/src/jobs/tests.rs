@@ -16,6 +16,7 @@ const TOKEN: [u8; 64] = [b'a'; 64];
 const OWNER: &str = "100.64.0.2";
 const CALLS: &[(&str, &str)] = &[
     ("GET", ""),
+    ("GET", "/stats"),
     (
         "GET",
         "?states=running&states=uncertain&finished_limit=3&newest_first=true",
@@ -83,6 +84,9 @@ impl JobsApi for Stub {
     }
     fn remove(&self, _: JobId) -> ApiResult<()> {
         received("remove")
+    }
+    fn stats(&self, _: &JobStatsQuery) -> ApiResult<JobStats> {
+        received("stats")
     }
     fn list(&self) -> ApiResult<Vec<Job>> {
         if let Some((tx, rx)) = self.pause.lock().unwrap().take() {
@@ -260,6 +264,7 @@ fn every_route_is_absent_until_enabled_then_owner_and_token_only() {
     assert_eq!(f.raw("GET", "status", "100.64.0.3", "", "").0, 200);
     let names = [
         "list",
+        "stats",
         "list",
         "submit",
         "preflight",

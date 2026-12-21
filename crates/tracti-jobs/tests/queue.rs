@@ -585,3 +585,236 @@ fn board_inventory_tail_and_filters_are_queue_reads() {
         Some(cap)
     );
 }
+#[test]
+fn stats_split_confirmed_intervals_and_survive_cleanup_and_restart() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let ms = Arc::new(AtomicI64::new(0));
+    let at = |n| chrono::DateTime::from_timestamp_millis(1_800_000_000_000 + n).unwrap();
+    let time: Clock = {
+        let ms = ms.clone();
+        Arc::new(move || at(ms.load(Ordering::SeqCst)))
+    };
+    let dir = tempdir().unwrap();
+    let w = Arc::new(FakeWorker::new(
+        WorkerPolicy {
+            enabled: true,
+            pool: ResourcePool {
+                cpus: 4,
+                memory: 16 << 30,
+            },
+            allowed_images: ["img".into()].into(),
+            gpu_devices: ["GPU-A".into(), "GPU-B".into()].into(),
+            ..Default::default()
+        },
+        gpu_evidence(24 << 30),
+        time.clone(),
+    ));
+    let reopen = || {
+        Orchestrator::open(
+            dir.path(),
+            settings(),
+            [("node".into(), w.clone() as Arc<dyn Worker>)].into(),
+            time.clone(),
+        )
+        .unwrap()
+        .with_retention(0)
+    };
+    let q = reopen();
+    q.add_node(&node("node")).unwrap();
+    let mut r = gpu_request("session-key-private", 1);
+    r.spec.project = Some("real-project".into());
+    r.spec.name = "name-private".into();
+    r.spec.command = vec!["command-private".into()];
+    r.spec.resources.cpus = 2;
+    let a = q.submit(&r).unwrap().id;
+    ms.store(10_000, Ordering::SeqCst);
+    q.tick().unwrap();
+    ms.store(3_610_000, Ordering::SeqCst);
+    let stats = q.stats(&JobStatsQuery::default()).unwrap();
+    let totals = &stats.projects["real-project"];
+    assert_eq!(totals.jobs[&JobState::Running], 1);
+    assert_eq!(totals.attempts[&AttemptState::Running], 1);
+    assert_eq!(totals.queue_wait_ms, 10000);
+    assert_eq!(
+        (totals.core_hours, totals.memory_gib_hours, totals.gpu_hours),
+        (2., 4., 1.)
+    );
+    assert_eq!(totals, &stats.nodes["node"]);
+    let left = q
+        .stats(&JobStatsQuery {
+            since: None,
+            until: Some(at(910_000)),
+        })
+        .unwrap();
+    let right = q
+        .stats(&JobStatsQuery {
+            since: Some(at(910_000)),
+            until: None,
+        })
+        .unwrap();
+    assert_eq!(
+        left.nodes["node"].core_ms + right.nodes["node"].core_ms,
+        totals.core_ms
+    );
+    w.finish(attempt(a), 0);
+    q.tick().unwrap();
+    let range = JobStatsQuery {
+        since: Some(at(910_000)),
+        until: Some(at(2_710_000)),
+    };
+    let slice = q.stats(&range).unwrap();
+    let part = &slice.nodes["node"];
+    assert_eq!(
+        (part.core_hours, part.memory_gib_hours, part.gpu_hours),
+        (1., 2., 0.5)
+    );
+    assert_eq!(part.queue_wait_ms, 0);
+    assert_eq!(part.attempts[&AttemptState::Succeeded], 1);
+    assert_eq!(part.memory_byte_ms, (4u128 << 30) * 1_800_000);
+    let full = q.stats(&JobStatsQuery::default()).unwrap();
+    q.tick().unwrap();
+    q.tick().unwrap();
+    assert_eq!(q.stats(&JobStatsQuery::default()).unwrap(), full);
+    assert_eq!(q.get(a).unwrap().collection, Collection::Collected);
+    q.remove(a).unwrap();
+    drop(q);
+    let q = reopen();
+    assert_eq!(q.stats(&range).unwrap(), slice);
+    assert_eq!(q.stats(&JobStatsQuery::default()).unwrap(), full);
+    assert!(q.list().unwrap().is_empty());
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let mut stmt = db.prepare("SELECT * FROM job_accounting").unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    let mut events = 0;
+    while let Some(row) = rows.next().unwrap() {
+        events += 1;
+        for i in 0..row.as_ref().column_count() {
+            if let Ok(text) = row.get::<_, String>(i) {
+                assert!(!text.contains("-private"));
+            }
+        }
+    }
+    assert!(events >= 3);
+}
+
+#[test]
+fn stats_count_uncertain_and_lost_without_estimated_compute() {
+    let (_dir, w, q) = setup();
+    let q = q.serving();
+    w.next_launch(LaunchFault::LoseAfter);
+    let id = q.submit(&request("a")).unwrap().id;
+    q.tick().unwrap();
+    let stats = || {
+        q.stats(&JobStatsQuery::default())
+            .unwrap()
+            .projects
+            .remove("alpha")
+            .unwrap()
+    };
+    assert_eq!(stats().attempts[&AttemptState::Uncertain], 1);
+    q.resolve_lost(attempt(id)).unwrap();
+    assert_eq!(
+        q.list().unwrap()[0]
+            .summary
+            .as_ref()
+            .unwrap()
+            .resolution_requested,
+        Some(attempt(id))
+    );
+    w.set_online(false);
+    q.force_resolve_lost(attempt(id)).unwrap();
+    assert!(q.nodes().unwrap()[0].fence_pending);
+    assert_eq!(stats().jobs[&JobState::ForcedLost], 1);
+    assert_eq!(stats().attempts[&AttemptState::ForcedLost], 1);
+    assert_eq!(stats().core_ms, 0);
+}
+
+#[test]
+fn stats_migrate_retained_history_and_count_each_retry_once() {
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(Pressure(w.clone())), settings());
+    q.add_node(&node("node")).unwrap();
+    let gone = q.submit(&request("removed")).unwrap().id;
+    q.cancel(gone).unwrap();
+    q.remove(gone).unwrap();
+    let a = q.submit(&request("again")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(a).unwrap().job.state, JobState::Queued);
+    drop(q);
+    let conn = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER append_accounting; DROP VIEW accounting_event;
+        DROP TABLE job_accounting; PRAGMA user_version=8;",
+    )
+    .unwrap();
+    drop(conn);
+    w.set_evidence(gpu_evidence(0));
+    let q = open(&dir, w.clone(), settings());
+    q.tick().unwrap();
+    w.finish(AttemptId { job: a, number: 2 }, 1);
+    q.tick().unwrap();
+    let stats = q.stats(&JobStatsQuery::default()).unwrap();
+    let row = &stats.projects["alpha"];
+    assert_eq!(row, &stats.nodes["node"]);
+    assert_eq!(row.jobs, [(JobState::Failed, 1)].into());
+    assert_eq!(row.attempts, [(AttemptState::Failed, 2)].into());
+    drop(q);
+    let q = open(&dir, w, settings());
+    assert_eq!(q.stats(&JobStatsQuery::default()).unwrap(), stats);
+}
+
+#[test]
+fn stats_exclude_disappeared_running_attempt_and_split_cancelled_queue_wait() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let ms = Arc::new(AtomicI64::new(0));
+    let at = |n| chrono::DateTime::from_timestamp_millis(1_800_000_000_000 + n).unwrap();
+    let time: Clock = {
+        let ms = ms.clone();
+        Arc::new(move || at(ms.load(Ordering::SeqCst)))
+    };
+    let dir = tempdir().unwrap();
+    let w = Arc::new(FakeWorker::new(
+        WorkerPolicy {
+            enabled: true,
+            pool: ResourcePool {
+                cpus: 4,
+                memory: 16 << 30,
+            },
+            allowed_images: ["img".into()].into(),
+            ..Default::default()
+        },
+        gpu_evidence(0),
+        time.clone(),
+    ));
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [("node".into(), w.clone() as Arc<dyn Worker>)].into(),
+        time,
+    )
+    .unwrap();
+    q.add_node(&node("node")).unwrap();
+    let a = q.submit(&request("running")).unwrap().id;
+    q.tick().unwrap();
+    let b = q.submit(&request("cancelled")).unwrap().id;
+    ms.store(100_000, Ordering::SeqCst);
+    let window = JobStatsQuery {
+        since: Some(at(20_000)),
+        until: Some(at(70_000)),
+    };
+    let stats = || q.stats(&window).unwrap();
+    assert!(stats().nodes["node"].core_ms > 0);
+    q.cancel(b).unwrap();
+    w.vanish(attempt(a));
+    q.tick().unwrap();
+    assert_eq!(stats().nodes["node"].core_ms, 0);
+    assert_eq!(stats().nodes["node"].attempts[&AttemptState::Uncertain], 1);
+    q.resolve_lost(attempt(a)).unwrap();
+    let row = &stats().projects["alpha"];
+    assert_eq!(row.attempts, [(AttemptState::ManuallyLost, 1)].into());
+    assert_eq!(row.core_ms, 0);
+    assert_eq!(row.queue_wait_ms, 50_000);
+    assert_eq!(row.jobs[&JobState::Cancelled], 1);
+    assert_eq!(stats().nodes["node"].queue_wait_ms, 0);
+}

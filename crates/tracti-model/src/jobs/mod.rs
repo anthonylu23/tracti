@@ -2,6 +2,8 @@
 mod agent;
 mod payload;
 mod spec;
+mod stats;
+pub use stats::*;
 
 pub use agent::*;
 pub use spec::*;
@@ -396,6 +398,9 @@ pub trait JobsApi {
     fn remove(&self, id: JobId) -> ApiResult<()>;
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job>;
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan>;
+    fn stats(&self, _: &JobStatsQuery) -> ApiResult<JobStats> {
+        Err(crate::ApiError::unavailable("job accounting unavailable"))
+    }
     fn list(&self) -> ApiResult<Vec<Job>>;
     fn list_filtered(&self, filter: &JobListQuery) -> ApiResult<Vec<Job>> {
         Ok(filter.filter(self.list()?))
@@ -436,6 +441,7 @@ pub struct NodeProbe {
 /// Job HTTP endpoints, separate from the usage API.
 pub mod routes {
     /// GET list, POST submit.
+    pub const STATS: &str = "/v1/jobs/stats";
     pub const JOBS: &str = "/v1/jobs";
     pub const PREFLIGHT: &str = "/v1/jobs/preflight";
     pub const ARTIFACT: &str = "/v1/jobs/artifact";

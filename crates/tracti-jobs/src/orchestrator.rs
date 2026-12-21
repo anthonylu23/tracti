@@ -1215,6 +1215,10 @@ impl JobsApi for Orchestrator {
         })
     }
 
+    fn stats(&self, query: &JobStatsQuery) -> ApiResult<JobStats> {
+        self.store.read(|db| db.stats(query, (self.clock)()))
+    }
+
     fn list(&self) -> ApiResult<Vec<Job>> {
         self.list_filtered(&JobListQuery::default())
     }

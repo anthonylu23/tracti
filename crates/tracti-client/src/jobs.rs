@@ -286,6 +286,10 @@ impl JobsApi for JobsClient {
     fn plan(&self, r: &SubmitJob) -> ApiResult<JobPlan> {
         self.request(Method::POST, routes::PLAN, &json(r)?)
     }
+    fn stats(&self, filter: &JobStatsQuery) -> ApiResult<JobStats> {
+        self.request(Method::GET, &query(routes::STATS.into(), filter)?, &[])
+    }
+
     fn list(&self) -> ApiResult<Vec<Job>> {
         self.list_filtered(&JobListQuery::default())
     }

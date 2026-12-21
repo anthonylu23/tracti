@@ -302,6 +302,8 @@ def lifecycle():
             rows=api('list','--state','running','--state','succeeded','--newest-first')
             assert rows[0]['summary']['last_attempt']['exit']['code']==0
             assert api('nodes')[0]['capacity']['cpus']==1
+            assert api('stats','--since','all')['nodes']['main']['attempts']=={'succeeded':1}
+            assert b'core' in call('stats','--since','1d').stdout.lower()
             LoseReplies.fault='wrong-row'
             assert b'identity mismatch' in call('list','--newest-first',*via,status=1).stderr
             LoseReplies.fault=None
