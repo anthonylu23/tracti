@@ -122,6 +122,10 @@ impl LocalJobs {
 
     /// Opening a client does not acquire the scheduling lock.
     pub fn open(&self) -> ApiResult<Orchestrator> {
+        self.open_with_shutdown(Arc::default())
+    }
+
+    fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
         let s = &self.settings;
         if s.controller_id.trim().is_empty() || s.controller_id.contains('\0') {
             return Err(ApiError::invalid(
@@ -164,9 +168,11 @@ impl LocalJobs {
         {
             return Err(ApiError::invalid("remote nodes arrive in phase 3"));
         }
-        q.local = Some(Arc::new(ProcessWorker::local(
-            std::env::current_exe().map_err(ApiError::internal)?,
-        )));
+        q.shutdown = shutdown;
+        q.local = Some(Arc::new(
+            ProcessWorker::local(std::env::current_exe().map_err(ApiError::internal)?)
+                .with_shutdown(q.shutdown.clone()),
+        ));
         Ok(q)
     }
 
@@ -174,11 +180,16 @@ impl LocalJobs {
     /// standby connection so the follower can take over without polling
     /// SQLite with new writable connections.
     pub fn foreground(&self) -> ApiResult<ForegroundHost> {
+        self.foreground_with_shutdown(Arc::default())
+    }
+
+    /// Share the companion's stop signal from the very first exchange.
+    pub fn foreground_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<ForegroundHost> {
         if !self.enabled() {
             return Err(ApiError::invalid("set orchestrator.enabled in jobs.toml"));
         }
         let mut host = ForegroundHost {
-            standby: Some(self.open()?),
+            standby: Some(self.open_with_shutdown(shutdown)?),
             running: None,
             interval: Duration::from_millis(self.settings.tick_ms.into()),
         };
@@ -204,6 +215,12 @@ pub struct ForegroundHost {
 }
 
 impl ForegroundHost {
+    pub fn request_stop(&self) {
+        if let Some(host) = &self.running {
+            host.request_stop();
+        }
+    }
+
     pub fn owns_queue(&self) -> bool {
         self.running.is_some()
     }
@@ -222,6 +239,21 @@ impl ForegroundHost {
             self.interval,
         )?);
         Ok(())
+    }
+}
+
+// CLI hosts are leaving the process. Give the scheduler a chance to
+// commit pending transitions without waiting indefinitely on I/O. If
+// detached, the thread still owns its queue lock until it actually exits.
+impl Drop for ForegroundHost {
+    fn drop(&mut self) {
+        self.request_stop();
+        if let Some(handle) = self.running.as_mut().and_then(|host| host.handle.take()) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -316,6 +348,9 @@ impl SchedulerHost {
 
 impl Drop for SchedulerHost {
     fn drop(&mut self) {
+        if self.handle.is_none() {
+            return;
+        }
         self.request_stop();
         if let Some(handle) = self.handle.take()
             && handle.join().is_err()
@@ -392,4 +427,16 @@ fn failing_tick_is_retried_and_can_recover() {
         Ok(())
     });
     assert_eq!(n, 2);
+}
+
+#[test]
+fn stale_wakeup_is_replaced_even_with_a_long_state_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x".repeat(120));
+    fs::create_dir(&path).unwrap();
+    drop(listen(&path, Duration::from_secs(30)).unwrap());
+    let socket = listen(&path, Duration::from_secs(30)).unwrap();
+    wake(&path);
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(socket.recv(&mut [0]).unwrap(), 0);
 }

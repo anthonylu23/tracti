@@ -573,6 +573,108 @@ fn serve_keeps_usage_available_when_jobs_disabled() {
 fn serve_keeps_usage_available_when_jobs_busy() {
     serve_case("busy");
 }
+#[test]
+fn serve_stops_a_stalled_jobs_exchange_on_shutdown() {
+    serve_case("stalled");
+}
+
+fn await_stall(f: &Fixture) -> u32 {
+    loop {
+        if let Ok(pid) = fs::read_to_string(f.path("stall"))
+            .unwrap_or_default()
+            .parse()
+        {
+            return pid;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_shutdown(f: &Fixture, child: &mut Child, stalled: u32) {
+    // Hang guard after the fake has acknowledged the exchange. Check
+    // actual child termination, independent of server startup latency.
+    let guard = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let alive = fs::read_to_string(format!("/proc/{stalled}/status"))
+            .is_ok_and(|status| !status.contains("State:\tZ") && !status.contains("State:\tX"));
+        if !alive && child.try_wait().unwrap().is_some() {
+            return;
+        }
+        if std::time::Instant::now() >= guard {
+            f.write("resume", "");
+            child.wait().unwrap();
+            panic!("hung on a stalled jobs exchange");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn foreground_stops_unrelated_inventory_on_terminal_state() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let mut run = f
+        .cmd(&["run", "--local", "-f", "image.yaml"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(1, JobState::Running);
+    f.write("fault", "stall-inventory");
+    let pid = await_stall(&f);
+    f.write("fault", "");
+    assert_eq!(f.json(&["cancel", "1"])["state"], "cancelled");
+    wait_for_shutdown(&f, &mut run, pid);
+    assert_eq!(run.wait().unwrap().code(), Some(130));
+}
+
+#[test]
+fn ctrl_c_retries_a_failed_cancellation_while_owning_the_queue() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let f = Fixture::new(false);
+    f.enroll();
+    let mut run = f
+        .cmd(&["run", "--local", "-f", "image.yaml"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(1, JobState::Running);
+    let sql =
+        |stmt: &str| {
+            assert!(f.env(Command::new("/usr/bin/python3")).args(["-c",
+            "import sys,sqlite3; sqlite3.connect(sys.argv[1]).executescript(sys.argv[2])"])
+            .arg(f.path("state/orchestrator/jobs.db")).arg(stmt).status().unwrap().success());
+        };
+    sql(
+        "CREATE TRIGGER reject_cancel BEFORE UPDATE ON jobs WHEN NEW.state LIKE '%cancel_requested%' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+    );
+    kill_process(Pid::from_raw(run.id() as i32).unwrap(), Signal::INT).unwrap();
+    let mut reader = BufReader::new(run.stderr.take().unwrap());
+    let mut log = String::new();
+    while !log.contains("retrying cancellation") {
+        assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{log}");
+    }
+    assert!(f.api().tick().is_err());
+    sql("DROP TRIGGER reject_cancel");
+    assert_eq!(run.wait().unwrap().code(), Some(130));
+    assert_eq!(f.json(&["show", "1"])["job"]["state"], "cancelled");
+}
+
+#[test]
+fn snapshot_uses_configured_git_executable() {
+    let f = Fixture::new(false);
+    f.git();
+    let plan = ["plan", "-f", "job.yaml", "--head"];
+    f.call(&plan, 0);
+    assert!(
+        !f.cmd(&plan)
+            .env("TRACTI_GIT", "/usr/bin/false")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
 fn serve_case(case: &str) {
     use rustix::process::{Pid, Signal, kill_process};
     let f = Fixture::new(false);
@@ -589,6 +691,10 @@ fn serve_case(case: &str) {
         _ => None,
     };
     match case {
+        "stalled" => {
+            f.enroll();
+            f.write("fault", "stall-inventory");
+        }
         "missing" => fs::remove_file(config).unwrap(),
         "malformed" => f.write("jobs.toml", &format!("[{SECRET}")),
         "invalid" => f.write("jobs.toml", "[orchestrator]\nenabled=false\ntick_ms=0"),
@@ -650,14 +756,20 @@ fn serve_case(case: &str) {
     }) {
         std::thread::yield_now();
     }
+    let stalled = (case == "stalled").then(|| await_stall(&f));
     kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    if let Some(pid) = stalled {
+        wait_for_shutdown(&f, &mut child, pid);
+    }
     reader.read_to_string(&mut log).unwrap();
     assert!(child.wait().unwrap().success(), "{case} {log}");
-    assert_eq!(
-        log.matches("tracti jobs:").count(),
-        usize::from(case != "disabled"),
-        "{case} {log}"
-    );
+    if case != "stalled" {
+        assert_eq!(
+            log.matches("tracti jobs:").count(),
+            usize::from(case != "disabled"),
+            "{case} {log}"
+        );
+    }
     assert!(!log.contains(SECRET));
     assert!(
         !fs::read(f.path("usage.db"))

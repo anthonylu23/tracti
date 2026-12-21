@@ -59,7 +59,7 @@ impl<R: Read> Read for Pipe<R> {
     }
 }
 
-fn reap(mut child: Child) {
+pub(crate) fn reap(mut child: Child) {
     // Even SIGKILL need not complete immediately. An exiting agent can
     // leave final reaping to the system.
     let _ = thread::Builder::new().spawn(move || {
@@ -132,9 +132,17 @@ pub(super) fn merged<T>(
 
 #[test]
 fn reap_does_not_wait_on_the_reply_path() {
-    // Model a child that has not yet exited after cancellation.
-    let child = Command::new("/usr/bin/sleep").arg("0.4").spawn().unwrap();
-    let start = Instant::now();
+    // This child cannot exit until the caller has returned from reap.
+    let mut child = Command::new("/usr/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let pid = child.id();
     reap(child);
-    assert!(start.elapsed() < Duration::from_millis(200));
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    drop(input);
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        thread::sleep(POLL);
+    }
 }

@@ -8,7 +8,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tracti_model::jobs::*;
+use tracti_model::{ApiErrorKind, jobs::*};
 
 const POLL: Duration = Duration::from_millis(300);
 
@@ -122,12 +122,40 @@ pub(super) fn run(
 ) -> Result<i32> {
     let mut cursor = Cursor::default();
     let mut warned = false;
+    let mut cancelling = false;
+    let mut retrying = false;
     loop {
-        host.poll()?;
-        if interrupt.swap(false, Ordering::AcqRel) {
-            api.cancel(id)?;
+        cancelling |= interrupt.swap(false, Ordering::AcqRel);
+        if cancelling {
+            match api.cancel(id) {
+                Ok(_) => {
+                    cancelling = false;
+                    retrying = false;
+                }
+                Err(e) if matches!(e.kind, ApiErrorKind::Internal | ApiErrorKind::Unavailable) => {
+                    if !retrying {
+                        eprintln!("tracti jobs: retrying cancellation");
+                        retrying = true;
+                    }
+                    thread::sleep(POLL);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let detail = api.get(id)?;
+        let detail = match api.get(id) {
+            Err(e) if matches!(e.kind, ApiErrorKind::Internal | ApiErrorKind::Unavailable) => {
+                thread::sleep(POLL);
+                continue;
+            }
+            r => r?,
+        };
+        let terminal = status(&detail);
+        if terminal.is_some() {
+            host.request_stop();
+        } else {
+            host.poll()?;
+        }
         let writer: &mut dyn Write = if json {
             &mut io::stderr()
         } else {
@@ -141,7 +169,7 @@ pub(super) fn run(
             eprintln!("tracti jobs: logs unavailable, still waiting for completion");
             warned = true;
         }
-        if let Some(code) = status(&detail) {
+        if let Some(code) = terminal {
             if json {
                 finish(&detail, true)?;
             } else {

@@ -68,8 +68,8 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
     serve_with_background(opts, || Ok(()))
 }
 
-/// Start a companion only once every listener has bound. Keep its shutdown
-/// guard until the HTTP server and background tasks stop.
+/// Start a companion only once every listener has bound. Drop its guard
+/// as shutdown starts, including while HTTP connections are draining.
 pub fn serve_with_background<G>(
     opts: ServeOptions,
     start: impl FnOnce() -> anyhow::Result<G>,
@@ -131,7 +131,7 @@ pub fn serve_with_background<G>(
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(l);
         }
-        let _background = start()?;
+        let background = start()?;
         let addrs: Vec<String> = listeners
             .iter()
             .zip(&listen)
@@ -173,14 +173,27 @@ pub fn serve_with_background<G>(
             signals.shutdown();
         });
 
-        let mut result = Ok(());
-        for s in servers {
-            if let Err(e) = s.await.context("server task failed")? {
-                // Stop the other listeners too.
-                state.shutdown();
-                result = Err(anyhow::Error::from(e).context("server failed"));
+        let serving = async {
+            let mut result = Ok(());
+            for s in servers {
+                if let Err(e) = s.await.context("server task failed")? {
+                    state.shutdown();
+                    result = Err(anyhow::Error::from(e).context("server failed"));
+                }
             }
-        }
+            result
+        };
+        tokio::pin!(serving);
+        let result = tokio::select! {
+            _ = state.stopped() => {
+                drop(background);
+                serving.await
+            }
+            result = &mut serving => {
+                drop(background);
+                result
+            }
+        };
         state.shutdown();
         let _ = scanner.await;
         let _ = sampler.await;

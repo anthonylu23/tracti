@@ -64,6 +64,10 @@ if op == 'info':
               CpuCfsQuota=True, CPUShares=True, PidsLimit=True, Runtimes={'runc': {}}))
 elif op == 'ps':
     filters = options('filter')
+    if mode == 'stall-inventory' and len(filters) == 2:
+        (root / 'stall').write_text(str(os.getpid()))
+        while not (root / 'resume').exists():
+            time.sleep(0.05)
     if mode == 'mutate-after-manifest' and len(filters) == 4:
         marker = root / 'manifest-observed'
         if marker.exists():

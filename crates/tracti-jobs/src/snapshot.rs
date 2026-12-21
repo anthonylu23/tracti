@@ -35,7 +35,8 @@ pub fn job_file(path: &Path) -> Result<String> {
 }
 
 fn git(root: &Path) -> Command {
-    let mut cmd = Command::new("/usr/bin/git");
+    let mut cmd =
+        Command::new(std::env::var_os("TRACTI_GIT").unwrap_or_else(|| "/usr/bin/git".into()));
     cmd.current_dir(root)
         .env("GIT_ALLOW_PROTOCOL", "")
         .env_remove("GIT_DIR")
@@ -194,7 +195,7 @@ impl Read for TimedReader {
         Err(io::ErrorKind::TimedOut.into())
     }
 }
-struct Blobs(Child, BufReader<TimedReader>);
+struct Blobs(Option<Child>, BufReader<TimedReader>);
 impl Blobs {
     fn new(root: &Path) -> Result<Self> {
         let mut child = git(root)
@@ -204,7 +205,7 @@ impl Blobs {
             .spawn()?;
         let stdout = child.stdout.take().unwrap();
         let batch = Self(
-            child,
+            Some(child),
             BufReader::new(TimedReader(
                 stdout,
                 Instant::now() + Duration::from_secs(120),
@@ -212,7 +213,10 @@ impl Blobs {
         );
         use rustix::fs::fcntl_setfl;
         fcntl_setfl(&batch.1.get_ref().0, OFlags::NONBLOCK)?;
-        fcntl_setfl(batch.0.stdin.as_ref().unwrap(), OFlags::NONBLOCK)?;
+        fcntl_setfl(
+            batch.0.as_ref().unwrap().stdin.as_ref().unwrap(),
+            OFlags::NONBLOCK,
+        )?;
         Ok(batch)
     }
     fn read(&mut self, oid: &str, n: u64) -> Result<Vec<u8>> {
@@ -221,6 +225,8 @@ impl Blobs {
             "invalid Git object id"
         );
         self.0
+            .as_mut()
+            .unwrap()
             .stdin
             .as_mut()
             .unwrap()
@@ -242,9 +248,10 @@ impl Blobs {
 }
 impl Drop for Blobs {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.take().unwrap();
+        drop(child.stdin.take());
+        let _ = child.kill();
+        crate::docker::process::reap(child);
     }
 }
 
@@ -460,6 +467,23 @@ mod tests {
         run(&["commit", "-qm", "initial"]);
         fs::write(dir.path().join("job.yaml"), "ignored").unwrap();
         dir
+    }
+
+    #[test]
+    fn expired_git_batch_is_killed_and_reaped() {
+        let dir = repo();
+        let mut blobs = Blobs::new(dir.path()).unwrap();
+        let pid = blobs.0.as_ref().unwrap().id();
+        blobs.1.get_mut().1 = Instant::now();
+        let err = blobs.read(&"a".repeat(40), 0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(blobs);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! One child per request. Only a failure to spawn proves non-delivery.
+//! One child per request. After the first byte any loss is ambiguous.
 use crate::{TransportError, Worker};
 use rustix::fs::{OFlags, fcntl_setfl};
 use std::{
@@ -6,6 +6,10 @@ use std::{
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +17,7 @@ use tracti_model::jobs::*;
 
 pub struct ProcessWorker {
     executable: PathBuf,
+    shutdown: Arc<AtomicBool>,
     #[cfg(test)]
     script: Option<PathBuf>,
 }
@@ -21,9 +26,15 @@ impl ProcessWorker {
     pub fn local(executable: PathBuf) -> Self {
         Self {
             executable,
+            shutdown: Default::default(),
             #[cfg(test)]
             script: None,
         }
+    }
+
+    pub(crate) fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     fn command(&self) -> Command {
@@ -47,6 +58,7 @@ impl ProcessWorker {
         &self,
         child: &mut Child,
         mut input: &[u8],
+        written: &mut bool,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
         let mut writer = child.stdin.take().expect("piped stdin");
@@ -57,12 +69,15 @@ impl ProcessWorker {
         let mut buf = [0; 8192];
         let mut eof = false;
         while !input.is_empty() {
-            if Instant::now() >= deadline {
+            if self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match writer.write(input) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => input = &input[n..],
+                Ok(n) => {
+                    *written = true;
+                    input = &input[n..];
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
@@ -71,7 +86,7 @@ impl ProcessWorker {
         }
         // The agent loops until EOF.
         drop(writer);
-        while Instant::now() < deadline {
+        while !self.shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
             if !eof {
                 match reader.read(&mut buf) {
                     Ok(0) => eof = true,
@@ -125,6 +140,9 @@ impl Worker for ProcessWorker {
         }
         input.push(b'\n');
         let deadline = Instant::now() + budget(&request.command);
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(NotSent);
+        }
         let child = self.command().spawn().map_err(|_| Unreachable)?;
         self.receive(child, &input, deadline, request.request_id)
     }
@@ -139,7 +157,9 @@ impl ProcessWorker {
         request_id: u64,
     ) -> Result<AgentResponse, TransportError> {
         use TransportError::Lost;
-        let Ok(bytes) = self.exchange(&mut child, input, deadline) else {
+        // An empty slice is used only when a test has already sent a frame.
+        let mut written = input.is_empty();
+        let Ok(bytes) = self.exchange(&mut child, input, &mut written, deadline) else {
             // No wait has consumed the leader on this path. Its id cannot
             // have been reused by another process group.
             use rustix::process::{Pid, Signal, kill_process_group};
@@ -147,8 +167,12 @@ impl ProcessWorker {
                 let _ = kill_process_group(group, Signal::KILL);
             }
             let _ = child.kill();
-            let _ = child.wait();
-            return Err(Lost);
+            crate::docker::process::reap(child);
+            return Err(if written {
+                Lost
+            } else {
+                TransportError::NotSent
+            });
         };
         let response: AgentResponse = serde_json::from_slice(&bytes).map_err(|_| Lost)?;
         if response.protocol != JOBS_AGENT_PROTOCOL || response.request_id != request_id {
@@ -162,6 +186,16 @@ impl ProcessWorker {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn prewrite_deadline_proves_non_delivery() {
+        let worker = ProcessWorker::local("/usr/bin/cat".into());
+        let child = worker.command().spawn().unwrap();
+        assert_eq!(
+            worker.receive(child, b"{}\n", Instant::now(), 0),
+            Err(TransportError::NotSent)
+        );
+    }
 
     #[test]
     fn deadline_terminates_descendants_and_reaps_the_agent() {
@@ -178,10 +212,12 @@ time.sleep(60)
         .unwrap();
         let worker = ProcessWorker {
             executable: "/usr/bin/python3".into(),
+            shutdown: Default::default(),
             script: Some(script),
         };
         let mut child = worker.command().spawn().unwrap();
         let leader = child.id();
+        child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();
         let mut line = String::new();
         use std::io::BufRead;
         io::BufReader::new(child.stdout.as_mut().unwrap())
@@ -189,15 +225,12 @@ time.sleep(60)
             .unwrap();
         let pid = line.trim().parse::<u32>().unwrap();
         assert_eq!(
-            worker.receive(
-                child,
-                b"{}\n",
-                Instant::now() + Duration::from_millis(10),
-                0
-            ),
+            worker.receive(child, &[], Instant::now(), 0),
             Err(TransportError::Lost)
         );
-        assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
+        while std::path::Path::new(&format!("/proc/{leader}")).exists() {
+            thread::sleep(Duration::from_millis(1));
+        }
         while let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
             if status.contains("State:\tZ") || status.contains("State:\tX") {
                 break;
@@ -227,6 +260,7 @@ time.sleep(60)
         assert_eq!(missing.call(req.clone()), Err(TransportError::Unreachable));
         let agent = ProcessWorker {
             executable: "/usr/bin/python3".into(),
+            shutdown: Default::default(),
             script: Some(dir.path().join("agent")),
         };
         for body in [
@@ -328,6 +362,7 @@ with open(sys.argv[0]+'.fds','w') as out:
             let process = ProcessWorker {
                 script: Some(script.clone()),
                 executable: "/usr/bin/python3".into(),
+                shutdown: Default::default(),
             };
             let worker = Arc::new(FakeWorker::new(
                 WorkerPolicy {

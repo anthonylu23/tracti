@@ -29,12 +29,8 @@ impl Worker for Observed {
             if self.1.spawn_failure.swap(false, SeqCst) {
                 return Err(TransportError::Unreachable);
             }
-            if self
-                .1
-                .evictions
-                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            if self.1.evictions.load(SeqCst) > 0 {
+                self.1.evictions.fetch_sub(1, SeqCst);
                 return Ok(AgentResponse {
                     protocol: req.protocol,
                     request_id: req.request_id,

@@ -127,18 +127,20 @@ fn paths() -> Result<(PathBuf, PathBuf)> {
 // on another writer, so keep all initialization off the HTTP runtime.
 pub struct Companion {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: std::thread::Thread,
+    finished: std::sync::mpsc::Receiver<()>,
 }
 impl Drop for Companion {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
+        self.thread.unpark();
+        // Initialization itself can be stuck behind a database writer.
+        let _ = self
+            .finished
+            .recv_timeout(std::time::Duration::from_secs(2));
     }
 }
-fn companion(stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+fn companion(stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
     let (root, config) = paths()?;
     if !config.try_exists()? {
         anyhow::bail!("missing jobs.toml");
@@ -148,7 +150,7 @@ fn companion(stop: &std::sync::atomic::AtomicBool) -> Result<()> {
     if !local.enabled() {
         return Ok(());
     }
-    let mut host = local.foreground()?;
+    let mut host = local.foreground_with_shutdown(stop.clone())?;
     if !host.owns_queue() {
         eprintln!("tracti jobs: another scheduler owns this jobs.db, retrying in background");
     }
@@ -168,17 +170,20 @@ fn companion(stop: &std::sync::atomic::AtomicBool) -> Result<()> {
 pub fn scheduler() -> Result<Option<Companion>> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
+    let (done, finished) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("jobs-companion".into())
         .spawn(move || {
-            if let Err(err) = companion(&stopped) {
+            if let Err(err) = companion(stopped) {
                 eprintln!("tracti jobs: scheduler disabled ({err})");
             }
+            let _ = done.send(());
         });
     Ok(match worker {
         Ok(thread) => Some(Companion {
             stop,
-            thread: Some(thread),
+            thread: thread.thread().clone(),
+            finished,
         }),
         Err(_) => {
             eprintln!("tracti jobs: cannot start scheduler thread");
