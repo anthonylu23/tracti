@@ -74,3 +74,8 @@ fn enrollment_and_probe_report_only_classified_diagnostics() {
 fn tailscale_ssh_advice_follows_the_resolved_destination() {
     run("advice");
 }
+
+#[test]
+fn remote_table_distinguishes_last_inventory_from_a_live_probe() {
+    run("table");
+}

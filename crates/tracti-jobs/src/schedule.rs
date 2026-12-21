@@ -9,6 +9,7 @@ use tracti_model::jobs::*;
 pub(crate) type Fleet = BTreeMap<String, Sample>;
 
 pub(crate) struct Sample {
+    pub received: Option<chrono::DateTime<chrono::Utc>>,
     pub generation: i64,
     pub sequence: i64,
     pub inventory: Result<Inventory, PendingReason>,

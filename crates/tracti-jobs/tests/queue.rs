@@ -511,6 +511,18 @@ fn board_inventory_tail_and_filters_are_queue_reads() {
     assert_eq!(tail.bytes, b"789");
     w.set_online(false);
     let node = &q.nodes().unwrap()[0];
+    let cached = node.probe.as_ref().unwrap();
+    assert_eq!(
+        cached.observed_at.unwrap().timestamp_millis(),
+        node.last_contact.unwrap().timestamp_millis()
+    );
+    assert!(cached.reachable && cached.enabled == Some(true));
+    assert_eq!(
+        open(&dir, w.clone(), settings()).nodes().unwrap()[0]
+            .probe
+            .as_ref(),
+        Some(cached)
+    );
     let cap = node.capacity.as_ref().unwrap();
     assert_eq!((cap.cpus, cap.memory, cap.gpus.len()), (4, 16 << 30, 2));
     assert!(cap.gpus.iter().all(|gpu| gpu.in_pool));

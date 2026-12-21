@@ -334,7 +334,7 @@ pub struct JobNode {
     /// Changes on every new enrollment, even for an identical destination.
     #[serde(default)]
     pub generation: i64,
-    /// Live diagnostics on a production nodes() read. Never persisted.
+    /// The last scheduler inventory, or live diagnostics on an explicit probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<NodeProbe>,
     pub name: String,
@@ -484,6 +484,9 @@ pub trait JobsApi {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeProbe {
+    /// Queue receipt time for a stored inventory. Absent for a live probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
     /// Fixed, owner-facing explanation, never worker or SSH output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,

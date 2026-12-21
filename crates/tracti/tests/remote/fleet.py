@@ -540,6 +540,22 @@ def advice():
     assert b'Tailscale SSH' not in call('nodes','probe').stdout
 
 
+def table():
+    end = time.monotonic() + 8
+    while 'capacity' not in api('nodes')[0]:
+        assert time.monotonic() < end
+        time.sleep(.05)
+    cached = api('nodes')[0]
+    assert cached.get('probe',{}).get('observed_at')
+    for key in ('reachable','enabled','enrolled','docker','protocol'):
+        assert cached['probe'][key]
+    line = call('nodes').stdout
+    assert b'ago' in line and b'inventory' in line
+    (one/'refuse').touch()
+    assert not api('nodes','probe')[0]['probe']['reachable']
+    assert api('nodes')[0]['probe']['observed_at']
+
+
 def faults():
     api('nodes', 'add', 'down', '--ssh', 'user@two')
     for flag in ('refuse', 'bad-key', 'skew'):
@@ -1069,9 +1085,15 @@ try:
         (advice if scenario == 'advice' else diagnostics)()
         sys.exit(0)
     api('nodes', 'add', 'main', '--ssh', 'user@one', trace=True)
+    if scenario == 'table':
+        table()
+        sys.exit(0)
     hello = lambda: (one / 'requests').read_text().count(' hello ')
     before = hello()
-    assert 'probe' not in api('nodes')[0]
+    # A scheduler inventory can arrive immediately. A plain listing
+    # never sends Hello and never masquerades as a live probe.
+    listing = api('nodes')[0]
+    assert 'probe' not in listing or listing['probe'].get('observed_at')
     assert hello() == before
     probe = api('nodes', 'probe')[0]['probe']
     assert hello() == before + 1

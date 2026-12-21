@@ -674,6 +674,7 @@ fn nodes(items: &[JobNode]) {
         "CPU held/pool",
         "memory held/pool",
         "GPU held/pool",
+        "observed",
         "reachable",
         "enabled",
         "enrolled",
@@ -722,6 +723,21 @@ fn nodes(items: &[JobNode]) {
                     .map(|c| c.gpus.iter().filter(|g| g.in_pool).count().to_string())
                     .unwrap_or_else(|| "?".into())
             ),
+            match p {
+                Some(NodeProbe {
+                    observed_at: Some(at),
+                    ..
+                }) => {
+                    let age = (chrono::Utc::now() - *at).num_seconds();
+                    if age < 0 {
+                        "inventory (clock skew)".into()
+                    } else {
+                        format!("inventory {age}s ago")
+                    }
+                }
+                Some(_) => "live".into(),
+                None => "unknown".into(),
+            },
             yes(p.map(|p| p.reachable)).to_string(),
             yes(p.and_then(|p| p.enabled)).to_string(),
             yes(p.and_then(|p| p.enrolled)).to_string(),

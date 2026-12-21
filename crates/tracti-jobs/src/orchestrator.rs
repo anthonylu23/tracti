@@ -318,6 +318,7 @@ impl Orchestrator {
             Ok(_) => (Err(PendingReason::ProtocolMismatch), None),
             Err(reason) => (Err(reason), None),
         };
+        let received = timing.as_ref().map(|(receipt, _)| receipt.received);
         // A fleet sample can be delayed, superseded by a post-fence
         // refresh, or discarded after an unrelated removal. Record each
         // scheduler receipt before any of those operations. Plan is read-only.
@@ -353,6 +354,7 @@ impl Orchestrator {
             })?;
         }
         Ok(Sample {
+            received,
             generation: node.generation,
             sequence,
             inventory,
@@ -407,6 +409,7 @@ impl Orchestrator {
                 let sample = match self.worker_slot(&node.ssh) {
                     Ok(_slot) => self.inspect_node(&node, plan.is_none())?,
                     Err(_) if plan.is_some() => Sample {
+                        received: None,
                         generation: node.generation,
                         sequence: 0,
                         inventory: Err(PendingReason::Unreachable),
@@ -503,8 +506,20 @@ impl Orchestrator {
                     continue;
                 };
                 if let Ok(inv) = &sample.inventory {
-                    node.last_contact = Some(now);
+                    node.last_contact = sample.received;
                     let caps = &inv.capabilities;
+                    // A matching v1 inventory requires a successful enrollment.
+                    // Store only inventory facts, never SSH diagnostics.
+                    node.probe = Some(NodeProbe {
+                        observed_at: sample.received,
+                        reachable: true,
+                        enabled: Some(caps.enabled),
+                        enrolled: Some(true),
+                        docker: Some(caps.docker),
+                        protocol: Some(JOBS_AGENT_PROTOCOL),
+                        nvidia_runtime_registered: caps.nvidia_registered,
+                        ..Default::default()
+                    });
                     let devices: BTreeMap<_, _> = inv
                         .evidence
                         .devices

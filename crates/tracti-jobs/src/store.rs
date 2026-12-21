@@ -19,7 +19,10 @@ const TIMING: &str = r#""timing""#;
 
 // Drafts used user_version 1..=11 without an application id.
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TJOB");
-const MIGRATIONS: &[&str] = &[include_str!("store/initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/initial.sql"),
+    "ALTER TABLE nodes ADD COLUMN inventory TEXT",
+];
 
 fn schema_version(db: &Connection) -> Result<usize> {
     let version = db.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
@@ -786,7 +789,7 @@ impl Db<'_> {
 
     pub fn nodes(&self) -> Result<Vec<JobNode>> {
         let mut stmt = self.0.prepare(
-            "SELECT name,draining,contact,blocked,ssh,command,worker_id,generation,capacity FROM nodes ORDER BY name",
+            "SELECT name,draining,contact,blocked,ssh,command,worker_id,generation,capacity,inventory FROM nodes ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
         let mut nodes = Vec::new();
@@ -798,7 +801,10 @@ impl Db<'_> {
                     .transpose()?,
                 reserved: None,
                 fence_pending: false,
-                probe: None,
+                probe: r
+                    .get::<_, Option<String>>(9)?
+                    .map(|v| serde_json::from_str(&v))
+                    .transpose()?,
                 generation: r.get(7)?,
                 name: r.get(0)?,
                 ssh: r.get(4)?,
@@ -826,9 +832,9 @@ impl Db<'_> {
 
     pub fn put_node(&self, node: &JobNode) -> Result<()> {
         self.0.execute(
-            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id,generation,capacity)
-             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-             draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked,capacity=excluded.capacity",
+            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id,generation,capacity,inventory)
+             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+             draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked,capacity=excluded.capacity,inventory=excluded.inventory",
             params![
                 node.name,
                 node.draining,
@@ -838,7 +844,8 @@ impl Db<'_> {
                 node.command,
                 node.worker_id,
                 node.generation,
-                node.capacity.as_ref().map(json).transpose()?
+                node.capacity.as_ref().map(json).transpose()?,
+                node.probe.as_ref().filter(|p|p.observed_at.is_some()).map(json).transpose()?
             ],
         )?;
         Ok(())
@@ -941,4 +948,21 @@ fn draft_databases_are_refused_before_making_changes() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn v1_nodes_keep_capacity_without_inventing_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(MIGRATIONS[0]).unwrap();
+    db.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    db.execute("INSERT INTO nodes(name,worker_id,ssh,draining,contact,blocked,generation,capacity) VALUES('one','abc','local',0,1000,'null',1,?)", [r#"{"cpus":4,"memory":4096,"gpus":[]}"#]).unwrap();
+    drop(db);
+    let store = Store::open(dir.path(), "test").unwrap();
+    let node = store.read(|db| db.nodes()).unwrap().pop().unwrap();
+    assert_eq!(node.capacity.unwrap().cpus, 4);
+    assert_eq!(node.last_contact.unwrap().timestamp_millis(), 1000);
+    assert!(node.probe.is_none());
 }
