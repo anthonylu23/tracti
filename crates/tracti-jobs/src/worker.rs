@@ -389,10 +389,16 @@ impl Local {
                 AgentReply::Artifact { present: last }
             }
             Collect { attempt, digest } => {
-                let Some(c) = self.containers.get(&attempt) else {
+                if let Some(c) = self.containers.get(&attempt) {
+                    if c.digest != digest || c.exit.is_none() {
+                        return Ok(AgentReply::Invalid);
+                    }
+                } else if self.unresolved.contains_key(&attempt) || !self.fenced.contains(&attempt)
+                {
                     return Ok(AgentReply::NotFound);
-                };
-                if c.digest != digest || c.exit.is_none() {
+                } else if !valid_digest(&digest)
+                    || self.accepted.get(&attempt).is_some_and(|d| *d != digest)
+                {
                     return Ok(AgentReply::Invalid);
                 }
                 self.containers.remove(&attempt);

@@ -864,7 +864,7 @@ fn cli_errors_keep_ambiguous_attempts_fenced_and_recover_collection() {
                 a.write("fault", "lost-remove");
                 assert!(matches!(a.call(collect.clone()), AgentReply::Refused(_)));
                 assert_eq!(a.call(collect.clone()), AgentReply::Collected);
-                assert_eq!(a.call(collect), AgentReply::NotFound);
+                assert_eq!(a.call(collect), AgentReply::Collected);
             }
         }
         assert_eq!(a.calls().iter().filter(|v| v[2] == "create").count(), 1);
@@ -1219,7 +1219,12 @@ fn observed_natural_exit_releases_capacity_even_if_removed_externally() {
                 AgentReply::Inventory(i) if i.containers[0].exit.is_some()));
         }
         fs::remove_file(path).unwrap();
-        assert_eq!(a.call(collect(&l)), AgentReply::NotFound);
+        a.write("state/outputs/1/result", "retained");
+        assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+        assert!(!a.path("state/outputs/1").exists());
+        assert!(!a.path("state/job-1.lock").exists());
+        assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+        assert!(!a.path("state/job-1.lock").exists());
         assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
     }
 }
@@ -1736,4 +1741,25 @@ fn oversized_secret_store_fails_before_create() {
         a.launch(2, "secrets: [HF_TOKEN]"),
         AgentReply::Launched { .. }
     ));
+}
+
+#[test]
+fn missing_live_attempt_needs_a_durable_fence_before_cleanup() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    fs::remove_file(a.path(&format!("{:056x}00000001.container", 1))).unwrap();
+    a.write("state/outputs/1/file", "retained");
+    assert_eq!(a.call(collect(&l)), AgentReply::NotFound);
+    assert!(a.path("state/outputs/1/file").exists());
+    assert!(matches!(
+        a.call(AgentCommand::Fence {
+            attempt: l.attempt,
+            digest: l.resolved.digest.clone(),
+            grace_period: 1
+        }),
+        AgentReply::Fenced { .. }
+    ));
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    assert!(!a.path("state/outputs/1").exists());
 }

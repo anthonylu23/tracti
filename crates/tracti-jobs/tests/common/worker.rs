@@ -355,7 +355,8 @@ fn disabled_worker_retains_control_and_reads_until_collection() {
         assert_eq!(call(bad), AgentReply::Invalid);
     }
     assert_eq!(call(collect.clone()), AgentReply::Collected);
-    for cmd in [collect, wait, logs, manifest, read("run/data", 0, 1)] {
+    assert_eq!(call(collect), AgentReply::Collected);
+    for cmd in [wait, logs, manifest, read("run/data", 0, 1)] {
         assert_eq!(call(cmd), AgentReply::NotFound);
     }
     w.set_enabled(true);

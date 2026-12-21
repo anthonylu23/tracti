@@ -201,10 +201,17 @@ impl Session<'_> {
     // this lock while holding launch.lock. Launch itself checks the durable
     // stop/collection intent and can refuse immediately.
     fn job_lock(&mut self, job: JobId) -> Result<File> {
-        self.unlock();
-        let lock = operation_lock(&self.root.join(format!("job-{}.lock", job.0)))?;
-        self.relock()?;
-        Ok(lock)
+        use std::os::unix::fs::MetadataExt;
+        loop {
+            self.unlock();
+            let lock = operation_lock(&self.root.join(format!("job-{}.lock", job.0)))?;
+            self.relock()?;
+            // A waiter may have opened the retired inode before its owner
+            // unlinked it. Never operate until we hold the published lock.
+            if lock.metadata()?.nlink() != 0 {
+                return Ok(lock);
+            }
+        }
     }
 
     fn snapshot<T>(
@@ -690,8 +697,46 @@ impl Session<'_> {
     fn collect(&mut self, attempt: AttemptId, digest: String) -> Result<AgentReply> {
         let _operation = self.job_lock(attempt.job)?;
         let name = attempt.container_name();
+        if !valid_digest(&digest) {
+            return Ok(AgentReply::Invalid);
+        }
+        let Some(record) = self.journal.attempts.get(&name) else {
+            return Ok(AgentReply::NotFound);
+        };
+        if record.digest().is_some_and(|d| d != digest) {
+            return Ok(AgentReply::Invalid);
+        }
+        if matches!(record, Record::Collected { .. }) {
+            self.retire_lock(attempt.job);
+            return Ok(AgentReply::Collected);
+        }
         let owned = self.find(attempt)?;
         match self.journal.attempts.get(&name) {
+            Some(Record::Accepted {
+                stopped: true,
+                digest: expected,
+                reservation,
+                ..
+            }) if owned.is_none() && *expected == digest => {
+                self.record(
+                    attempt,
+                    Record::Collecting {
+                        digest: digest.clone(),
+                        reservation: reservation.clone(),
+                    },
+                )?;
+            }
+            Some(Record::Fenced { .. }) if owned.is_none() => {
+                // A never-started container may already be gone. Persist
+                // the same retryable output-only intent used after removal.
+                self.record(
+                    attempt,
+                    Record::CleanupFailed {
+                        digest: digest.clone(),
+                        errno: None,
+                    },
+                )?;
+            }
             Some(
                 Record::Collecting {
                     digest: expected, ..
@@ -732,7 +777,8 @@ impl Session<'_> {
             self.cli().remove(&item)?;
         }
         let cleanup = if last {
-            files::clean(&self.root, attempt.job)
+            fs::create_dir_all(self.root.join("outputs"))
+                .and_then(|()| files::clean(&self.root, attempt.job))
         } else {
             Ok(())
         };
@@ -746,7 +792,19 @@ impl Session<'_> {
             return Ok(AgentReply::OutputCleanupFailed { attempt, errno });
         }
         self.record(attempt, Record::Collected { digest })?;
+        self.retire_lock(attempt.job);
         Ok(AgentReply::Collected)
+    }
+
+    // Called with both locks held. A waiter rechecks the link count after
+    // acquiring both. Only durable fences and retirement markers may remain.
+    fn retire_lock(&self, job: JobId) {
+        let prefix = format!("tracti-{}-a", job.0);
+        if self.journal.attempts.iter().all(|(k, r)| {
+            !k.starts_with(&prefix) || matches!(r, Record::Collected { .. } | Record::Fenced { .. })
+        }) {
+            let _ = fs::remove_file(self.root.join(format!("job-{}.lock", job.0)));
+        }
     }
 }
 
