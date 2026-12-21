@@ -322,3 +322,85 @@ fn retries_a_busy_address_without_blocking_another_or_shutdown() {
     assert_eq!(log.matches(&format!("listening on {addr}")).count(), 1);
     assert_eq!(log.matches("refused invalid").count(), 1);
 }
+
+fn material(f: &Fixture) -> Vec<Vec<u8>> {
+    ["jobs.token", "tls/key.der", "tls/cert.der"]
+        .map(|name| fs::read(f.0.path().join("state/orchestrator").join(name)).unwrap())
+        .into()
+}
+
+#[test]
+fn bearer_has_exact_mode_despite_restrictive_umask() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    f.token(&[], true);
+    let cmd = f.cmd();
+    let shell = Command::new("/bin/sh")
+        .args(["-c", "umask 0777; exec \"$0\" jobs token --rotate", CLI])
+        .env_clear()
+        .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+        .output()
+        .unwrap();
+    assert!(shell.status.success());
+    assert_eq!(
+        fs::metadata(f.0.path().join("state/orchestrator/jobs.token"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+}
+
+#[test]
+fn failed_bearer_write_removes_only_its_stage() {
+    let f = Fixture::new();
+    f.token(&[], true);
+    let before = material(&f);
+    let dir = f.0.path().join("state/orchestrator");
+    fs::write(dir.join(".token-unrelated"), "leave").unwrap();
+    let cmd = f.cmd();
+    let shell = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 0; exec \"$0\" jobs token --rotate",
+            CLI,
+        ])
+        .env_clear()
+        .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+        .output()
+        .unwrap();
+    assert!(!shell.status.success());
+    assert!(material(&f) == before);
+    assert_eq!(fs::read(dir.join(".token-unrelated")).unwrap(), b"leave");
+    assert_eq!(
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b".token-"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unusable_bearer_prevents_tls_replacement() {
+    let f = Fixture::new();
+    f.token(&[], true);
+    fs::write(f.0.path().join("state/orchestrator/jobs.token"), "invalid").unwrap();
+    let before = material(&f);
+    f.token(&["--rotate-tls"], false);
+    assert!(material(&f) == before);
+}
+
+#[test]
+fn state_directories_require_exact_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.token(&[], true);
+    for name in ["state/orchestrator", "state"] {
+        let path = f.0.path().join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o1700)).unwrap();
+        f.token(&[], false);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}

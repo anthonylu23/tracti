@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     fs::{self, File},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
 };
@@ -15,8 +15,11 @@ pub(super) const TOKEN: &str = "jobs.token";
 pub(super) fn token(dir: &Path, rotate: bool, rotate_tls: bool) -> Result<String> {
     let lock = File::open(dir)?;
     lock.lock()?;
-    let pin = super::tls::provision(&lock, dir, rotate_tls)?;
     let path = dir.join(TOKEN);
+    if rotate_tls {
+        JobToken::read(&path).context("check the existing jobs bearer before rotating TLS")?;
+    }
+    let pin = super::tls::provision(&lock, dir, rotate_tls)?;
     if rotate || !path.try_exists()? {
         let tmp = dir.join(format!(".token-{}", super::submit::nonce()?));
         let mut file = File::options()
@@ -24,14 +27,22 @@ pub(super) fn token(dir: &Path, rotate: bool, rotate_tls: bool) -> Result<String
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        writeln!(
-            file,
-            "{}{}",
-            super::submit::nonce()?,
-            super::submit::nonce()?
-        )?;
-        file.sync_all()?;
-        fs::rename(tmp, &path)?;
+        let publish = (|| -> Result<()> {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            writeln!(
+                file,
+                "{}{}",
+                super::submit::nonce()?,
+                super::submit::nonce()?
+            )?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
         lock.sync_all()?;
     }
     Ok(format!("tj1.{}.{pin}", JobToken::read(&path)?.expose()))

@@ -169,9 +169,9 @@ impl LocalJobs {
             let meta = fs::symlink_metadata(path).map_err(ApiError::internal)?;
             if !meta.is_dir()
                 || meta.uid() != rustix::process::geteuid().as_raw()
-                || meta.mode() & 0o077 != 0
+                || meta.mode() & 0o7777 != 0o700
             {
-                return Err(ApiError::invalid("jobs state directory must be private"));
+                return Err(ApiError::invalid("jobs state directory must be private (0700)"));
             }
         }
         dir.canonicalize().map_err(ApiError::internal)
