@@ -122,6 +122,20 @@ fn late_fence_does_not_reorder_jobs_and_charges_exactly_once() {
     q.tick().unwrap();
     held(&q, 0, true);
     time.set(80);
+    // Inspect now sees the exit, but no fence acknowledgement has
+    // extended the attempt's outcome window past the forced loss.
+    w.lose_next_stop_reply();
+    q.tick().unwrap();
+    let late = q
+        .stats(&JobStatsQuery {
+            since: Some(at(41)),
+            until: Some(at(49)),
+        })
+        .unwrap();
+    for group in [&late.projects["alpha"], &late.nodes["node"]] {
+        assert_eq!(group.core_ms, 8);
+        assert!(group.jobs.is_empty() && group.attempts.is_empty());
+    }
     q.tick().unwrap();
     held(&q, 0, false);
     let row = &q.list().unwrap()[0];
@@ -1061,6 +1075,48 @@ fn retired_launch_reply_writes_no_evidence_after_reenrollment() {
         detail.attempts[0].exit.as_ref().unwrap().finished_at,
         at(100)
     );
+}
+
+#[test]
+fn timing_only_exit_preserves_window_counts_during_cancellation() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let gate = Arc::new(Snapshot {
+        w: time.worker(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = time.open(&dir, gate.clone()).serving();
+    let id = q.submit(&request("pending")).unwrap().id;
+    q.tick().unwrap();
+    time.set(100);
+    gate.w.finish(attempt(id), 0);
+    time.set(200);
+    gate.armed.store(true, SeqCst);
+    let window = JobStatsQuery {
+        since: Some(at(120)),
+        until: Some(at(180)),
+    };
+    let before = thread::scope(|s| {
+        s.spawn(|| q.tick().unwrap());
+        gate.ready.wait();
+        let result = q.cancel(id).and_then(|_| q.stats(&window));
+        gate.resume.wait();
+        result.unwrap()
+    });
+    let after = q.stats(&window).unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::CancelRequested);
+    held(&q, 1, false);
+    for totals in [&before, &after] {
+        for group in [&totals.projects["alpha"], &totals.nodes["node"]] {
+            assert_eq!(group.jobs, [(JobState::CancelRequested, 1)].into());
+            assert_eq!(group.attempts, [(AttemptState::CancelRequested, 1)].into());
+        }
+    }
+    assert_eq!(before.nodes["node"].core_ms, 60);
+    assert_eq!(after.nodes["node"].core_ms, 0);
+    check_interval(&dir, &q, id, 0, Some(100), 100);
 }
 
 #[test]

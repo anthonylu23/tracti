@@ -813,17 +813,18 @@ event sequence, including contradictions. Skip unchanged inventory
 readings. A timing-only event uses the internal reason `"timing"` and
 fires the accounting trigger without changing job state. Exclude it from
 public transition history, stop acknowledgements and expiry decisions.
+It updates only the runtime endpoints in stats. The transition history
+determines which windows count the attempt and job.
 Evidence survives removal. A confirmed interval contributes its duration
 even if the state transition is still pending.
 
 Launch, Inspect, Wait, Stop and Fence replies carry an optional
 `AgentResponse.worker_now` sampled after the operation. Capture receipt
-as the transport returns, before any lock or database wait. Across queue
-handles, the first identity-checked reply to commit fixes the endpoint
-and both conversions of the same worker reading fall within the error
-bound below. For each endpoint use the first accepted reply reporting it.
-Add that reply's
-`receipt − worker_now` to the reading, or use the raw reading when an
+as the transport returns, before any lock or database wait. For each
+endpoint use the first accepted reply reporting it. Across queue handles,
+the first identity-checked reply to commit fixes the endpoint and both
+conversions of the same worker reading fall within the error bound below.
+Add that reply's `receipt − worker_now` to the reading, or use it raw when an
 older v1 worker omits the sample. Clamp start between dispatch and
 receipt, and exit between start (dispatch if absent) and receipt.
 If the queue clock moves backwards past the lower bound, use that

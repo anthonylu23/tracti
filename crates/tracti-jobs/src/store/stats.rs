@@ -28,7 +28,7 @@ struct Execution {
     dispatched: i64,
     started: Option<i64>,
     finished: Option<i64>,
-    closed: Option<i64>,
+    count_until: Option<i64>,
     state: AttemptState,
     cpus: u32,
     bytes: u64,
@@ -87,6 +87,17 @@ impl History {
     }
 
     fn record(&mut self, r: &Row<'_>, w: &Window) -> Result<()> {
+        // Only transitions establish the window for outcome counts.
+        if r.get::<_, bool>("timing")? {
+            let number = r.get::<_, u32>("number")?;
+            let attempt = self
+                .attempts
+                .get_mut(&number)
+                .ok_or_else(|| anyhow::anyhow!("timing before dispatch"))?;
+            attempt.started = r.get("started")?;
+            attempt.finished = r.get("finished")?;
+            return Ok(());
+        }
         let at = r.get("at")?;
         self.state = field(r, r.as_ref().column_index("state")?)?;
         if self.state.finished() {
@@ -105,8 +116,9 @@ impl History {
             return Ok(());
         };
         let old = self.attempts.get(&number);
+        let finished = r.get("finished")?;
         let closed = old
-            .and_then(|a| a.closed)
+            .and_then(|a| a.count_until)
             .or_else(|| (self.state.finished() || self.state == JobState::Queued).then_some(at));
         self.attempts.insert(
             number,
@@ -114,8 +126,8 @@ impl History {
                 node: r.get("node")?,
                 dispatched: r.get("dispatched")?,
                 started: r.get("started")?,
-                finished: r.get("finished")?,
-                closed,
+                finished,
+                count_until: closed.map(|at| finished.unwrap_or(at)),
                 state: field(r, r.as_ref().column_index("attempt_state")?)?,
                 cpus: r.get("cpus")?,
                 bytes: r.get::<_, String>("memory")?.parse()?,
@@ -133,22 +145,21 @@ impl History {
         let mut touched = BTreeSet::new();
         for a in self.attempts.values() {
             let ms = a.runtime(w);
-            let attempted =
-                ms > 0 || w.touches(a.dispatched, a.finished.or(a.closed).unwrap_or(w.end));
-            if !attempted && a.wait == 0 {
+            let attempted = w.touches(a.dispatched, a.count_until.unwrap_or(w.end));
+            let count_job = attempted || a.wait > 0;
+            if !count_job && ms == 0 {
                 continue;
             }
             let project = out.projects.entry(self.project.clone()).or_default();
             let node = out.nodes.entry(a.node.clone()).or_default();
-            if touched.insert(&a.node) {
+            if count_job && touched.insert(&a.node) {
                 *node.jobs.entry(self.state).or_default() += 1;
             }
             add_wait(&mut node.queue_wait_ms, a.wait)?;
-            if !attempted {
-                continue;
-            }
             for totals in [project, node] {
-                *totals.attempts.entry(a.state).or_default() += 1;
+                if attempted {
+                    *totals.attempts.entry(a.state).or_default() += 1;
+                }
                 for (value, amount) in [
                     (&mut totals.core_ms, u64::from(a.cpus)),
                     (&mut totals.memory_byte_ms, a.bytes),
@@ -191,10 +202,11 @@ impl Db<'_> {
             projects: BTreeMap::new(),
             nodes: BTreeMap::new(),
         };
-        let mut stmt = self
-            .0
-            .prepare("SELECT * FROM job_accounting ORDER BY job,seq")?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = self.0.prepare(
+            "SELECT h.*, e.reason=? AS timing FROM job_accounting h
+             JOIN events e USING(seq) ORDER BY h.job,h.seq",
+        )?;
+        let mut rows = stmt.query([TIMING])?;
         let mut row = rows.next()?;
         while let Some(first) = row {
             let id = first.get::<_, i64>("job")?;
