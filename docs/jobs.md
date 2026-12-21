@@ -166,7 +166,10 @@ tracti jobs fetch 1 --to results
 
 Use the job ID returned by submit. `plan` packages locally and shows
 the resolved input, hashes, eligible nodes and exclusion reasons. It
-makes no reservation or upload. Before uploading, `submit` checks your
+makes no reservation or upload. A plan pinned with `--node` contacts
+only that worker. When a worker is busy or offline, an unpinned plan
+can still show candidates elsewhere. Check the `excluded` entries for
+`unreachable`. Before uploading, `submit` checks your
 key and queue limit. It checks them again when enqueueing.
 Reuse the same key to retry a submission. A different resolved job under
 the same key fails. Without a key each invocation generates a fresh one.
@@ -319,11 +322,14 @@ disk quota. The fence journal persists.
   GPU pools. A question mark means unknown. A pending fence is shown
   separately from other inventory conflicts. JSON includes device names
   when reported and `in_pool` for each GPU. A visible GPU alone does
-  not enable GPU jobs. Use `nodes probe` to contact workers.
+  not enable GPU jobs. Use `nodes probe` to contact workers. Check each
+  result separately. A worker with both remote request slots occupied
+  reports `unreachable` for that probe.
 - `nodes remove NODE` requires all active reservations to clear. Fetch or
   remove finished jobs first if possible. An SSH route can be retired
   with a pending forced-loss fence. Re-enrolling the same worker restores
-  access to retained data and still requires that fence. Local routes
+  access to retained logs and outputs even under a new node name. The
+  same fence is still required. Local routes
   require all fences to clear before removal.
 - A missing, unconfirmed or ambiguous launch blocks placement on the node.
   A matching later observation can restore progress. Use `show ID` to find
@@ -338,8 +344,8 @@ disk quota. The fence journal persists.
   establish one of the following.
   - The orchestrator cannot resolve the name or its TCP connection
     is refused, unreachable or times out.
-  - TCP connects and OpenSSH reports host-key verification failure.
-    Investigate key changes independently.
+  - TCP connects and OpenSSH reports a changed host key. A missing
+    known-host entry does not qualify. Investigate key changes independently.
   - SSH authenticates and the probe receives no answer by its deadline.
 
   A timeout proves only that no answer arrived. An unusable local key,
@@ -411,15 +417,18 @@ directly over the tailnet or loopback, never through a proxy. A wildcard
 listen address (`0.0.0.0` or `::`) disables job routes on **all**
 listeners unless `[orchestrator] allow_unspecified_listen = true`.
 Usage and scheduling continue independently. On each listener publishing
-job routes the server allows 256 concurrent connections and ten seconds
-for request headers. These limits apply to all new connections on that
-listener. With job routes disabled the usual usage listener applies.
+job routes the server allows 256 concurrent connections, up to 32 per
+peer address. All loopback addresses share one allowance. Each new request
+has ten seconds for headers, including idle time after the last response,
+and ten seconds for the body. These limits also apply to new usage
+connections there. With job routes disabled the usual usage listener applies.
 
 Job routes require the token even on direct loopback. Otherwise the
 calling tailnet device must belong to the same login as the orchestrator.
 Shared and tagged devices are refused. Usage `--allow-login` and
-`allow_logins` grant no job rights. Networked containers may reach the
-port under the host's identity. Protect the second credential accordingly.
+`allow_logins` grant no job rights. A job with networking can reach tailnet
+services as its worker machine, including this server's usage API and
+allocation writes. It cannot access job routes without the jobs token.
 A local relay that strips proxy headers leaves the token as the only
 evidence of who sent the request. A wrong token skips the identity query
 and may get a faster denial than a valid token from an ineligible peer.
@@ -465,7 +474,8 @@ These precautions start only after the shell launches the agent.
 
 First verify the worker's SSH host key independently and pin it in
 the orchestrator account's known hosts. Use a real hostname or address.
-Jobs ignore SSH configuration aliases, forwarding and agent identities.
+Worker SSH uses TCP port 22. Jobs ignore SSH configuration aliases,
+forwarding and agent identities.
 From the orchestrator, enroll and probe the worker.
 
 ```sh
@@ -536,7 +546,13 @@ unconfigured.
 
 If you have independently secured another endpoint, you can add
 `allow_unverified = ["https://queue.example.org:8443"]` under `[client]`.
-This bypasses the same-owner network check for that exact URL and allows
+The server must accept that exact host name. For this example its local
+host name would have to be `queue.example.org` and the endpoint would
+need separate TLS support. Plain `tracti serve` does not provide TLS.
+Job routes accept a single Host with an IP literal, `localhost`, the
+server's host name, its MagicDNS label or the full name reported by
+Tailscale at publication. Matching only the label of a full name fails.
+The client exception bypasses the same-owner network check for that exact URL and allows
 ordinary name resolution. You still have to register its token. The
 endpoint receives that credential and all submitted data. Plain HTTP on
 an untrusted network exposes both to anyone who can intercept traffic.

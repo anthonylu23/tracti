@@ -34,14 +34,19 @@ queue instead of ad hoc SSH and tmux. If it fails, report the error.
 Never put secrets in a job file.
 
 Run `tracti jobs plan -f job.yaml --json` first. Check the inputs, resources
-and eligible nodes. Then use `tracti jobs submit -f job.yaml --json` and the
+and eligible nodes. Use `--node NAME` to query only that worker. A busy
+or unreachable worker can appear as `unreachable` in `excluded` while
+other workers remain eligible. Check `tracti jobs nodes probe --json`
+for individual reachability. Then use `tracti jobs submit -f job.yaml --json` and the
 returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
 (base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
 Check consumption with `tracti jobs stats --since 7d --json`.
 
 Ask the user before submitting at `high` priority, cancelling or removing
 a job you did not submit, draining or resuming a node, or resolving a lost
-attempt.
+attempt. A missing known-host entry cannot establish forced loss. Verify a
+reported host-key change independently. Re-enrolling the same worker under
+another name restores access to retained logs and outputs.
 
 ## Time ranges
 

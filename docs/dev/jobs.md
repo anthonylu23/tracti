@@ -16,7 +16,7 @@ A queue needs an explicit controller id. `enabled` controls scheduling
 and HTTP publication. Opening a client, reading and enqueueing never
 acquire the scheduling lock. A route with `ssh = "local"` and no command
 represents the local worker. Production also accepts validated SSH
-destinations. Custom commands are refused.
+destinations on TCP port 22. Custom commands are refused.
 The injectable worker map remains available for contract tests.
 
 The controller uses `orchestrator/` under the private worker state root,
@@ -104,9 +104,9 @@ upload ranges against the same digest.
 Jobs commands share one reaper per process. Reserve one of 128 slots
 before spawning, including live children and those still awaiting reap.
 If the thread cannot start or the slots are full, refuse to spawn. The
-reaper polls outstanding children with `try_wait` every 10 ms. A stuck
-child retains its slot. The Docker daemon may already have received an
-operation.
+reaper polls outstanding children with `try_wait` every 10 ms. Only
+`Ok(None)` retains a slot. Exit or a wait error releases it. The Docker
+daemon may already have received an operation.
 Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
 the requested wait for Wait, 120 for Inspect, Collect, Logs and final
 artifact chunks, and 60 for other requests.
@@ -133,11 +133,14 @@ With jobs disabled use the original Axum server, usage router and HTTP
 settings. A startup listener delegates accepts to Axum until publication,
 then hands the listening socket to the jobs-enabled HTTP/1 server.
 Previously accepted sockets keep serving usage alone. On each enabled
-listener admit **256 concurrent connections** and give each request
-**ten seconds for headers** via Hyper's Tokio timer. Drop excess sockets
-before parsing. Both limits apply to new usage connections there too.
-The cap bounds resource use. It cannot guarantee availability under
-connection saturation.
+listener admit **256 concurrent connections** with **32 per peer IP**.
+Canonicalize IPv4-mapped addresses and pool all loopback addresses together.
+Drop excess sockets before parsing. Hyper's ten-second header timer also
+covers idle keep-alive between responses and the next request. Give the
+body stream ten seconds total from headers without buffering it before
+authentication. Refuse an event stream with an outstanding upload.
+These limits cover new usage connections on this listener too. Independent
+peers can still exhaust the global cap.
 
 All paths below are relative to `/v1/jobs`. The model owns the constants.
 Responses are the corresponding `JobsApi` results in JSON with the usual
@@ -203,7 +206,12 @@ All additions default to absent or false on old responses.
 ### Who can use it
 
 Reject browser origins, unrecognized hosts and proxy markers, including
-forwarded and Tailscale user headers. Require exactly one
+forwarded and Tailscale user headers. Require exactly one Host. Match
+`localhost`, IP literals (bracket IPv6), an exact local host name, the
+local MagicDNS label or the full `Self.DNSName` read from bounded Tailscale
+status at publication. Ignore case and allow an optional decimal port.
+A short label alone cannot authorize another tailnet's full name.
+The usage browser guard retains its original rules. Require exactly one
 `Authorization: Bearer …` header. The companion loads the token before
 publication. A dedicated thread rereads it at 100 ms intervals outside
 the comparison lock. A failed read clears the token and a sample aged
@@ -215,9 +223,11 @@ Only a matching credential can acquire a permit. Reserve 32 for queue
 operations and a separate 16 for plan, node enrollment and probe, logs,
 manifests, output reads and both forced-loss checks. Limit these worker
 exchanges to two per destination on the HTTP handle. Fleet reads take
-a slot for each destination while querying it. Refuse excess work with
-503. The scheduler uses independent per-worker paths. Non-loopback owner
-checks run on dedicated threads bounded by the permits. No request
+a slot for each destination while querying it. A busy destination alone
+appears as `unreachable` in plan exclusions and probe results. Other
+workers can still answer. Refuse excess individual calls and exhausted
+request pools with 503. The scheduler uses independent per-worker paths.
+Non-loopback owner checks run on dedicated threads bounded by the permits. No request
 reaches the blocking pool used for usage until authentication succeeds.
 Limit the body to ten seconds and 1 MiB. Run decoding, synchronous
 dispatch and encoding on the blocking pool.
@@ -241,7 +251,8 @@ bearer as the sole evidence. Do not expose such a relay. Count failed
 credential attempts by canonical address in 60-second windows, keeping
 at most 4096 records. After 16 failures delay further credential denials
 by 100 ms, with up to 32 delayed responses across addresses. Further
-denials return immediately with `Connection: close`. A correct credential
+denials return immediately. All matched job routes close the connection
+on 4xx responses, including early denials. A correct credential
 never consumes or depends on that failure budget.
 
 Replace caller-supplied submitter, machine and transport for plan,
@@ -337,7 +348,8 @@ and output chunks at 128 KiB,
 node listings at 4 MiB, job detail at 8 MiB, job lists at 32 MiB and
 other results at 2 MiB. Successful job-specific calls include
 `x-tracti-job` and attempt-specific calls also include `x-tracti-attempt`,
-including logs. Require matching headers and verify identities carried
+including logs. Numeric job IDs beyond SQLite's signed 64-bit range
+give 404. Require matching headers and verify identities carried
 in JSON, including detail attempts, digests, event references, manifests
 and named nodes. Log chunks add an optional length to the existing byte payload.
 
@@ -370,8 +382,10 @@ Pending requests need a scheduler for automatic retry.
 On an unavailable or interrupted reply retry once with identical bytes
 for submit, preflight, job detail and chunk or manifest transfers. The
 same submit key reaches the queue, even if the first reply was lost after
-commit. Advance offsets only on confirmation. The CLI checks lengths,
-offsets and available hashes before publishing downloads. A fresh
+commit. Advance offsets only on confirmation. The shared client validates
+each output chunk against the requested limit and offset, including
+progress and checked addition. The CLI also
+checks manifest sizes and available hashes before publishing downloads. A fresh
 invocation starts transfers at zero. Use an explicit key when retrying
 a submission across invocations.
 
@@ -412,8 +426,10 @@ no leading dash) before spawning system `ssh` or `TRACTI_SSH`. No job field
 enters argv. Ignore SSH configuration, require strict known host checks
 and the dedicated private identity, disable the agent, forwarding and
 PTY, use public-key batch mode, a five-second connect timeout and
-keepalives. Send protocol v1 on pipes. Reap failed children and terminate
-their process groups. Only a proven failure before writing can be
+keepalives. Both normal and probe SSH children run with `LC_ALL=C` and
+`SHELL=/bin/sh`, without `ENV` or `BASH_ENV`. This also fixes the shell
+for the probe's LocalCommand. Send protocol v1 on pipes. Reap failed
+children and terminate their process groups. Only a proven failure before writing can be
 `NotSent`. After one byte even a host key error, disconnect or invalid
 reply leaves a launch uncertain. Hold its reservation until matching
 inspection evidence or explicit resolution. A separate fresh probe
@@ -456,7 +472,8 @@ After committing reservations, deliver in order per worker concurrently
 across workers. Only join finished batches. Exclude unfinished batches
 from unsent recovery and their workers from new inspections until delivery
 finishes. Background work retains the scheduler lock. Explicit plan and
-probe requests also query workers concurrently.
+probe requests also query workers concurrently. A plan contacts only
+workers named in placement when that list is nonempty.
 
 Only `PutArtifact`, `ReadOutput` and `Logs` share a serial session per
 handle and generation. Retire it at 256 requests or 15 seconds idle.
@@ -753,14 +770,22 @@ For SSH allow 25 seconds overall. Check private key ownership and mode,
 then require `ssh-keygen -y` to read the Ed25519 key without a passphrase
 (three seconds). Resolve names with `/usr/bin/getent ahosts` (three
 seconds). A missing name qualifies. For literal IPs skip name resolution.
-Try the stream addresses on TCP port 22 with a shared five seconds.
+Deduplicate stream addresses in resolver order. Split the remaining
+five-second TCP budget equally among the addresses still to try on port 22.
+Any connection rules out TCP loss evidence.
 Only classified failures across all addresses qualify as refusal,
 unreachability or timeout. After a successful connection use a new
 OpenSSH child with `LC_ALL=C` and up to 15 seconds for Hello. Accept only
 these two outcomes.
 
-- Exit 255 with empty stdout and the exact final diagnostic
-  `Host key verification failed.` in at most 16 KiB of stderr.
+- Exit 255 with empty stdout and at most 16 KiB of stderr. Require the
+  exact `REMOTE HOST IDENTIFICATION HAS CHANGED!` warning banner, then
+  the final two lines `Host key for HOST has changed and you have requested strict checking.`
+  and `Host key verification failed.`. The missing-entry diagnostic
+  (`No … host key is known`) does not qualify. Wording comes from the
+  installed OpenSSH_10.2p1 Ubuntu-2ubuntu3.8 client in the C locale.
+  Confirm these diagnostics and LocalCommand ordering with a real sshd
+  during qualification.
 - A live process at deadline after delivery of Hello, with exactly the
   fixed authentication marker printed by the probe's OpenSSH local
   command and no worker bytes.
@@ -809,9 +834,13 @@ control of the state transition. Concurrent exchanges on one handle
 serialize evidence storage after sampling receipt.
 
 `worker_times` retains raw readings, worker sample and queue receipt by
-event sequence, including contradictions. Skip unchanged inventory
-readings. A timing-only event uses the internal reason `"timing"` and
-fires the accounting trigger without changing job state. Exclude it from
+event sequence. Keep the first reading that supplies each endpoint,
+plus at most four additional changed readings per attempt. Count across
+all reply types using durable rows, including through restarts and job
+removal. An exhausted evidence allowance never prevents a first endpoint
+or a state transition. Skip unchanged readings. A timing-only event uses
+the internal reason `"timing"` and fires the accounting trigger without
+changing job state. Exclude it from
 public transition history, stop acknowledgements and expiry decisions.
 It updates only the runtime endpoints in stats. The transition history
 determines which windows count the attempt and job.
@@ -866,9 +895,10 @@ other reads and writes on that connection.
 
 ## Output access and retention
 
-`JobsApi::output_manifest` and `read_output` route by the attempt's durable
-worker identity. Validate the echoed attempt, manifest bounds and digest
-syntax, and check each chunk's length, progress and next offset. The CLI
+`JobsApi::logs`, `output_manifest` and `read_output` route by the attempt's
+durable worker identity even if its current enrollment name has changed.
+Validate the echoed attempt, manifest bounds and digest syntax, and check
+each chunk's length, progress and next offset. The CLI
 refuses truncated manifests and sums sizes in u128 before any writes.
 The default maximum is 10 GiB, adjustable with `--max-size`. The target
 tree must be private to the writer and remain in place. Fetch walks pinned directories, rejects
@@ -973,9 +1003,10 @@ the protocol, request id and controller id. Replies echo protocol and
 request id. A serialized JSON frame is at most 1 MiB. Controller ids are
 nonblank and at most 1024 UTF-8 bytes. Compact JSON for the resolved
 `[spec, artifact]` digest input is at most 512 KiB. Node names, worker ids
-and GPU device ids are nonempty and at most 128 UTF-8 bytes each. The
-worker may advertise at most 512 GPU ids and 512 device readings. These
-bounds leave room for JSON escaping even if every device is reserved.
+and GPU device ids are nonempty and at most 128 UTF-8 bytes each. Optional
+GPU names also have a 128-byte limit. The worker may advertise at most
+512 GPU ids and 512 device readings. These bounds leave room for JSON
+escaping even if every device is reserved.
 Check node names during enrollment and placement validation. Reject
 oversized identifiers and device lists in Hello or inventory as protocol
 errors before the worker can influence placement, provisional reservations
@@ -1066,7 +1097,8 @@ during launch, missing evidence and delayed delivery.
 Job commands bypass the usage engine entirely. The following environment
 settings apply to the ordinary local agent. Forced mode uses the fixed
 [SSH worker rules](#ssh-worker-transport).
-Each request rereads `jobs.toml` under the worker lock. `TRACTI_JOBS_CONFIG`
+Each request rereads `jobs.toml`. Hello uses a read-only journal snapshot
+and the other commands take the worker lock. `TRACTI_JOBS_CONFIG`
 overrides its path. Otherwise use the directory of `TRACTI_CONFIG`, falling
 back to `$XDG_CONFIG_HOME/tracti` or `~/.config/tracti`. No worker settings
 go in the usage config. Unknown fields fail at every level. An absent file
@@ -1120,7 +1152,11 @@ worker unavailable. Status fails and agent exchanges return
 pre-integration test journals. Use matching builds for protocol 1.
 
 - `launch.lock` protects policy and journal transitions, admission and
-  create/start across processes. The CLI receives no lock descriptor.
+  create/start across processes. Hello reads the atomically published
+  journal without waiting behind create or start. A missing journal still
+  needs locked initialization. Recheck worker and controller identity
+  after probing status so a concurrent enrollment cannot expose foreign
+  capabilities. The CLI receives no lock descriptor.
   Inventory and host probes run outside it. The worker rereads the journal
   and policy under lock and repeats sampling if either changed. After four
   unstable snapshots the exchange returns unavailable, including during Wait.
