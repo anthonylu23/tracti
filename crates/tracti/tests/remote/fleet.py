@@ -110,6 +110,24 @@ def environment(host):
                 TRACTI_TEST_SSH_EXPIRY=str(root/'deadline'), TRACTI_DOCKER='/usr/bin/false', TOKIO_WORKER_THREADS='2')
 
 
+def check_trace(trace, *fields):
+    # A single run can log over 300,000 distinct eight-digit hex windows
+    # in rustls handshake fields. Check 16 digits everywhere, including
+    # those fields, and keep the eight-digit check for all other output.
+    # Also check hex dumps of eight ASCII bytes across whitespace.
+    compact = re.sub(rb'\s', b'', trace.lower())
+    short = b''.join(re.sub(rb'[0-9a-f]{64,}', b'-', line)
+                     if b'rustls::' in line else line
+                     for line in trace.splitlines(keepends=True))
+    for field in fields:
+        assert len(field) == 64
+        for i in range(len(field) - 15):
+            assert field[i:i+16] not in trace
+        for i in range(len(field) - 7):
+            part = field[i:i+8]
+            assert part not in short and part.hex().encode() not in compact
+
+
 def call(*args, host=client, status=0, trace=False, stdin=None):
     env = environment(host)
     if trace:
@@ -119,11 +137,7 @@ def call(*args, host=client, status=0, trace=False, stdin=None):
         assert token not in proc.stderr and token not in proc.stdout
         assert pin not in proc.stderr and pin not in proc.stdout
     if trace:
-        compact = re.sub(rb'\s', b'', proc.stderr.lower())
-        for i in range(len(token) - 7):
-            part = token[i:i+8]
-            assert part not in proc.stderr
-            assert part.hex().encode() not in compact
+        check_trace(proc.stderr, token, pin)
     assert proc.returncode == status, (args, proc.returncode, proc.stderr[-500:])
     return proc
 
@@ -848,6 +862,7 @@ def locked_defaults():
 if scenario == 'fake':
     locked_defaults()
 setup()
+bearers = {token}
 if real:
     assert not containers()
 log = (server / 'log').open('wb')
@@ -903,6 +918,7 @@ try:
     credential.chmod(0o600)
     old = token
     prefix, token, same = call('token', '--rotate', host=server).stdout.strip().split(b'.')
+    bearers.add(token)
     assert same == pin and prefix == b'tj1'
     assert token != old
     # Wait for the periodic reader to observe the new credential. A
@@ -980,8 +996,7 @@ finally:
             docker('rm', '--force', '--volumes', cid)
         assert not containers()
     trace = (server / 'log').read_bytes()
-    compact = re.sub(rb'\s', b'', trace.lower())
-    for secret in [token, pin, globals().get('old', token)]:
-        for i in range(len(secret) - 7):
-            part = secret[i:i+8]
-            assert part not in trace and part.hex().encode() not in compact
+    check_trace(trace, pin, *(bearers | {token}))
+    key = (jobs_tls.Connection.directory / 'key.der').read_bytes()
+    assert key not in trace and key.hex().encode() not in trace.lower()
+    assert base64.b64encode(key) not in trace
