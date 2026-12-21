@@ -160,7 +160,21 @@ pub struct Attempt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LossEvidence {
+    ConnectionRefused,
+    NetworkUnreachable,
+    ConnectionTimeout,
+    NameUnresolved,
+    HostKeyFailure,
+    AuthenticatedTimeout,
+    TransportUnreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_evidence: Option<LossEvidence>,
     pub at: DateTime<Utc>,
     pub state: JobState,
     pub attempt: Option<AttemptId>,
@@ -297,6 +311,15 @@ pub trait JobsApi {
     fn cancel(&self, id: JobId) -> ApiResult<Job>;
     /// Owner resolution after a matching worker fence acknowledgement.
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
+    /// Probe only. The mutating call repeats the probe after confirmation.
+    fn loss_evidence(&self, _: AttemptId) -> ApiResult<LossEvidence> {
+        Err(crate::ApiError::unavailable("loss probe unavailable"))
+    }
+    fn confirm_loss(&self, _: AttemptId, _: LossEvidence) -> ApiResult<Job> {
+        Err(crate::ApiError::unavailable(
+            "loss confirmation unavailable",
+        ))
+    }
     /// Owner override requiring an unreachable worker at the time of the call.
     fn force_resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job>;
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk>;
@@ -331,6 +354,7 @@ pub mod routes {
     /// POST, owner only.
     pub const RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/resolve-lost";
     /// POST, owner only.
+    pub const LOSS_EVIDENCE: &str = "/v1/jobs/{id}/attempts/{number}/loss-evidence";
     pub const FORCE_RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/force-resolve-lost";
     pub const LOGS: &str = "/v1/jobs/{id}/logs";
     pub const PROBE: &str = "/v1/jobs/probe-nodes";

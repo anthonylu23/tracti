@@ -570,6 +570,9 @@ fn show(detail: &JobDetail) {
     }
     println!("Recent events");
     for e in &detail.events[detail.events.len().saturating_sub(10)..] {
+        if let Some(evidence) = &e.loss_evidence {
+            println!("  Loss evidence  {}", describe(evidence));
+        }
         println!(
             "  {}  {:?}  {}",
             time(e.at),
@@ -616,11 +619,29 @@ fn nodes(items: &[JobNode]) {
     println!("{table}");
 }
 
-fn confirm(a: AttemptId, force: bool) -> Result<()> {
+fn describe(e: &LossEvidence) -> &'static str {
+    match e {
+        LossEvidence::ConnectionRefused => "TCP connection refused",
+        LossEvidence::NetworkUnreachable => "TCP destination unreachable",
+        LossEvidence::ConnectionTimeout => "TCP connection timed out",
+        LossEvidence::NameUnresolved => "SSH destination name did not resolve",
+        LossEvidence::HostKeyFailure => "SSH host-key verification failed",
+        LossEvidence::AuthenticatedTimeout => "authenticated SSH probe timed out without a reply",
+        LossEvidence::TransportUnreachable => "worker transport reported unreachable",
+    }
+}
+fn confirm(api: &dyn JobsApi, a: AttemptId, force: bool) -> Result<Option<LossEvidence>> {
+    let mut expected = None;
     if force {
         eprintln!(
             "Forced loss requires a fresh failed probe (connection failure, timeout or host-key failure). It gives up proof that the worker stopped this attempt. The container may still be running. It may still execute or write outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
         );
+        let evidence = api.loss_evidence(a)?;
+        eprintln!(
+            "Evidence: {}. A timeout proves only that no answer arrived.",
+            describe(&evidence)
+        );
+        expected = Some(evidence);
     } else {
         eprintln!("Stop and fence this attempt, then mark the job lost without retry.");
     }
@@ -632,7 +653,7 @@ fn confirm(a: AttemptId, force: bool) -> Result<()> {
         matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y"),
         "aborted"
     );
-    Ok(())
+    Ok(expected)
 }
 
 fn client(
@@ -750,10 +771,14 @@ fn client(
             force,
             yes,
         } => {
-            if !yes {
-                confirm(*attempt, *force)?;
-            }
-            let result = if *force {
+            let expected = if !yes {
+                confirm(api, *attempt, *force)?
+            } else {
+                None
+            };
+            let result = if let Some(evidence) = expected {
+                api.confirm_loss(*attempt, evidence)?
+            } else if *force {
                 api.force_resolve_lost(*attempt)?
             } else {
                 api.resolve_lost(*attempt)?

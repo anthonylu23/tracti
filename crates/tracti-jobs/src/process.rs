@@ -27,9 +27,6 @@ impl Lease {
 #[derive(Default)]
 struct ExchangeState<'a> {
     lease: Option<&'a Lease>,
-    response: bool,
-    probe: bool,
-    exit: Option<i32>,
     #[cfg(feature = "test-deadlines")]
     expiry: Option<PathBuf>,
 }
@@ -136,7 +133,6 @@ impl ProcessWorker {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
-                Err(e) if state.probe && e.kind() == io::ErrorKind::BrokenPipe => break,
                 Err(e) => return Err(e),
             }
         }
@@ -159,7 +155,6 @@ impl ProcessWorker {
                     Ok(0) if keep_open => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(0) => eof = true,
                     Ok(n) => {
-                        state.response = true;
                         if output.len() + n > MAX_FRAME_BYTES + 1 {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
@@ -178,7 +173,6 @@ impl ProcessWorker {
                 }
             }
             if eof && let Some(status) = child.try_wait()? {
-                state.exit = status.code();
                 if status.success() && output.pop() == Some(b'\n') && !output.contains(&b'\n') {
                     return Ok(output);
                 }

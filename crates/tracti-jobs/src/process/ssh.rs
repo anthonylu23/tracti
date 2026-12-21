@@ -1,4 +1,5 @@
 //! Dedicated OpenSSH transport. Only replayable chunks share a connection.
+mod probe;
 use super::*;
 use std::{
     os::unix::fs::MetadataExt,
@@ -49,15 +50,26 @@ impl Endpoint {
             lease: self.lease.as_ref(),
             #[cfg(feature = "test-deadlines")]
             expiry: std::env::var_os("TRACTI_TEST_SSH_EXPIRY").map(Into::into),
-            ..Default::default()
         }
     }
     fn spawn(&self) -> Result<Child, TransportError> {
+        self.spawn_for(false)
+    }
+    fn spawn_for(&self, probe: bool) -> Result<Child, TransportError> {
         if !valid(&self.destination) || !private_key(&self.identity) || self.revoked() {
             return Err(TransportError::NotSent);
         }
         let program = std::env::var_os("TRACTI_SSH").unwrap_or_else(|| "ssh".into());
-        Command::new(program)
+        let mut command = Command::new(program);
+        if probe {
+            command.env("LC_ALL", "C").args([
+                "-o",
+                "PermitLocalCommand=yes",
+                "-o",
+                "LocalCommand=echo tracti-probe-authenticated",
+            ]);
+        }
+        command
             .args([
                 "-F",
                 "/dev/null",
@@ -97,7 +109,7 @@ impl Endpoint {
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if probe { Stdio::piped() } else { Stdio::null() })
             // Missing local program or identity does not prove a remote
             // worker is down. Never authorize forced loss on this evidence.
             .spawn()
@@ -286,37 +298,8 @@ impl SshWorker {
 }
 
 impl Worker for SshWorker {
-    fn unreachable(&self, hello: AgentRequest) -> bool {
-        // Only a fresh SSH connection failure or timeout without any
-        // response qualifies. Never infer this from a failed launch.
-        let end = Instant::now() + Duration::from_secs(15);
-        let Ok(mut data) = serde_json::to_vec(&hello) else {
-            return false;
-        };
-        data.push(b'\n');
-        let Ok(mut child) = self.endpoint.spawn() else {
-            return false;
-        };
-        let mut state = self.endpoint.progress();
-        state.probe = true;
-        let mut sent = false;
-        let result = ProcessWorker::exchange(
-            &self.endpoint.shutdown,
-            false,
-            &mut child,
-            &data,
-            &mut sent,
-            end,
-            &mut state,
-        );
-        let timeout = result
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
-            && state.expired(end);
-        if result.is_err() {
-            terminate(child)
-        }
-        !state.response && !self.endpoint.revoked() && (timeout || state.exit == Some(255))
+    fn loss_evidence(&self, hello: AgentRequest) -> Option<LossEvidence> {
+        self.endpoint.probe(hello)
     }
 
     fn call(&self, request: AgentRequest) -> Reply {

@@ -1,0 +1,230 @@
+//! A forced loss needs affirmative failure evidence, independent of launch
+//! delivery. No SSH diagnostic, key material or remote text enters an event.
+use super::*;
+use crate::docker::process::output;
+use LossEvidence::*;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+
+const AUTH: &[u8] = b"tracti-probe-authenticated\n";
+const DIAGNOSTICS: usize = 16 * 1024;
+
+enum Tcp {
+    Connected,
+    Failed(LossEvidence),
+}
+
+fn destination(host: &str, deadline: Instant) -> Option<Vec<SocketAddr>> {
+    // Integration builds use an ephemeral loopback listener even when
+    // testing an unresolved synthetic SSH name.
+    #[cfg(feature = "test-deadlines")]
+    if let Some(addr) = std::env::var_os("TRACTI_TEST_SSH_TCP") {
+        let addr: SocketAddr = addr.to_str()?.parse().ok()?;
+        return addr.ip().is_loopback().then_some(vec![addr]);
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, 22)]);
+    }
+    let (status, data) = output(
+        Command::new("/usr/bin/getent").args(["ahosts", host]),
+        deadline,
+        65536,
+    )
+    .ok()?;
+    if status.code() == Some(2) && data.is_empty() {
+        return Some(Vec::new());
+    }
+    if !status.success() {
+        return None;
+    }
+    let mut addresses = Vec::new();
+    for line in std::str::from_utf8(&data).ok()?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let ip = fields.next()?.parse().ok()?;
+        if fields.next()? == "STREAM" {
+            addresses.push(SocketAddr::new(ip, 22));
+        }
+    }
+    (!addresses.is_empty()).then_some(addresses)
+}
+
+fn tcp(addresses: Vec<SocketAddr>, end: Instant) -> Option<Tcp> {
+    let mut failure = NameUnresolved;
+    for addr in addresses {
+        let left = end.checked_duration_since(Instant::now())?;
+        let err = match TcpStream::connect_timeout(&addr, left) {
+            Ok(_) => return Some(Tcp::Connected),
+            Err(e) => e.kind(),
+        };
+        failure = match err {
+            io::ErrorKind::TimedOut => ConnectionTimeout,
+            io::ErrorKind::ConnectionRefused => ConnectionRefused,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                NetworkUnreachable
+            }
+            _ => return None,
+        };
+    }
+    Some(Tcp::Failed(failure))
+}
+
+impl Endpoint {
+    pub(super) fn probe(&self, hello: AgentRequest) -> Option<LossEvidence> {
+        let end = Instant::now() + Duration::from_secs(25);
+        if !valid(&self.destination) || !private_key(&self.identity) || self.revoked() {
+            return None;
+        }
+        // Validate the private key locally before even a failed TCP dial
+        // can qualify. Never prompt or retain ssh-keygen's public output.
+        let program = std::env::var_os("TRACTI_SSH_KEYGEN").unwrap_or_else(|| "ssh-keygen".into());
+        let (status, key) = output(
+            Command::new(program)
+                .args(["-y", "-P", "", "-f"])
+                .arg(&self.identity),
+            Instant::now() + Duration::from_secs(3),
+            4096,
+        )
+        .ok()?;
+        if !status.success() || !key.starts_with(b"ssh-ed25519 ") {
+            return None;
+        }
+        let host = self.destination.split_once('@')?.1;
+        let addresses = destination(host, Instant::now() + Duration::from_secs(3))?;
+        if self.revoked() {
+            return None;
+        }
+        if let Tcp::Failed(e) = tcp(addresses, Instant::now() + Duration::from_secs(5))? {
+            return (!self.revoked()).then_some(e);
+        }
+        let mut bytes = serde_json::to_vec(&hello).ok()?;
+        bytes.push(b'\n');
+        let mut child = self.spawn_for(true).ok()?;
+        let mut reaped = false;
+        let result = self.observe(
+            &mut child,
+            &bytes,
+            end.min(Instant::now() + Duration::from_secs(15)),
+            &mut reaped,
+        );
+        if !reaped {
+            terminate(child);
+        }
+        result.ok().flatten().filter(|_| !self.revoked())
+    }
+
+    fn observe(
+        &self,
+        child: &mut Child,
+        hello: &[u8],
+        end: Instant,
+        reaped: &mut bool,
+    ) -> io::Result<Option<LossEvidence>> {
+        let mut input = child.stdin.take().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        fcntl_setfl(&input, OFlags::NONBLOCK)?;
+        fcntl_setfl(&out, OFlags::NONBLOCK)?;
+        fcntl_setfl(&err, OFlags::NONBLOCK)?;
+        let state = self.progress();
+        let delivered = match state.write(|| input.write(hello)) {
+            Ok(n) => n == hello.len(),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+            Err(e) => return Err(e),
+        };
+        drop(input);
+        let mut diagnostics = Vec::new();
+        let mut marker = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            if self.revoked() {
+                return Ok(None);
+            }
+            let read = |pipe: &mut dyn Read, data: &mut Vec<u8>, max: usize| -> io::Result<bool> {
+                let mut buf = [0; 4096];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => return Ok(true),
+                        Ok(n) if data.len() + n <= max => data.extend_from_slice(&buf[..n]),
+                        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            let eof = read(&mut out, &mut marker, AUTH.len())?;
+            let finished = read(&mut err, &mut diagnostics, DIAGNOSTICS)?;
+            if !AUTH.starts_with(&marker) {
+                return Ok(None);
+            }
+            if eof
+                && finished
+                && let Some(status) = child.try_wait()?
+            {
+                *reaped = true;
+                return Ok((marker.is_empty()
+                    && status.code() == Some(255)
+                    && host_key_failure(&diagnostics))
+                .then_some(HostKeyFailure));
+            }
+            if state.expired(end) {
+                // OpenSSH runs the fixed LocalCommand only after successful
+                // authentication. Require the whole marker, a live session
+                // and no other stdout, including bytes queued at expiry.
+                if let Some(_status) = child.try_wait()? {
+                    *reaped = true;
+                    return Ok(None);
+                }
+                return Ok((delivered
+                    && !eof
+                    && marker == AUTH
+                    && out
+                        .read(&mut buf)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock))
+                .then_some(AuthenticatedTimeout));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn host_key_failure(err: &[u8]) -> bool {
+    err.strip_suffix(b"\n")
+        .and_then(|s| s.rsplit(|b| *b == b'\n').next())
+        .is_some_and(|s| s.strip_suffix(b"\r").unwrap_or(s) == b"Host key verification failed.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn require_the_exact_final_openssh_diagnostic() {
+        assert!(host_key_failure(
+            b"warning\nHost key verification failed.\r\n"
+        ));
+        for msg in [
+            "",
+            "Permission denied (publickey).\n",
+            "Load key: invalid format\n",
+            "Host key verification failed.\nPermission denied\n",
+            "prefix Host key verification failed.\n",
+        ] {
+            assert!(!host_key_failure(msg.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn classified_tcp_outcomes() {
+        let end = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(
+            tcp(Vec::new(), end),
+            Some(Tcp::Failed(NameUnresolved))
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(matches!(tcp(vec![addr], end), Some(Tcp::Connected)));
+        drop(listener);
+        assert!(matches!(
+            tcp(vec![addr], end),
+            Some(Tcp::Failed(ConnectionRefused))
+        ));
+    }
+}

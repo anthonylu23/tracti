@@ -314,6 +314,19 @@ impl JobsApi for JobsClient {
             a.job,
         )
     }
+    fn loss_evidence(&self, a: AttemptId) -> ApiResult<LossEvidence> {
+        self.request(Method::POST, &attempt(routes::LOSS_EVIDENCE, a), b"null")
+    }
+    fn confirm_loss(&self, a: AttemptId, evidence: LossEvidence) -> ApiResult<Job> {
+        job_reply(
+            self.request(
+                Method::POST,
+                &attempt(routes::FORCE_RESOLVE_LOST, a),
+                &json(&evidence)?,
+            )?,
+            a.job,
+        )
+    }
     fn force_resolve_lost(&self, a: AttemptId) -> ApiResult<Job> {
         job_reply(
             self.request(

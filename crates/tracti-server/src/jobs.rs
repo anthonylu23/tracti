@@ -131,6 +131,7 @@ impl JobRoutes {
             .route(JOB, any(handle))
             .route(CANCEL, any(handle))
             .route(RESOLVE_LOST, any(handle))
+            .route(LOSS_EVIDENCE, any(handle))
             .route(FORCE_RESOLVE_LOST, any(handle))
             .route(LOGS, any(handle))
             .route(MANIFEST, any(handle))
@@ -226,6 +227,7 @@ fn allowed(route: &str, method: &Method) -> bool {
                 | PREFLIGHT
                 | CANCEL
                 | RESOLVE_LOST
+                | LOSS_EVIDENCE
                 | FORCE_RESOLVE_LOST
                 | PROBE
                 | DRAIN
@@ -261,7 +263,7 @@ fn worker_call(path: &str, method: &Method) -> bool {
     use routes::*;
     matches!(
         path,
-        PLAN | LOGS | MANIFEST | OUTPUT | PROBE | FORCE_RESOLVE_LOST
+        PLAN | LOGS | MANIFEST | OUTPUT | PROBE | LOSS_EVIDENCE | FORCE_RESOLVE_LOST
     ) || (path == NODE && *method == Method::PUT)
 }
 
@@ -465,7 +467,16 @@ fn dispatch(
         JOB => Json(api.get(id()?)?).into_response(),
         CANCEL => Json(api.cancel(id()?)?).into_response(),
         RESOLVE_LOST => Json(api.resolve_lost(attempt()?)?).into_response(),
-        FORCE_RESOLVE_LOST => Json(api.force_resolve_lost(attempt()?)?).into_response(),
+        LOSS_EVIDENCE => Json(api.loss_evidence(attempt()?)?).into_response(),
+        FORCE_RESOLVE_LOST => {
+            let id = attempt()?;
+            let expected: Option<LossEvidence> = body.decode()?;
+            Json(match expected {
+                Some(e) => api.confirm_loss(id, e)?,
+                None => api.force_resolve_lost(id)?,
+            })
+            .into_response()
+        }
         LOGS => Json(api.logs(id()?, &query(qs)?)?).into_response(),
         MANIFEST => Json(api.output_manifest(attempt()?)?).into_response(),
         OUTPUT => {

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +30,10 @@ except OSError as e:
 exe = str(root / 'tracti')
 here = Path(__file__).resolve().parent
 real = scenario == 'real'
+# Force probes dial only this loopback listener in the integration build.
+tcp = socket.socket()
+tcp.bind(('127.0.0.1', 0))
+tcp.listen(128)
 controller = 'tracti-test-3a-' + root.name
 server, client, one, two = [root / d for d in ('server', 'client', 'one', 'two')]
 code = client / 'code'
@@ -90,6 +95,7 @@ def environment(host):
                 PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE='/usr/bin/false',
                 GIT_CEILING_DIRECTORIES=str(client), TMPDIR=str(root),
                 TRACTI_JOBS_STATE=str(host / 'state'), TRACTI_JOBS_CONFIG=str(host / 'jobs.toml'),
+                TRACTI_TEST_SSH_TCP=f'127.0.0.1:{tcp.getsockname()[1]}',
                 TRACTI_TEST_SSH_EXPIRY=str(root/'deadline'), TRACTI_DOCKER='/usr/bin/false', TOKIO_WORKER_THREADS='2')
 
 
@@ -554,7 +560,29 @@ def deadline():
     assert all(x in prompt for x in (b'connection failure',b'timeout',b'host-key failure',b'may still be running'))
     call(*args,'--yes',status=1)
     (one/'bad-key').touch()
-    assert api(*args,'--yes')['state']=='forced_lost'
+    key = server/'state/orchestrator/jobs_ed25519'
+    original = key.read_bytes()
+    key.write_bytes(b'not a private key\n')
+    call(*args,'--yes',status=1)
+    key.write_bytes(original)
+    (one/'bad-key').unlink()
+    for flag in ['refuse', 'permission', 'invalid-key', 'other-exit', 'silent', 'malformed', 'timeout']:
+        (one/flag).touch()
+        # The synthetic SSH peer sets the deadline marker only after it
+        # consumes the complete Hello. Only the authenticated timeout qualifies.
+        if flag=='timeout':
+            msg=call(*args,stdin=b'n\n',status=1).stderr
+            assert b'authenticated SSH probe timed out' in msg, msg
+        else:
+            call(*args,'--yes',status=1)
+        (root/'deadline').unlink(missing_ok=True)
+        (one/flag).unlink()
+        assert api('show',job)['job']['state']=='uncertain'
+    (one/'bad-key').touch()
+    result=call(*args,'--json',stdin=b'y\n')
+    assert b'Evidence: SSH host-key verification failed' in result.stderr
+    assert json.loads(result.stdout)['state']=='forced_lost'
+    assert api('show',job)['events'][-1]['loss_evidence']=='host_key_failure'
     assert api('show',job)['attempts'][0]['fence_pending']
     api('nodes','remove','main')
     (one/'bad-key').unlink()

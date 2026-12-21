@@ -26,6 +26,10 @@ pub enum TransportError {
 
 pub trait Worker: Send + Sync {
     fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError>;
+    fn loss_evidence(&self, hello: AgentRequest) -> Option<LossEvidence> {
+        self.unreachable(hello)
+            .then_some(LossEvidence::TransportUnreachable)
+    }
     /// A dedicated fresh probe is independent of launch delivery classification.
     fn unreachable(&self, hello: AgentRequest) -> bool {
         matches!(self.call(hello), Err(TransportError::Unreachable))

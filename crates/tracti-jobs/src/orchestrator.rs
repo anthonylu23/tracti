@@ -563,7 +563,7 @@ impl Orchestrator {
                 // A missing acknowledgement leaves the same intent durable.
                 if let Ok(exit) = self.fence(&route, attempt, record.job.resolved.spec.grace_period)
                 {
-                    self.finish_resolution(attempt.id, &route, false, exit)?;
+                    self.finish_resolution(attempt.id, &route, None, exit)?;
                 }
             } else {
                 self.stop(record, &route)?;
@@ -779,37 +779,40 @@ impl Orchestrator {
         }
     }
 
-    fn resolve_attempt(&self, id: AttemptId, force: bool) -> ApiResult<Job> {
+    fn probe_loss(&self, id: AttemptId) -> ApiResult<(JobNode, LossEvidence)> {
         let snapshot = self.store.read(|db| db.get(id.job))?;
         let attempt = current_uncertain(&snapshot, id)?;
         let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
         let _slot = self.worker_slot(&node.ssh)?;
-        let exit = if force {
-            // Only a transport report of unreachability counts. A lost
-            // reply, invalid frame, unknown route or refusal proves nothing.
-            let worker = self
-                .route(&node)
-                .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
-            let hello = self
-                .prepare(Some(&attempt.worker_id), AgentCommand::Hello)
-                .map_err(|_| ApiError::unavailable("invalid worker probe"))?;
-            if !worker.unreachable(hello) {
-                return Err(ApiError::invalid(
-                    "forced resolution requires an unreachable worker",
-                ));
-            }
-            None
-        } else {
-            self.fence(&node, attempt, snapshot.job.resolved.spec.grace_period)?
-        };
-        self.finish_resolution(id, &node, force, exit)
+        let worker = self
+            .route(&node)
+            .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
+        let hello = self
+            .prepare(Some(&attempt.worker_id), AgentCommand::Hello)
+            .map_err(|_| ApiError::unavailable("invalid worker probe"))?;
+        let evidence = worker
+            .loss_evidence(hello)
+            .filter(|_| self.current(&node))
+            .ok_or_else(|| {
+                ApiError::invalid(
+                    "forced resolution requires an unreachable worker with classified evidence",
+                )
+            })?;
+        Ok((node, evidence))
+    }
+    fn force_loss(&self, id: AttemptId, expected: Option<LossEvidence>) -> ApiResult<Job> {
+        let (node, evidence) = self.probe_loss(id)?;
+        if expected.is_some_and(|e| e != evidence) {
+            return Err(ApiError::invalid("loss evidence changed, confirm again"));
+        }
+        self.changed(self.finish_resolution(id, &node, Some(evidence), None))
     }
 
     fn finish_resolution(
         &self,
         id: AttemptId,
         node: &JobNode,
-        force: bool,
+        evidence: Option<LossEvidence>,
         exit: Option<ExitStatus>,
     ) -> ApiResult<Job> {
         let now = (self.clock)();
@@ -819,15 +822,18 @@ impl Orchestrator {
             if !db.current(node)? {
                 return Err(ApiError::unavailable("enrollment changed").into());
             }
-            if force {
+            if evidence.is_some() {
                 record.change(JobState::ForcedLost, AttemptState::ForcedLost)?;
             } else {
                 record.change(JobState::ManuallyLost, AttemptState::ManuallyLost)?;
             }
             let a = record.attempts.last_mut().unwrap();
             a.exit = exit;
-            a.fence_pending = force;
+            a.fence_pending = evidence.is_some();
             db.save(&record, now, None)?;
+            if let Some(e) = evidence {
+                db.record_evidence(id.job, &e)?;
+            }
             Ok(record.job)
         })
     }
@@ -1228,11 +1234,21 @@ impl JobsApi for Orchestrator {
                 Ok(record.job)
             }));
         }
-        self.changed(self.resolve_attempt(attempt, false))
+        let snapshot = self.store.read(|db| db.get(attempt.job))?;
+        let a = current_uncertain(&snapshot, attempt)?;
+        let node = self.enrolled(&a.node, &a.worker_id)?;
+        let exit = self.fence(&node, a, snapshot.job.resolved.spec.grace_period)?;
+        self.changed(self.finish_resolution(attempt, &node, None, exit))
     }
 
+    fn loss_evidence(&self, id: AttemptId) -> ApiResult<LossEvidence> {
+        Ok(self.probe_loss(id)?.1)
+    }
+    fn confirm_loss(&self, id: AttemptId, expected: LossEvidence) -> ApiResult<Job> {
+        self.force_loss(id, Some(expected))
+    }
     fn force_resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
-        self.changed(self.resolve_attempt(attempt, true))
+        self.force_loss(attempt, None)
     }
 
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {

@@ -24,6 +24,7 @@ const CALLS: &[(&str, &str)] = &[
     ("POST", "/1/cancel"),
     ("GET", "/1/logs?attempt=1&offset=0&limit=12"),
     ("POST", "/1/attempts/1/resolve-lost"),
+    ("POST", "/1/attempts/1/loss-evidence"),
     ("POST", "/1/attempts/1/force-resolve-lost"),
     ("GET", "/1/attempts/1/outputs"),
     ("GET", "/1/attempts/1/output?path=file&offset=0&limit=1"),
@@ -94,6 +95,9 @@ impl JobsApi for Stub {
     }
     fn resolve_lost(&self, _: AttemptId) -> ApiResult<Job> {
         received("resolve_lost")
+    }
+    fn loss_evidence(&self, _: AttemptId) -> ApiResult<LossEvidence> {
+        received("loss_evidence")
     }
     fn force_resolve_lost(&self, _: AttemptId) -> ApiResult<Job> {
         received("force_resolve_lost")
@@ -260,6 +264,7 @@ fn every_route_is_absent_until_enabled_then_owner_and_token_only() {
         "cancel",
         "logs",
         "resolve_lost",
+        "loss_evidence",
         "force_resolve_lost",
         "output_manifest",
         "read_output",

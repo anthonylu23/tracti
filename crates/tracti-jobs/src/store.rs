@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
      UPDATE queue SET enrollment=coalesce((SELECT max(generation) FROM nodes),0);",
     "ALTER TABLE jobs ADD COLUMN remove_requested INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE jobs ADD COLUMN resolve_number INTEGER;",
+    "ALTER TABLE events ADD COLUMN loss_evidence TEXT;",
 ];
 
 #[derive(Clone)]
@@ -366,13 +367,17 @@ impl Db<'_> {
 
     pub fn detail(&self, id: JobId) -> Result<JobDetail> {
         let record = self.get(id)?;
-        let mut stmt = self
-            .0
-            .prepare("SELECT at,state,attempt,reason FROM events WHERE job=? ORDER BY seq")?;
+        let mut stmt = self.0.prepare(
+            "SELECT at,state,attempt,reason,loss_evidence FROM events WHERE job=? ORDER BY seq",
+        )?;
         let mut rows = stmt.query([i64::try_from(id.0)?])?;
         let mut events = Vec::new();
         while let Some(r) = rows.next()? {
             events.push(JobEvent {
+                loss_evidence: r
+                    .get::<_, Option<String>>(4)?
+                    .map(|v| serde_json::from_str(&v))
+                    .transpose()?,
                 at: time(r.get(0)?)?,
                 state: field(r, 1)?,
                 attempt: r
@@ -527,6 +532,17 @@ impl Db<'_> {
             )?;
         }
         self.event(record, now, reason)
+    }
+
+    // Called immediately after save, on the same transaction and connection.
+    pub fn record_evidence(&self, job: JobId, evidence: &LossEvidence) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "UPDATE events SET loss_evidence=? WHERE job=? AND seq=last_insert_rowid()",
+                params![json(evidence)?, i64::try_from(job.0)?]
+            )? == 1
+        );
+        Ok(())
     }
 
     fn event(

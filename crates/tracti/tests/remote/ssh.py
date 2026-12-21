@@ -15,6 +15,10 @@ options = ('-F /dev/null -T -a -x -o BatchMode=yes -o ClearAllForwardings=yes '
            '-o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o IdentitiesOnly=yes '
            '-o IdentityAgent=none -o PreferredAuthentications=publickey '
            '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -i').split()
+probe = sys.argv[2]=='PermitLocalCommand=yes'
+if probe:
+    assert os.environ['LC_ALL']=='C'
+    options = ['-o','PermitLocalCommand=yes','-o','LocalCommand=echo tracti-probe-authenticated'] + options
 assert dest in ('user@one', 'user@two')
 assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --forced']
 assert key.stat().st_mode & 0o777 == 0o600
@@ -24,6 +28,23 @@ if (host / 'bad-key').exists():
     sys.exit(255)
 if (host / 'refuse').exists():
     sys.exit(255)
+
+if probe:
+    for flag,message in [('permission','Permission denied (publickey).'),
+                         ('invalid-key','Load key: invalid format'),
+                         ('other-exit','unknown')]:
+        if (host/flag).exists():
+            print(message,file=sys.stderr)
+            sys.exit(255 if flag!='other-exit' else 1)
+    if not (host/'silent').exists():
+        print('tracti-probe-authenticated',flush=True)
+    if (host/'malformed').exists():
+        print('partial',flush=True)
+        sys.exit(255)
+    if (host/'timeout').exists() or (host/'silent').exists():
+        assert json.loads(sys.stdin.buffer.readline())['command']=='hello'
+        (root/'deadline').touch()
+        time.sleep(600)
 
 poison = str(root / 'untrusted')
 env = dict.fromkeys(['HOME', 'PATH', 'TRACTI_DOCKER', 'TRACTI_JOBS_CONFIG', 'TRACTI_CONFIG',
