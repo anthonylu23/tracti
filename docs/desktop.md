@@ -1,7 +1,7 @@
 # The desktop app
 
-`tracti-desktop` has the same eight views as the [terminal UI](tui.md).
-It runs on macOS and Linux.
+`tracti-desktop` has the same eight views as the [terminal UI](tui.md),
+plus [Jobs](#jobs). It runs on macOS and Linux.
 
 **Machines** (⌘5) shows sync status, usage and accounts. **Compute Usage**
 (⌘8) shows live resource cards and the last hour of CPU and GPU activity.
@@ -58,7 +58,8 @@ machine's [`tracti serve`](multi-machine.md#tracti-serve) instead (a bare
 host means `http://HOST:7878`).
 
 Other flags: `--db PATH`, `--config PATH`, `--no-scan`, `--no-pull` and
-`--no-poll`, as for the CLI. Only one copy runs at a time; a second launch
+`--no-poll`, as for the CLI, and `--jobs URL`, the [jobs](#jobs)
+orchestrator for this run (`--remote` does not choose it). Only one copy runs at a time; a second launch
 brings the first forward. A local Cargo build has a separate application
 identity and preferences. Closing the window quits the app.
 
@@ -95,15 +96,61 @@ offline tailnet nodes are listed only when that switch is on. With
 `--remote` the group says which machine manages them instead. When there
 are no peers yet, the Machines view offers **Find machines** too.
 
+The **Jobs** group has one field, **Orchestrator**: the address of the
+`tracti serve` that runs your [job queue](jobs.md#more-than-one-machine),
+such as `http://antpc:7878` (or `http://127.0.0.1:7878` on that machine).
+**Save** stores it and the Jobs view uses it at once; empty means none.
+`--jobs URL` overrides it for one run.
+
 The Data group shows where the data comes from (database or server), this
 machine, and the config file.
+
+## Jobs
+
+**Jobs** (⌘9) shows the [compute job queue](jobs.md) of the orchestrator
+chosen in Settings › Jobs. The app is only a client: it never runs jobs or
+opens the jobs database, and needs the orchestrator's credential saved on
+this machine, as for `tracti jobs --remote`. Without one, the view shows
+the command that saves it; run it on the orchestrator machine itself (for
+another machine, see [Client](jobs.md#client)):
+
+```sh
+tracti jobs token | tracti jobs remote add http://antpc:7878
+```
+
+The view has a line with the orchestrator and the running and queued
+counts, then:
+
+- **Nodes**: each worker's condition (ready, draining, or why it is
+  blocked, such as unreachable), its last contact, and the CPUs, memory,
+  GPUs and jobs reserved on it now.
+- **Queue**: running jobs, then queued ones in the order the orchestrator
+  will try them, then the 20 most recently finished. Each row shows the
+  state, number, name, project, priority, node, requested resources, run
+  time (or time waiting) and result. A queued job says what it waits for
+  (`waits: cpu pool`).
+- **Detail** (click a row; beside the queue when the window is wide):
+  state, image and resources, project and tags, output collection, the
+  log, attempts (node, times, exit code and out-of-memory evidence) and
+  events. The log follows a running job every 2 seconds, keeping the last
+  256 KiB. Control characters and text-direction overrides in job output
+  are shown as escapes (`\u{1b}`, `\u{202e}`), never interpreted.
+
+**Cancel job…** in the detail asks for confirmation before it sends
+anything; it is the only thing the view changes. To submit, drain or
+resolve jobs, use [`tracti jobs`](jobs.md).
+
+The board refreshes on opening the view, every 5 seconds while it is
+shown, and with Refresh. When the orchestrator stops answering, the last
+board stays, marked stale, under the error. Nothing is asked while
+another view is shown, except the log of an open running job.
 
 ## Keys
 
 Everything is clickable; keys are shortcuts and are not shown in the
 window.
 
-- `1`–`8` (or ⌘1–⌘8) switch views, `r` cycles the range, ⌘R refreshes,
+- `1`–`9` (or ⌘1–⌘9) switch views, `r` cycles the range, ⌘R refreshes,
   ⌘, opens Settings, ⌘W closes the window.
 - Sessions: `v` switches between tree and list, arrows move, `a` sets an
   allocation on the selected node (or use the button below the tree), `⏎`

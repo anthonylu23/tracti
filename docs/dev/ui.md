@@ -210,6 +210,8 @@ colors, and uses the room a window has:
   overlays. Explore folds its filter dimensions behind `Add filter`.
 - Settings is a view of grouped cards (see [the user guide](../desktop.md)).
 - Flat sessions show the detail beside the list when the window is wide.
+- Jobs (desktop only) shows the selected job's detail beside the queue
+  when the content is at least 900 pt wide, else below it.
 
 ## Screen
 
@@ -316,6 +318,19 @@ line under the table. The section reloads every 10 s while shown
 instead: a meter per resource and two hour-long column charts.
 The desktop hides the range selector here because the charts cover a
 fixed hour.
+
+**Jobs** (desktop only). A line with the orchestrator, `N running · M
+queued` and the age (warn `stale · as of …` with the error line in danger
+when a refresh failed). Nodes: dot (accent ready, faint draining, warn
+blocked), name, condition, last contact, then reserved CPUs, memory, GPUs
+and jobs as plain figures, faint at zero; GPUs and jobs drop below 760 pt.
+Queue: group label rows (`Running · 2`), then state (accent running, danger
+failed or lost, warn uncertain or cancelling), number, name, and as width
+allows project, priority, node, requested resources, then time and result;
+a queued job's result is `waits: reason` in warn. The detail lists the
+job's fields, the cancel control (a confirmation card), the log (mono,
+pinned to the bottom, every control character escaped), attempts and the
+last eight events.
 
 **Machines.** At narrow widths the desktop's machines table drops the
 version column and the accounts table drops the account id, so names keep
