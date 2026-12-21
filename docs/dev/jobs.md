@@ -97,11 +97,13 @@ table, including self transitions. A repeated observation needs no transition.
 
 The first handle to tick takes an exclusive OS file lock on
 `jobs.db.scheduler` beside the canonical database path. The handle owns
-scheduling until it closes. Another handle can still use the API, but its
-tick returns `Unavailable` while the owner holds the lock. Overlapping ticks
-on the same handle also return `Unavailable`. An interrupted tick that
-poisons the guard requires closing and reopening that handle. Only ticks
-take the scheduling locks. API calls can proceed during worker exchanges.
+scheduling until it closes. Dropping the owner explicitly unlocks the
+file, including after a poisoned tick. A child holding a duplicate of the
+open file description cannot delay the next owner's first tick. Another
+handle can still use the API, but its tick returns `Unavailable` while the
+owner holds the lock. Overlapping ticks on the same handle also return
+`Unavailable`. If an interrupted tick poisons the guard, close and reopen
+the handle. Only ticks take the scheduling locks. API calls can proceed during worker exchanges.
 No database transaction or connection lock spans a worker call.
 
 Each tick retries pending stops, inspects workers including exited
@@ -207,6 +209,11 @@ new_memory + reserve + sum(max(0, held_limit - resident)) <= free_now
 ```
 
 Use zero resident credit for pending starts or missing attribution.
+An unresolved accepted attempt still holds its reservation after its
+container disappears. Both workers retain that job's outputs when an
+earlier attempt is collected. The Docker worker charges a collecting
+attempt's entire reservation until it records confirmed removal or
+absence, including during retries after an ambiguous removal.
 In the 16 GiB regression, 5 GiB outside use and 1 GiB resident leave
 10 GiB free. A new 6 GiB request, 2 GiB reserve and 7 GiB remaining
 growth require 15 GiB. Admission fails even if the managed limits fit.
@@ -372,11 +379,19 @@ usage database path (including a `TRACTI_DB` override). Usually this is
 control. Do not replace it to switch controllers. Losing the directory
 also loses the worker identity and fences.
 
+The first integrated version freezes the worker journal format, the
+initial jobs database migration and the agent protocol number. The
+journal requires `version: 1`. A missing or unknown version makes the
+worker unavailable. Status fails and agent exchanges return
+`unreachable` without rewriting the file. There is no upgrade path for
+pre-integration test journals. Use matching builds for protocol 1.
+
 - `launch.lock` protects policy and journal transitions, admission and
-  create/start across processes. Only create and start inherit the lock
-  on stdin in case the agent dies during the operation. Inventory and
-  host probes run outside it. The worker rereads the journal and policy
-  under lock and repeats sampling if either changed. Wait sleeps unlocked.
+  create/start across processes. The CLI receives no lock descriptor.
+  Inventory and host probes run outside it. The worker rereads the journal
+  and policy under lock and repeats sampling if either changed. After four
+  unstable snapshots the exchange returns unavailable, including during Wait.
+  Wait releases the lock before sleeping.
   Log and output reads, hashing, artifact uploads and output cleanup run
   outside this lock. Reads discard results if the job changed meanwhile.
   A per-job file lock serializes stop, fence and collection for that job.
@@ -390,10 +405,14 @@ also loses the worker identity and fences.
   validates the digest, artifact, exact reservation, current policy,
   inventory and host evidence. It records acceptance with the digest and
   reservation before create. Only that invocation may start the container.
-  Host I/O errors during preparation leave the exchange uncertain. A
-  missing accepted attempt holds its full reservation until resolved,
-  unless a confirmed exit was already journaled. The worker records
-  natural exits on observation, including immediately after start.
+  Each Docker verification call has a two-second deadline. Create and
+  start each have three seconds. Expiry leaves acceptance durable and
+  the result uncertain. Inspect reconciles the actual Docker state.
+  A timed-out CLI cannot keep the launch lock. Host I/O errors during
+  preparation also leave the exchange uncertain. A missing accepted
+  attempt holds its full reservation until resolved, unless a confirmed
+  exit was already journaled. The worker records natural exits on
+  observation, including immediately after start.
   A Docker `created` observation has neither start nor exit. A replay may
   observe the same container, including a fast exit. It cannot start it.
 - Stop and Fence persist `stopping` before releasing the launch lock for
@@ -404,15 +423,19 @@ also loses the worker identity and fences.
   Ambiguous CLI failures return no positive acknowledgement. Reconcile
   with Inspect before making any terminal decision.
 - Collect accepts a matching exited, dead or removing container. It records
-  removal intent before `docker rm --volumes` and completion after output
-  cleanup.
-  A retry can finish interrupted cleanup even after the container vanished.
+  `Collecting` before `docker rm --volumes` and completion after output
+  cleanup. A retry can finish cleanup even after the container vanished.
   Completed collection returns `not_found` on repetition. Protocol 1 has
   no output retention switch. The last retained attempt's collection
   removes the job's shared output directory. Cleanup pins directories
   with `openat2`, restores owner permissions on worker-owned directories
   and unlinks entries relative to the parent descriptor. It never follows
-  guest links or crosses mounts. A filesystem failure records
+  guest links or crosses mounts. The walk stores ancestor names and
+  reopens the path component by component from a pinned parent on ascent.
+  Descriptor use stays constant at any depth. Completed unlinks survive
+  retries. Only an absent job root at the initial anchored lookup counts
+  as already removed. A failed permission repair, including missing
+  `/proc/self/fd`, or another filesystem failure records
   `CleanupFailed` and returns `output_cleanup_failed` with the attempt and
   OS error number when available. Fix the cause and retry Collect.
   Cached snapshots remain.
@@ -429,16 +452,26 @@ bridge or no network. There is no host namespace, device or privileged
 option. Restart and auto-removal are off. Memory and memory-plus-swap
 are equal. Shared memory uses the resolved request. CPUs use a quota, or
 1024 shares per requested CPU (capped at 262144) without quota for burst.
-The image and argv follow an explicit end of options.
+The image and argv follow an explicit end of options. Docker stop has
+the requested grace period plus three seconds to return. Removal has
+three seconds and log retrieval has thirty. On timeout the worker sends
+SIGKILL and schedules reaping separately. A timeout cannot establish
+the outcome of an operation already submitted to Docker.
 
 `docker ps` always filters by both `tracti.worker` and `tracti.controller`.
 The worker verifies those labels again in the listing before using a
 full 64-digit hex id. Inspect must confirm the id, owner labels,
 `tracti.job`, `tracti.attempt`, `tracti.digest`, expected name and journal
-entry. Unknown ownership or conflicting labels fail the exchange.
+entry. A single-attempt lookup also filters by job and attempt. If
+inspection exits unsuccessfully, a fresh owner-filtered listing must
+confirm the id disappeared before the worker skips it. Unknown ownership,
+malformed replies and conflicting labels fail the exchange.
 Unrecognized Docker states appear in `unconfirmed_status` with no inferred
 start or exit and still count against capacity. Fence and Collect can
 target dead or removing containers by verified id for non-forced removal.
+The worker can still service other jobs. The current scheduler can
+block placement on a node with an uncertain attempt. Scheduler handling
+of this status and of `output_cleanup_failed` is deferred to phase 2b.
 All container operations use verified ids. The result of create must agree
 with the filtered listing, inspection and exact mount set before start.
 
@@ -451,19 +484,25 @@ roots and their parents trusted and stable throughout create. The worker
 checks both original and canonical paths and excludes the Docker socket,
 `~/.ssh`, `~/.config`, worker state and their ancestors and descendants.
 It protects both the environment home and the account home returned by
-`/usr/bin/getent passwd` for the effective uid. It canonicalizes each home
-before appending protected names, even if those directories are absent.
-Only regular files and directories qualify. Mount fields containing CSV
-delimiters, quotes or line breaks are refused.
+`/usr/bin/getent passwd` for the effective uid. The lookup has two seconds
+to return exactly one matching account record with an absolute home.
+It canonicalizes each home before appending protected names, even if
+those directories are absent. A dangling or unresolvable protected link
+prevents the mount. Only regular files and directories qualify. Mount
+fields containing CSV delimiters, quotes or line breaks are refused.
 
 The effective CPU pool is capped at Docker's logical CPU count. Docker
 must report Linux, runc and support for memory, swap, CPU quota, shares
-and PID limits. Admission uses MemAvailable and credits only anonymous
-memory in a matching container cgroup. Missing attribution gives zero
-credit. A ten-second full memory stall average of at least 1%, missing
-or invalid pressure evidence (including non-finite values) or zero
-available memory pauses admission. The two NVIDIA queries share a
-two-second deadline. A failed query gives no evidence for its fields.
+and PID limits. After volume preparation, Docker info and GPU queries,
+the worker samples anonymous memory in each matching container cgroup,
+reads host pressure and MemAvailable, then samples the cgroups again.
+Admission and inventory use the smaller resident count for each pair.
+Either missing reading gives zero credit. A ten-second full memory
+stall average of at least 1% or zero available memory pauses admission.
+Docker info, host evidence and account lookup failures leave the worker
+unavailable. Invalid pressure readings, including non-finite values, fail
+closed. The two optional NVIDIA queries share a two-second deadline
+independent of child reaping. A failed query gives no evidence for its fields.
 Blank process rows are skipped. Missing runtime registration
 means unavailable. Registration without qualification means unknown.
 This phase advertises no allocatable GPU ids and never requests devices.
