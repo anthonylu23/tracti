@@ -1,0 +1,101 @@
+#!/usr/bin/python3
+"""Synthetic local engine. No subprocesses or real Docker access."""
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+assert args[0] == '--host=unix:///var/run/docker.sock'
+assert args[1].startswith('--config=')
+with (root / 'calls').open('a') as f:
+    print(json.dumps(args), file=f)
+op, args = args[2], args[3:]
+fault = root / 'fault'
+mode = fault.read_text() if fault.exists() else ''
+zero = '0001-01-01T00:00:00Z'
+now = '2026-12-20T00:00:00Z'
+
+
+def options(key):
+    prefix = '--' + key + '='
+    return [a[len(prefix):] for a in args if a.startswith(prefix)]
+
+
+def emit(value):
+    print(json.dumps(value))
+
+
+if op == 'info':
+    emit(dict(OSType='linux', NCPU=8, MemoryLimit=True, SwapLimit=True,
+              CpuCfsQuota=True, CPUShares=True, PidsLimit=True, Runtimes={'runc': {}}))
+elif op == 'ps':
+    filters = options('filter')
+    assert len(filters) == 2 and '--all' in args and '--no-trunc' in args
+    for path in sorted(root.glob('*.container')):
+        cid, name, labels, _, _ = json.loads(path.read_text())
+        if all(f'label={k}={labels.get(k)}' in filters for k in ('tracti.worker', 'tracti.controller')):
+            emit([cid, labels['tracti.worker'], labels['tracti.controller']])
+        elif mode == 'bad-filter':
+            emit([cid, labels.get('tracti.worker', ''), labels.get('tracti.controller', '')])
+elif op == 'create':
+    command = args[args.index('--')+1:]
+    args = args[:args.index('--')]
+    labels = dict(x.split('=', 1) for x in options('label'))
+    name, = options('name')
+    cid = '%056x%08x' % (int(labels['tracti.job']), int(labels['tracti.attempt']))
+    if 'HF_TOKEN' in args:
+        assert os.environ['HF_TOKEN'] == 'private-test-value'
+        (root / 'received').touch()
+        print(os.environ['HF_TOKEN'], file=sys.stderr)
+    if mode == 'create-error':
+        sys.exit(1)
+    mounts = []
+    for m in options('mount'):
+        fields = dict(x.split('=', 1) for x in m.split(',') if '=' in x)
+        mounts.append(dict(Type='bind', Source=fields['src'], Destination=fields['dst'],
+                           RW='readonly' not in m.split(',')))
+    state = dict(Status='created', Pid=0, StartedAt=zero, FinishedAt=zero, ExitCode=0, OOMKilled=False)
+    with (root / (cid + '.container')).open('x') as f:
+        json.dump([cid, '/' + name, labels, state, mounts], f)
+    if mode != 'lost-create':
+        print(cid)
+else:
+    cid = args[-1]
+    assert len(cid) == 64 and int(cid, 16) >= 0
+    path = root / (cid + '.container')
+    data = json.loads(path.read_text())
+    state = data[3]
+    if op == 'container':
+        assert args[0] == 'inspect'
+        if mode == 'bad-inspect':
+            data[2]['tracti.worker'] = 'wrong'
+        emit(data)
+    elif op == 'logs':
+        logs = root / (cid + '.log')
+        if logs.exists():
+            sys.stdout.buffer.write(logs.read_bytes())
+        if mode == 'logs-error':
+            sys.exit(1)
+    elif op == 'rm':
+        assert state['Status'] != 'running'
+        path.unlink()
+        if mode != 'lost-remove':
+            print(cid)
+    else:
+        assert op in ('start', 'stop')
+        if op == 'start':
+            assert state['Status'] == 'created'
+            if mode == 'start-error':
+                sys.exit(1)
+            state.update(Status='running', StartedAt=now)
+            with (root / 'starts').open('a') as f:
+                print(cid, file=f)
+            if mode.startswith('exit:'):
+                state.update(Status='exited', FinishedAt=now, ExitCode=int(mode[5:]))
+        else:
+            state.update(Status='exited', FinishedAt=now, ExitCode=143)
+        path.write_text(json.dumps(data))
+        if mode != 'lost-' + op:
+            print(cid)
