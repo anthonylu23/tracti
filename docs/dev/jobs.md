@@ -262,8 +262,10 @@ as part of their full settings validation. The desktop and remote CLI
 read only the client table. Both trim the configured orchestrator URL
 and treat a blank value as absent. An explicit CLI URL takes precedence.
 
-Saves lock the trusted parent directory while removing abandoned private
-`.jobs-token-` temporary files with six alphanumeric suffix characters.
+Saves lock the trusted parent directory and stage one private
+`.tracti-jobs-credential-<random>.tmp` file there. The save removes its
+own temporary file on error. A crash can leave it behind. Never delete
+another file by pattern.
 Set mode 0600 on the open file, write, sync, rename, then sync the
 directory. An I/O failure before publication returns `Unavailable`.
 A directory sync failure returns `Internal` and says the credential is

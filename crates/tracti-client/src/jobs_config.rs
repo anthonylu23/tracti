@@ -86,14 +86,12 @@ fn save_with_sync(
     config: &Path,
     url: &str,
     input: impl std::io::Read,
-    sync: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    sync: impl Fn(&fs::File) -> std::io::Result<()>,
 ) -> ApiResult<()> {
     use std::{
         io::Write,
-        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
     };
-    const PREFIX: &str = ".jobs-token-";
-    const RANDOM: usize = 6;
     let dest = crate::JobsClient::token_path(url, config)?;
     let token = crate::JobToken::from_reader(input)?;
     let parent = dest
@@ -105,38 +103,19 @@ fn save_with_sync(
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
-        // Serialize cleanup and publication, including saves for other
-        // endpoints sharing this private directory. A crash drops the lock.
         let directory = fs::File::open(parent)?;
         directory.lock()?;
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(PREFIX)) else {
-                continue;
-            };
-            if suffix.len() != RANDOM || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                continue;
-            }
-            let m = entry.metadata()?;
-            if m.is_file()
-                && m.uid() == rustix::process::geteuid().as_raw()
-                && m.nlink() == 1
-                && m.mode() & 0o7177 == 0
-                && m.len() <= 65
-                && config.file_name() != Some(&name)
-            {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        // NamedTempFile owns just this staging file, including on a
+        // failed persist. Never infer ownership from directory entries.
         let mut file = tempfile::Builder::new()
-            .prefix(PREFIX)
-            .rand_bytes(RANDOM)
+            .prefix(".tracti-jobs-credential-")
+            .suffix(".tmp")
+            .rand_bytes(16)
             .tempfile_in(parent)?;
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         writeln!(file, "{}", token.expose())?;
-        file.as_file().sync_all()?;
+        sync(file.as_file())?;
         file.persist(&dest)?;
         Ok(directory)
     };
@@ -153,21 +132,56 @@ mod tests {
     const URL: &str = "http://127.0.0.1:1234";
 
     #[test]
-    fn stale_save_is_cleaned_without_removing_other_files() {
+    fn unrelated_private_config_matching_old_temp_pattern_survives() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("jobs.toml");
-        let stale = tempfile::Builder::new()
-            .prefix(".jobs-token-")
-            .tempfile_in(dir.path())
-            .unwrap()
-            .into_temp_path()
-            .keep()
-            .unwrap();
-        let other = dir.path().join(".jobs-token-not-a-temp-file");
-        fs::write(&other, b"keep").unwrap();
+        let other = dir.path().join(".jobs-token-aB12cD");
+        fs::write(&other, b"[client]\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
         save_remote(&config, URL, "b".repeat(64).as_bytes()).unwrap();
-        assert!(!stale.exists());
-        assert!(other.exists());
+        assert_eq!(fs::read(other).unwrap(), b"[client]\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn overlapping_saves_publish_whole_credentials_and_leave_no_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("jobs.toml");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for ch in ["a", "b", "c", "d"] {
+                let (start, config) = (&start, &config);
+                scope.spawn(move || {
+                    start.wait();
+                    save_remote(config, URL, ch.repeat(64).as_bytes()).unwrap();
+                    let path = crate::JobsClient::token_path(URL, config).unwrap();
+                    let bytes = fs::read(path).unwrap();
+                    assert_eq!(bytes.len(), 65);
+                    assert_eq!(bytes[64], b'\n');
+                    assert!(bytes[..64].iter().all(|b| *b == bytes[0]));
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn file_sync_failure_keeps_old_credential_and_removes_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("jobs.toml");
+        save_remote(&config, URL, "a".repeat(64).as_bytes()).unwrap();
+        let err = save_with_sync(&config, URL, "b".repeat(64).as_bytes(), |file| {
+            if file.metadata()?.is_file() {
+                return Err(std::io::Error::other("injected"));
+            }
+            file.sync_all()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, tracti_model::ApiErrorKind::Unavailable);
+        let path = crate::JobsClient::token_path(URL, &config).unwrap();
+        assert!(crate::JobToken::read(&path).unwrap().expose() == "a".repeat(64));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -176,8 +190,11 @@ mod tests {
         let config = dir.path().join("jobs.toml");
         save_remote(&config, URL, "a".repeat(64).as_bytes()).unwrap();
         let token = "b".repeat(64);
-        let err = save_with_sync(&config, URL, token.as_bytes(), |_| {
-            Err(std::io::Error::other("injected"))
+        let err = save_with_sync(&config, URL, token.as_bytes(), |file| {
+            if file.metadata()?.is_dir() {
+                return Err(std::io::Error::other("injected"));
+            }
+            file.sync_all()
         })
         .unwrap_err();
         let path = crate::JobsClient::token_path(URL, &config).unwrap();
