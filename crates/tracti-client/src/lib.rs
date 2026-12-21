@@ -492,3 +492,8 @@ mod tests {
         assert!(e.message.contains("502"), "{}", e.message);
     }
 }
+
+#[cfg(unix)]
+mod token;
+#[cfg(unix)]
+pub use token::JobToken;

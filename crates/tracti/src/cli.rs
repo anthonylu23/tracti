@@ -524,7 +524,7 @@ pub fn run(cli: Cli) -> Result<()> {
             if cli.remote.is_some() {
                 bail!("job commands over HTTP arrive with phase 3");
             }
-            let status = crate::jobs::run(action, cli.json)?;
+            let status = crate::jobs::run(action, cli.json, cli.config.as_deref())?;
             if status != 0 {
                 std::process::exit(status);
             }

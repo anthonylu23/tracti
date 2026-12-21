@@ -23,6 +23,24 @@ use clap::Parser;
 
 fn main() {
     let args = cli::Cli::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(
+        &args.command,
+        cli::Command::Jobs {
+            action: jobs::Action::Agent { forced: true, .. }
+        }
+    ) && std::env::vars_os().next().is_some()
+    {
+        // Before logging, path discovery or spawning any worker program.
+        // No environment sentinel can let a caller skip the scrub.
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new("/proc/self/exe")
+            .env_clear()
+            .args(std::env::args_os().skip(1))
+            .exec();
+        eprintln!("tracti: cannot start locked agent ({err})");
+        std::process::exit(1);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("TRACTI_LOG")

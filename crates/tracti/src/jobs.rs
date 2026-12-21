@@ -1,4 +1,5 @@
 //! No usage engine, sync, scans, or CLI-selected controller settings here.
+mod credentials;
 mod fetch;
 mod follow;
 mod submit;
@@ -74,9 +75,34 @@ pub enum Action {
         yes: bool,
     },
     /// Answer worker protocol requests on stdin until EOF.
-    Agent,
+    Agent {
+        #[arg(long)]
+        forced: bool,
+        #[arg(long, requires = "forced")]
+        state: Option<PathBuf>,
+    },
     /// Show this machine's worker identity, policy and runtime probes.
-    Worker,
+    Worker {
+        #[command(subcommand)]
+        action: Option<WorkerAction>,
+    },
+    /// Create or print this orchestrator's HTTP credential.
+    Token {
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Create or print the public half of this orchestrator's dedicated SSH key.
+    Key,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum WorkerAction {
+    /// Print one restricted authorized_keys line. Optional --config and --state must be absolute.
+    Authorize {
+        public_key: String,
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -192,16 +218,43 @@ pub fn scheduler() -> Result<Option<Companion>> {
     })
 }
 
-pub fn run(action: &Action, json: bool) -> Result<i32> {
+pub fn run(action: &Action, json: bool, config_arg: Option<&std::path::Path>) -> Result<i32> {
+    if let Action::Agent {
+        forced: true,
+        state,
+    } = action
+    {
+        let worker = DockerWorker::locked(state.clone(), config_arg.map(Into::into))?;
+        serve(&worker, io::stdin().lock(), io::stdout().lock())?;
+        return Ok(0);
+    }
+    let line = |text: &str| print(json, &text, |s| println!("{s}")).map(|_| 0);
+    if let Action::Worker {
+        action: Some(WorkerAction::Authorize { public_key, state }),
+    } = action
+    {
+        return line(&credentials::authorize(
+            public_key,
+            config_arg,
+            state.as_deref(),
+        )?);
+    }
     let (root, config) = paths()?;
-    if !matches!(action, Action::Agent | Action::Worker) {
+    if matches!(action, Action::Token { .. } | Action::Key) {
+        let dir = LocalJobs::load(root, &config)?.private_directory()?;
+        return match action {
+            Action::Token { rotate } => line(credentials::token(&dir, *rotate)?.expose()),
+            _ => line(&credentials::key(&dir)?),
+        };
+    }
+    if !matches!(action, Action::Agent { .. } | Action::Worker { .. }) {
         let local = LocalJobs::load(root, &config)?;
         return client(&local, &local.open()?, action, json);
     }
     let worker = DockerWorker::new(root, config);
     match action {
-        Action::Agent => serve(&worker, io::stdin().lock(), io::stdout().lock())?,
-        Action::Worker => {
+        Action::Agent { .. } => serve(&worker, io::stdin().lock(), io::stdout().lock())?,
+        Action::Worker { .. } => {
             let status = worker.status()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -591,7 +644,9 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
                 api.resolve_lost(*attempt)?
             })?;
         }
-        Action::Agent | Action::Worker => unreachable!(),
+        Action::Agent { .. } | Action::Worker { .. } | Action::Key | Action::Token { .. } => {
+            unreachable!()
+        }
     }
     Ok(0)
 }

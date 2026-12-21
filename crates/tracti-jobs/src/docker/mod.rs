@@ -52,6 +52,27 @@ impl DockerWorker {
         }
     }
 
+    /// Called by the forced endpoint after re-exec with an empty environment.
+    pub fn locked(root: Option<PathBuf>, config: Option<PathBuf>) -> Result<Self> {
+        let home = cli::account_home("/usr/bin/getent".as_ref())?;
+        let root = root.unwrap_or_else(|| home.join(".local/share/tracti/worker"));
+        let config = config.unwrap_or_else(|| home.join(".config/tracti/jobs.toml"));
+        ensure!(
+            root.is_absolute() && config.is_absolute(),
+            "forced paths must be absolute"
+        );
+        let mut worker = Self::new(root, config);
+        worker.docker = "/usr/bin/docker".into();
+        // CPU-only. Docker info supplies the runtime registration finding.
+        worker.devices = |_| vec![];
+        // Integration-test builds only. No environment-controlled executable.
+        #[cfg(feature = "test-deadlines")]
+        if worker.root.join("fixture-docker").is_file() {
+            worker.docker = worker.root.join("fixture-docker").into();
+        }
+        Ok(worker)
+    }
+
     fn lock(&self) -> Result<Session<'_>> {
         let (lock, journal) = Journal::lock(&self.root)?;
         let settings = Settings::load(&self.config)?;
@@ -94,9 +115,11 @@ impl DockerWorker {
         match request.command {
             AgentCommand::Hello => {
                 session.unlock();
-                Ok(AgentReply::Hello(
-                    session.status(&mut Containers::new())?.capabilities,
-                ))
+                let status = session.status(&mut Containers::new())?;
+                let mut caps = status.capabilities;
+                caps.enrolled = Some(status.controller_id.is_some());
+                caps.nvidia_registered = status.nvidia_runtime_registered;
+                Ok(AgentReply::Hello(caps))
             }
             AgentCommand::Enroll if !session.policy.enabled => {
                 Ok(AgentReply::Refused(PendingReason::Disabled))
@@ -320,6 +343,8 @@ impl Session<'_> {
         }
         Ok(WorkerStatus {
             capabilities: Capabilities {
+                enrolled: None,
+                nvidia_registered: None,
                 worker_id: self.journal.worker_id.clone(),
                 enabled: self.policy.enabled,
                 docker: info.usable(),

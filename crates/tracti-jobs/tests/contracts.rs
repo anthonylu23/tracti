@@ -124,6 +124,8 @@ fn no_implicit_retry_or_resurrection() {
 
 fn capabilities() -> Capabilities {
     Capabilities {
+        enrolled: None,
+        nvidia_registered: None,
         worker_id: "test-worker".into(),
         enabled: true,
         docker: true,

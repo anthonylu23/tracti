@@ -1086,6 +1086,7 @@ impl JobsApi for Orchestrator {
                 );
             }
             let node = JobNode {
+                probe: None,
                 name: name.into(),
                 worker_id,
                 ssh: input.ssh.clone(),

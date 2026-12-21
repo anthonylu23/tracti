@@ -85,11 +85,13 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn account_home(getent: &OsStr) -> io::Result<PathBuf> {
+pub(super) fn account_home(getent: &OsStr) -> io::Result<PathBuf> {
     let uid = geteuid().as_raw();
     let invalid = || io::Error::other("account lookup unavailable");
     let bytes = run(
-        Command::new(getent).args(["passwd", &uid.to_string()]),
+        Command::new(getent)
+            .env_clear()
+            .args(["passwd", &uid.to_string()]),
         VERIFY,
     )
     .map_err(|_| invalid())?;

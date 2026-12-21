@@ -55,6 +55,11 @@ pub struct OrchestratorSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Capabilities {
+    /// Optional diagnostics supplied by Hello. Absent on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvidia_registered: Option<bool>,
     /// Stable across enrollment and route changes.
     pub worker_id: String,
     pub enabled: bool,

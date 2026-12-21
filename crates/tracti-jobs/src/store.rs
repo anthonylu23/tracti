@@ -469,6 +469,7 @@ impl Db<'_> {
         let mut nodes = Vec::new();
         while let Some(r) = rows.next()? {
             nodes.push(JobNode {
+                probe: None,
                 name: r.get(0)?,
                 ssh: r.get(4)?,
                 command: r.get(5)?,

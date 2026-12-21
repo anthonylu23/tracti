@@ -28,6 +28,13 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 pub(crate) struct Settings {
     pub worker: WorkerPolicy,
     orchestrator: HostSettings,
+    client: ClientSettings,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ClientSettings {
+    orchestrator: Option<String>,
 }
 
 impl Settings {
@@ -48,6 +55,7 @@ impl Settings {
 #[serde(default, deny_unknown_fields)]
 struct HostSettings {
     enabled: bool,
+    allow_unspecified_listen: bool,
     controller_id: String,
     max_queued_per_submitter: u32,
     max_running_per_submitter: u32,
@@ -61,6 +69,7 @@ impl Default for HostSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            allow_unspecified_listen: false,
             controller_id: String::new(),
             max_queued_per_submitter: 32,
             max_running_per_submitter: 4,
@@ -104,34 +113,40 @@ pub fn validate_local(spec: &JobSpec) -> ApiResult<()> {
 pub struct LocalJobs {
     root: PathBuf,
     settings: HostSettings,
+    client: ClientSettings,
 }
 
 impl LocalJobs {
     pub fn load(root: PathBuf, config: &Path) -> Result<Self> {
-        let settings = Settings::load(config)?.orchestrator;
+        let Settings {
+            orchestrator: settings,
+            client,
+            ..
+        } = Settings::load(config)?;
         ensure!(
             settings.tick_ms > 0,
             "orchestrator.tick_ms must be positive"
         );
-        Ok(Self { root, settings })
+        Ok(Self {
+            root,
+            settings,
+            client,
+        })
+    }
+
+    pub fn remote(&self) -> Option<&str> {
+        self.client.orchestrator.as_deref()
+    }
+
+    pub fn allow_unspecified_listen(&self) -> bool {
+        self.settings.allow_unspecified_listen
     }
 
     pub fn enabled(&self) -> bool {
         self.settings.enabled
     }
 
-    /// Opening a client does not acquire the scheduling lock.
-    pub fn open(&self) -> ApiResult<Orchestrator> {
-        self.open_with_shutdown(Arc::default())
-    }
-
-    fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
-        let s = &self.settings;
-        if s.controller_id.trim().is_empty() || s.controller_id.contains('\0') {
-            return Err(ApiError::invalid(
-                "set orchestrator.controller_id in jobs.toml",
-            ));
-        }
+    pub fn private_directory(&self) -> ApiResult<PathBuf> {
         // Keep the controller inside the private state tree protected from
         // volume mounts, alongside (and independent of) the worker journal.
         let dir = self.root.join("orchestrator");
@@ -149,6 +164,22 @@ impl LocalJobs {
                 return Err(ApiError::invalid("jobs state directory must be private"));
             }
         }
+        dir.canonicalize().map_err(ApiError::internal)
+    }
+
+    /// Opening a client does not acquire the scheduling lock.
+    pub fn open(&self) -> ApiResult<Orchestrator> {
+        self.open_with_shutdown(Arc::default())
+    }
+
+    fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
+        let s = &self.settings;
+        if s.controller_id.trim().is_empty() || s.controller_id.contains('\0') {
+            return Err(ApiError::invalid(
+                "set orchestrator.controller_id in jobs.toml",
+            ));
+        }
+        let dir = self.private_directory()?;
         let mut q = Orchestrator::open(
             &dir,
             OrchestratorSettings {

@@ -76,6 +76,8 @@ impl FakeWorker {
         // of its controller, route and injected clock.
         let random = RandomState::new();
         let caps = Capabilities {
+            enrolled: None,
+            nvidia_registered: None,
             worker_id: format!("{:016x}{:016x}", random.hash_one(0u8), random.hash_one(1u8)),
             enabled: policy.enabled,
             docker: true,

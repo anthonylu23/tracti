@@ -195,6 +195,9 @@ pub struct JobNodeInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobNode {
+    /// Live diagnostics on a production nodes() read. Never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<NodeProbe>,
     pub name: String,
     pub worker_id: String,
     pub ssh: String,
@@ -266,10 +269,24 @@ pub trait JobsApi {
     fn resume(&self, name: &str) -> ApiResult<JobNode>;
 }
 
-/// Reserved paths only. No HTTP handlers are installed.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeProbe {
+    pub reachable: bool,
+    pub protocol: Option<u32>,
+    pub enabled: Option<bool>,
+    pub enrolled: Option<bool>,
+    pub docker: Option<bool>,
+    pub nvidia_runtime_registered: Option<bool>,
+}
+
+/// Job HTTP endpoints, separate from the usage API.
 pub mod routes {
     /// GET list, POST submit.
     pub const JOBS: &str = "/v1/jobs";
+    pub const PREFLIGHT: &str = "/v1/jobs/preflight";
+    pub const ARTIFACT: &str = "/v1/jobs/artifact";
+    pub const MANIFEST: &str = "/v1/jobs/{id}/attempts/{number}/outputs";
+    pub const OUTPUT: &str = "/v1/jobs/{id}/attempts/{number}/output";
     pub const PLAN: &str = "/v1/jobs/plan";
     pub const JOB: &str = "/v1/jobs/{id}";
     pub const CANCEL: &str = "/v1/jobs/{id}/cancel";
