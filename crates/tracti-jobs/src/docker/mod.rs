@@ -62,6 +62,8 @@ impl DockerWorker {
 
     /// Called by the forced endpoint after re-exec with an empty environment.
     pub fn locked(root: Option<PathBuf>, config: Option<PathBuf>) -> Result<Self> {
+        #[cfg(feature = "test-deadlines")]
+        let explicit = root.is_some() && config.is_some();
         let home = cli::account_home("/usr/bin/getent".as_ref())?;
         let root = root.unwrap_or_else(|| home.join(".local/share/tracti/worker"));
         let config = config.unwrap_or_else(|| home.join(".config/tracti/jobs.toml"));
@@ -77,7 +79,7 @@ impl DockerWorker {
         // Only test builds can parse a synthetic policy. Missing fixtures
         // must fail closed, never fall back to the system Docker client.
         #[cfg(feature = "test-deadlines")]
-        if Settings::load(&worker.config)?.fixture_docker {
+        if explicit && Settings::load(&worker.config)?.fixture_docker {
             let fixture = worker.root.join("fixture-docker");
             ensure!(fixture.is_file(), "missing synthetic Docker fixture");
             worker.docker = fixture.into();

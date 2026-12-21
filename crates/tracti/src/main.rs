@@ -29,11 +29,10 @@ fn main() {
         cli::Command::Jobs {
             action: jobs::Action::Agent { forced: true, .. }
         }
-    ) {
-        if let Err(err) = lock_process() {
-            eprintln!("tracti: cannot initialize locked agent ({err})");
-            std::process::exit(1)
-        }
+    ) && let Err(err) = lock_process()
+    {
+        eprintln!("tracti: cannot initialize locked agent ({err})");
+        std::process::exit(1)
     }
     init(args);
 }

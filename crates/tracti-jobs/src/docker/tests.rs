@@ -379,3 +379,42 @@ fn queued_waiter_reopens_a_retired_job_lock() {
         assert_eq!(held.metadata().unwrap().ino(), expected);
     });
 }
+
+#[test]
+fn locked_default_paths_ignore_environment() {
+    if std::env::var_os("TRACTI_SYNTHETIC_LOCKED_PATHS").is_some() {
+        let home = super::cli::account_home("/usr/bin/getent".as_ref()).unwrap();
+        let worker = DockerWorker::locked(None, None).unwrap();
+        assert_eq!(worker.root, home.join(".local/share/tracti/worker"));
+        assert_eq!(worker.config, home.join(".config/tracti/jobs.toml"));
+        assert_eq!(worker.docker, "/usr/bin/docker");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env_clear().env("TMPDIR", dir.path());
+    for key in [
+        "TRACTI_SYNTHETIC_LOCKED_PATHS",
+        "HOME",
+        "PATH",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "TRACTI_DOCKER",
+        "TRACTI_JOBS_CONFIG",
+        "TRACTI_JOBS_STATE",
+    ] {
+        command.env(key, dir.path());
+    }
+    assert!(
+        command
+            .args([
+                "--exact",
+                "docker::tests::locked_default_paths_ignore_environment",
+                "--test-threads=1"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
