@@ -1540,30 +1540,42 @@ impl JobsApi for Orchestrator {
         let worker = self
             .connection(name, &input.ssh, None)
             .ok_or_else(|| ApiError::unavailable("worker unavailable"))?;
-        let send = |id: Option<&str>, command| {
+        let mut info = NodeProbe::default();
+        let send = |id: Option<&str>, command, info: &mut NodeProbe| {
             let req = self.prepare(id, command)?;
-            Self::response(req.request_id, worker.call(req))
+            Self::response(req.request_id, worker.diagnose(req, info))
         };
-        let caps = match send(None, AgentCommand::Hello) {
+        let failed = |info: &NodeProbe, protocol: bool| {
+            let fallback = if protocol && self.local.is_some() && input.ssh != "local" {
+                NodeProbe::AGENT_ERROR
+            } else if protocol {
+                "worker hello or enrollment protocol error"
+            } else {
+                "worker unavailable"
+            };
+            let mut message = info.diagnostic.as_deref().unwrap_or(fallback).to_owned();
+            if info.tailscale_ssh {
+                message.push_str(". ");
+                message.push_str(NodeProbe::TAILSCALE_NOTICE);
+            }
+            ApiError::unavailable(message)
+        };
+        let caps = match send(None, AgentCommand::Hello, &mut info) {
             Ok(AgentReply::Hello(caps)) => caps,
             Err(PendingReason::ControllerMismatch) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
             }
-            Err(PendingReason::Unreachable) => {
-                return Err(ApiError::unavailable("worker unavailable"));
-            }
-            _ => return Err(ApiError::unavailable("worker hello protocol error")),
+            Err(PendingReason::Unreachable) => return Err(failed(&info, false)),
+            _ => return Err(failed(&info, true)),
         };
         let worker_id = caps.worker_id;
-        match send(Some(&worker_id), AgentCommand::Enroll) {
+        match send(Some(&worker_id), AgentCommand::Enroll, &mut info) {
             Ok(AgentReply::Enrolled) => {}
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
             }
-            Err(PendingReason::ProtocolMismatch) | Ok(_) => {
-                return Err(ApiError::unavailable("worker enrollment protocol error"));
-            }
-            _ => return Err(ApiError::unavailable("worker unavailable")),
+            Err(PendingReason::ProtocolMismatch) | Ok(_) => return Err(failed(&info, true)),
+            _ => return Err(failed(&info, false)),
         }
         let now = (self.clock)();
         self.changed(self.store.tx(|db| {
@@ -1590,6 +1602,7 @@ impl JobsApi for Orchestrator {
                     enrolled: Some(true),
                     docker: Some(caps.docker),
                     nvidia_runtime_registered: caps.nvidia_registered,
+                    ..info
                 }),
                 name: name.into(),
                 worker_id,

@@ -742,6 +742,16 @@ fn nodes(items: &[JobNode]) {
         ]);
     }
     println!("{table}");
+    for n in items {
+        if let Some(p) = &n.probe {
+            if let Some(message) = &p.diagnostic {
+                println!("{}  {}", clean(&n.name), clean(message));
+            }
+            if p.tailscale_ssh {
+                println!("{}  {}", clean(&n.name), NodeProbe::TAILSCALE_NOTICE);
+            }
+        }
+    }
 }
 
 fn describe(e: &LossEvidence) -> &'static str {

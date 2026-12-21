@@ -1,5 +1,11 @@
 //! Dedicated OpenSSH transport. Only replayable chunks share a connection.
+mod diagnostics;
 mod probe;
+enum Mode {
+    Normal,
+    Diagnostic,
+    Loss,
+}
 use super::*;
 use std::{
     os::unix::fs::MetadataExt,
@@ -48,14 +54,16 @@ impl Endpoint {
     fn progress(&self) -> ExchangeState<'_> {
         ExchangeState {
             lease: self.lease.as_ref(),
+            diagnostics: Vec::new(),
+            status: None,
             #[cfg(feature = "test-deadlines")]
             expiry: std::env::var_os("TRACTI_TEST_SSH_EXPIRY").map(Into::into),
         }
     }
     fn spawn(&self) -> Result<Child, TransportError> {
-        self.spawn_for(false)
+        self.spawn_for(Mode::Normal)
     }
-    fn spawn_for(&self, probe: bool) -> Result<Child, TransportError> {
+    fn spawn_for(&self, mode: Mode) -> Result<Child, TransportError> {
         if !valid(&self.destination) || !private_key(&self.identity) || self.revoked() {
             return Err(TransportError::NotSent);
         }
@@ -66,7 +74,7 @@ impl Endpoint {
             .env("SHELL", "/bin/sh")
             .env_remove("ENV")
             .env_remove("BASH_ENV");
-        if probe {
+        if matches!(mode, Mode::Loss) {
             command.args([
                 "-o",
                 "PermitLocalCommand=yes",
@@ -113,7 +121,11 @@ impl Endpoint {
             .arg("tracti jobs agent --forced")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if probe { Stdio::piped() } else { Stdio::null() });
+            .stderr(if matches!(mode, Mode::Normal) {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            });
         // Missing local program or identity does not prove a remote
         // worker is down. Never authorize forced loss on this evidence.
         self.shutdown
@@ -121,29 +133,39 @@ impl Endpoint {
             .map_err(|_| TransportError::NotSent)
     }
 
-    fn one(&self, frame: &Frame) -> Reply {
-        let mut child = self.spawn()?;
+    fn one(&self, frame: &Frame, diagnostic: Option<&mut NodeProbe>) -> Reply {
+        let mode = if diagnostic.is_some() {
+            Mode::Diagnostic
+        } else {
+            Mode::Normal
+        };
+        let mut child = self.spawn_for(mode)?;
         let mut written = false;
-        match ProcessWorker::exchange(
+        let mut state = self.progress();
+        let result = match ProcessWorker::exchange(
             &self.shutdown.stopped,
             false,
             &mut child,
             &frame.bytes,
             &mut written,
             frame.deadline,
-            &mut self.progress(),
+            &mut state,
         ) {
             Ok(_) if self.revoked() => Err(TransportError::Lost),
             Ok(bytes) => frame.decode(bytes),
-            Err(_) => {
-                drop(child);
-                Err(if written {
-                    TransportError::Lost
-                } else {
-                    TransportError::NotSent
-                })
-            }
+            Err(_) => Err(if written {
+                TransportError::Lost
+            } else {
+                TransportError::NotSent
+            }),
+        };
+        drop(child);
+        if let Some(info) = diagnostic
+            && !self.revoked()
+        {
+            self.describe(frame, &state, &result, info);
         }
+        result
     }
 
     fn bulk(&self, rx: mpsc::Receiver<Exchange>) {
@@ -304,6 +326,19 @@ impl Worker for SshWorker {
     }
 
     fn call(&self, request: AgentRequest) -> Reply {
+        self.run(request, None)
+    }
+
+    fn diagnose(&self, request: AgentRequest, info: &mut NodeProbe) -> Reply {
+        if !matches!(request.command, AgentCommand::Hello | AgentCommand::Enroll) {
+            return Err(TransportError::InvalidFrame);
+        }
+        self.run(request, Some(info))
+    }
+}
+
+impl SshWorker {
+    fn run(&self, request: AgentRequest, diagnostic: Option<&mut NodeProbe>) -> Reply {
         use AgentCommand::*;
         let end = Instant::now() + budget(&request.command);
         let hello = matches!(request.command, Hello);
@@ -323,7 +358,7 @@ impl Worker for SshWorker {
         };
         let result = match request.command {
             Logs { .. } | ReadOutput { .. } | PutArtifact { .. } => self.chunk(frame),
-            _ => self.endpoint.one(&frame),
+            _ => self.endpoint.one(&frame, diagnostic),
         };
         let mut failures = self.failures.lock().unwrap();
         if result.is_err() {

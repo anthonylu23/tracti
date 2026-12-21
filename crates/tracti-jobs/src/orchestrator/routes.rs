@@ -112,7 +112,7 @@ impl Orchestrator {
         let id = request.request_id;
         let mut probe = NodeProbe::default();
         if let Some(worker) = self.route(node)
-            && let Ok(response) = worker.call(request)
+            && let Ok(response) = worker.diagnose(request, &mut probe)
             && response.request_id == id
         {
             probe.reachable = true;
@@ -131,7 +131,12 @@ impl Orchestrator {
                 Err(PendingReason::Unreachable) => {
                     node.blocked = Some(PendingReason::Unreachable);
                 }
-                _ => node.blocked = Some(PendingReason::ProtocolMismatch),
+                _ => {
+                    node.blocked = Some(PendingReason::ProtocolMismatch);
+                    if node.ssh != "local" {
+                        probe.diagnostic = Some(NodeProbe::AGENT_ERROR.into());
+                    }
+                }
             }
         } else {
             node.blocked = Some(PendingReason::Unreachable);

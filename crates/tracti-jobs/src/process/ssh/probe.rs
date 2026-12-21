@@ -14,7 +14,7 @@ enum Tcp {
     Failed(LossEvidence),
 }
 
-fn destination(host: &str, deadline: Instant) -> Option<Vec<SocketAddr>> {
+pub(super) fn destination(host: &str, deadline: Instant) -> Option<Vec<SocketAddr>> {
     // Integration builds use an ephemeral loopback listener even when
     // testing an unresolved synthetic SSH name.
     #[cfg(feature = "test-deadlines")]
@@ -115,7 +115,7 @@ impl Endpoint {
         }
         let mut bytes = serde_json::to_vec(&hello).ok()?;
         bytes.push(b'\n');
-        let mut child = self.spawn_for(true).ok()?;
+        let mut child = self.spawn_for(Mode::Loss).ok()?;
         let result = self.observe(
             &mut child,
             &bytes,
@@ -199,7 +199,7 @@ impl Endpoint {
     }
 }
 
-fn host_key_failure(err: &[u8], expected: &str) -> bool {
+pub(super) fn host_key_failure(err: &[u8], expected: &str) -> bool {
     let Ok(text) = std::str::from_utf8(err) else {
         return false;
     };

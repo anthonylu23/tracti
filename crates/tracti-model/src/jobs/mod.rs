@@ -484,12 +484,23 @@ pub trait JobsApi {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeProbe {
+    /// Fixed, owner-facing explanation, never worker or SSH output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    /// True only when status identifies one SSH-advertising peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailscale_ssh: bool,
     pub reachable: bool,
     pub protocol: Option<u32>,
     pub enabled: Option<bool>,
     pub enrolled: Option<bool>,
     pub docker: Option<bool>,
     pub nvidia_runtime_registered: Option<bool>,
+}
+
+impl NodeProbe {
+    pub const TAILSCALE_NOTICE: &'static str = "This worker uses Tailscale SSH. The tailnet's SSH rules control access. The dedicated key and authorized_keys forced command do not apply. The login shell finds tracti on PATH and the agent uses default config and state paths.";
+    pub const AGENT_ERROR: &'static str = "SSH connected but tracti jobs agent could not run or returned an unexpected reply (wrong version or not installed)";
 }
 
 /// Job HTTP endpoints, separate from the usage API.

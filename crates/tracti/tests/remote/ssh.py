@@ -25,6 +25,17 @@ assert dest in ('user@one', 'user@two')
 assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --forced']
 assert key.stat().st_mode & 0o777 == 0o600
 host = root / dest.split('@')[1]
+if (host / 'diagnostic').exists():
+    mode = (host / 'diagnostic').read_text()
+    print('do-not-echo-ssh-diagnostic', file=sys.stderr)
+    if mode == 'garbage':
+        print('do-not-echo-remote-output')
+        sys.exit(0)
+    if mode == 'missing':
+        print('tracti: not found', file=sys.stderr)
+        sys.exit(127)
+    print(mode, file=sys.stderr)
+    sys.exit(255)
 if (host / 'bad-key').exists():
     print('@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', file=sys.stderr)
     print(f'Host key for {host.name} has changed and you have requested strict checking.', file=sys.stderr)

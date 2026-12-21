@@ -64,3 +64,13 @@ fn ssh_launch_expires_and_fresh_force_probe_preserves_fence() {
 fn archive_reuse_secret_logs_and_restart_with_pending_operations() {
     run("restart");
 }
+
+#[test]
+fn enrollment_and_probe_report_only_classified_diagnostics() {
+    run("diagnostics");
+}
+
+#[test]
+fn tailscale_ssh_advice_follows_the_resolved_destination() {
+    run("advice");
+}

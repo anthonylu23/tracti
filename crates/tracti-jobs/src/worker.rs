@@ -26,6 +26,15 @@ pub enum TransportError {
 
 pub trait Worker: Send + Sync {
     fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError>;
+    /// Owner-initiated Hello or Enroll only. Diagnostics can never serve as
+    /// proof of non-delivery or as evidence for forced loss.
+    fn diagnose(
+        &self,
+        request: AgentRequest,
+        _: &mut NodeProbe,
+    ) -> Result<AgentResponse, TransportError> {
+        self.call(request)
+    }
     fn loss_evidence(&self, hello: AgentRequest) -> Option<LossEvidence> {
         self.unreachable(hello)
             .then_some(LossEvidence::TransportUnreachable)

@@ -114,6 +114,8 @@ impl Lease {
 
 #[derive(Default)]
 struct ExchangeState<'a> {
+    diagnostics: Vec<u8>,
+    status: Option<std::process::ExitStatus>,
     lease: Option<&'a Lease>,
     #[cfg(feature = "test-deadlines")]
     expiry: Option<PathBuf>,
@@ -196,6 +198,12 @@ impl ProcessWorker {
         let mut reader = child.stdout.take().expect("piped stdout");
         fcntl_setfl(&writer, OFlags::NONBLOCK)?;
         fcntl_setfl(&reader, OFlags::NONBLOCK)?;
+        // Only diagnostic SSH exchanges pipe stderr here. Drain a bounded
+        // amount alongside stdout so neither pipe can block the other.
+        let mut stderr = child.stderr.take();
+        if let Some(pipe) = stderr.as_ref() {
+            fcntl_setfl(pipe, OFlags::NONBLOCK)?;
+        }
         let mut output = Vec::new();
         let mut buf = [0; 8192];
         let mut eof = false;
@@ -219,6 +227,8 @@ impl ProcessWorker {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
+                // A failed SSH connection may close stdin before Hello.
+                Err(e) if stderr.is_some() && e.kind() == io::ErrorKind::BrokenPipe => break,
                 Err(e) => return Err(e),
             }
         }
@@ -235,6 +245,18 @@ impl ProcessWorker {
                     return Err(io::ErrorKind::NotConnected.into());
                 }
                 check = Instant::now() + Duration::from_millis(50);
+            }
+            if let Some(pipe) = stderr.as_mut() {
+                match pipe.read(&mut buf) {
+                    Ok(0) => stderr = None,
+                    Ok(n) if state.diagnostics.len() + n <= 16 * 1024 => {
+                        state.diagnostics.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e),
+                }
             }
             if !eof {
                 match reader.read(&mut buf) {
@@ -258,7 +280,14 @@ impl ProcessWorker {
                     Err(e) => return Err(e),
                 }
             }
-            if eof && let Some(status) = child.try_wait()? {
+            if eof
+                && stderr.is_none()
+                && let Some(status) = child.try_wait()?
+            {
+                state.status = Some(status);
+                if !input.is_empty() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 if status.success() && output.pop() == Some(b'\n') && !output.contains(&b'\n') {
                     return Ok(output);
                 }

@@ -98,12 +98,17 @@ def registration():
 formats = '\u061c\u200e\u200f\u200b\u200d\ufeff\U000e007f'
 
 
+tailscale = root / 'tailscale'
+tailscale.write_text('#!/bin/sh\ncat "$TMPDIR/tailscale.json"\n')
+tailscale.chmod(0o700)
+
+
 def environment(host):
     return dict(HOME=str(host), TRACTI_DB=str(host / 'usage.db'),
                 TRACTI_CONFIG=str(host/'config.toml'), XDG_CONFIG_HOME=str(host/'config'), XDG_DATA_HOME=str(host/'data'),
                 LC_ALL='en_US.UTF-8', LANG='en_US.UTF-8',
                 SHELL='/bin/false', ENV=str(root/'bad-env'), BASH_ENV=str(root/'bad-env'),
-                PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE='/usr/bin/false',
+                PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE=str(tailscale) if scenario == 'advice' else '/usr/bin/false',
                 GIT_CEILING_DIRECTORIES=str(client), TMPDIR=str(root),
                 TRACTI_JOBS_STATE=str(host / 'state'), TRACTI_JOBS_CONFIG=str(host / 'jobs.toml'),
                 TRACTI_TEST_SSH_TCP=f'127.0.0.1:{tcp.getsockname()[1]}',
@@ -476,6 +481,63 @@ def lifecycle():
     assert not api('resume', 'main')['draining']
     api('rm', str(job['id']))
     assert api('nodes', 'remove', 'main') is None
+
+
+def diagnostics():
+    flag = two / 'diagnostic'
+    cases = [
+        ('ssh: Could not resolve hostname two: Name or service not known', b'name does not resolve'),
+        ('ssh: connect to host two port 22: No route to host', b'no route'),
+        ('ssh: connect to host two port 22: Connection refused', b'connection refused'),
+        ('ssh: connect to host two port 22: Connection timed out', b'connection timed out'),
+        ('No ED25519 host key is known for two and you have requested strict checking.\nHost key verification failed.', b'host key is not known'),
+        ('@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key for two has changed and you have requested strict checking.\nHost key verification failed.', b'host key changed'),
+        ('user@two: Permission denied (publickey).', b'authentication was refused'),
+        ('garbage', b'tracti jobs agent'),
+        ('missing', b'tracti jobs agent'),
+    ]
+    for probe in [False, True]:
+        if probe:
+            api('nodes','add','down','--ssh','user@two')
+        for text, message in cases:
+            flag.write_text(text)
+            result = call('nodes','probe') if probe else call('nodes','add','down','--ssh','user@two',status=1)
+            output = result.stdout + result.stderr
+            assert b'do-not-echo' not in output and b'ED25519' not in output
+            assert message in output, (probe, message)
+            if 'port 22:' in text:
+                assert b'loopback' in output and b'127.0.0.1' not in result.stdout
+            if probe:
+                detail = api('nodes','probe')[0]['probe']
+                assert not detail['reachable'] and message.decode() in detail['diagnostic']
+            flag.unlink()
+        (two/'skew').touch()
+        if not probe:
+            assert b'wrong version' in call('nodes','add','down','--ssh','user@two',status=1).stderr
+        else:
+            assert b'wrong version' in call('nodes','probe').stdout
+        (two/'skew').unlink()
+
+
+def advice():
+    status = root / 'tailscale.json'
+    def set_peer(ip,keys):
+        status.write_text(json.dumps({'Peer':{'peer':{'TailscaleIPs':[ip], 'sshHostKeys':keys}}}))
+    set_peer('127.0.0.1',['ssh-ed25519 fake-host-key'])
+    for result in [call('nodes','add','down','--ssh','user@two'),call('nodes','probe')]:
+        output = result.stdout + result.stderr
+        assert output.count(b'Tailscale SSH') == 1
+        for term in [b'authorized_keys', b'PATH', b'default', b"tailnet"]:
+            assert term in output
+        assert b'fake-host-key' not in output
+    assert api('nodes','probe')[0]['probe']['tailscale_ssh']
+    for ip,keys in [('127.0.0.2',['ssh-ed25519 other']),('127.0.0.1',[])]:
+        set_peer(ip,keys)
+        assert b'Tailscale SSH' not in call('nodes','probe').stdout
+    status.write_text('not status')
+    assert api('nodes','probe')[0]['probe']['reachable']
+    status.unlink()
+    assert b'Tailscale SSH' not in call('nodes','probe').stdout
 
 
 def faults():
@@ -1003,6 +1065,9 @@ try:
         (one / 'hold').touch()
     if scenario == 'replace':
         (one / 'old').touch()
+    if scenario in ('advice', 'diagnostics'):
+        (advice if scenario == 'advice' else diagnostics)()
+        sys.exit(0)
     api('nodes', 'add', 'main', '--ssh', 'user@one', trace=True)
     hello = lambda: (one / 'requests').read_text().count(' hello ')
     before = hello()
