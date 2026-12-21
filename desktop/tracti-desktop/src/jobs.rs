@@ -1,7 +1,13 @@
-//! The Jobs view's state: which orchestrator, the jobs worker (a thread
+//! The Jobs view's state: which orchestrator (and where that choice comes
+//! from), whether a credential is saved for it, the jobs worker (a thread
 //! of its own, separate from the usage worker, so a slow or failing
 //! orchestrator never delays a usage view), the board, the selected job
 //! with its log tail, and the cancel confirmation.
+//!
+//! The credential field is a secure `TextEdit` (masked, no undo, copy or
+//! IME, wiped on clear and drop). What is typed there goes to the shared
+//! library's save and nowhere else, and the field is cleared on save and
+//! when Settings closes; the app never reads a saved credential back.
 //!
 //! What a second client would share (requests, grouping, wording,
 //! escaping) is in `tracti_view::jobs`.
@@ -17,14 +23,73 @@ use tracti_view::jobs::{
 /// Lines of log the detail shows.
 pub const LOG_LINES: usize = 200;
 
+/// Settings › Jobs › Credential: a masked field, secure from the start so
+/// nothing typed is ever kept in an undo history.
+pub struct CredentialField(pub TextEdit);
+
+impl Default for CredentialField {
+    fn default() -> Self {
+        CredentialField(TextEdit::new(String::new()).secure())
+    }
+}
+
+impl CredentialField {
+    /// Wipe what was typed.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.text.trim().is_empty()
+    }
+}
+
+/// Where the orchestrator in use was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `--jobs URL`, for this run.
+    Flag,
+    /// Settings › Jobs, saved in `desktop.toml`.
+    Setting,
+    /// `[client] orchestrator` in the shared `jobs.toml`.
+    Shared,
+    None,
+}
+
+/// Whether a credential is saved for the orchestrator in use, as the last
+/// attempt to open its client found. The app never reads it back itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Credential {
+    #[default]
+    Unknown,
+    Checking,
+    Saved,
+    Missing,
+    /// The client did not open for another reason (escaped text): an
+    /// unsafe credential file, an unverified endpoint, …
+    Problem(String),
+}
+
 #[derive(Default)]
 pub struct Jobs {
     /// `--jobs URL`: overrides the setting for this run.
     pub flag: Option<String>,
+    /// Settings › Jobs › Orchestrator as saved in `desktop.toml` (trimmed;
+    /// empty: follow `jobs.toml`).
+    pub setting: String,
+    /// `[client] orchestrator` from `jobs.toml` (interactive runs only).
+    pub shared: Option<String>,
     /// The orchestrator in use (`None`: not configured).
     pub url: Option<String>,
-    /// Settings › Jobs › Orchestrator, as typed.
+    /// Settings › Jobs › Orchestrator, as typed: starts as the effective
+    /// choice (the setting, else `jobs.toml`'s).
     pub field: TextEdit,
+    /// Settings › Jobs › Credential, as typed (masked).
+    pub credential: CredentialField,
+    /// Whether a credential is saved for `url`.
+    pub credential_state: Credential,
+    /// Why the last credential save failed (the library's words, escaped).
+    pub credential_error: Option<String>,
     tx: Option<Sender<(u64, Request)>>,
     rx: Option<Receiver<Reply>>,
     /// Restarts the worker when the orchestrator changes.
@@ -55,24 +120,69 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// The orchestrator from the flag, else the setting.
+    /// The orchestrator from the flag, else the setting, else `jobs.toml`.
     pub fn configure(&mut self, flag: Option<String>, setting: &str) {
-        self.flag = flag.filter(|f| !f.trim().is_empty());
-        self.field = TextEdit::new(setting.to_string());
-        self.url = self
-            .flag
-            .clone()
-            .or_else(|| Some(setting.trim().to_string()).filter(|s| !s.is_empty()));
+        self.flag = flag.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+        self.setting = setting.trim().to_string();
+        self.field = TextEdit::new(self.chosen().unwrap_or_default());
+        self.url = self.effective();
+    }
+
+    /// `jobs.toml`'s `[client] orchestrator`, the default when the app has
+    /// no setting of its own.
+    pub fn set_shared(&mut self, shared: Option<String>) {
+        self.shared = shared
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.field = TextEdit::new(self.chosen().unwrap_or_default());
+        self.url = self.effective();
+    }
+
+    /// The saved choice: the app's setting, else the shared one.
+    fn chosen(&self) -> Option<String> {
+        Some(self.setting.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.shared.clone())
+    }
+
+    fn effective(&self) -> Option<String> {
+        self.flag.clone().or_else(|| self.chosen())
+    }
+
+    /// Where the orchestrator in use comes from.
+    pub fn source(&self) -> Source {
+        if self.flag.is_some() {
+            Source::Flag
+        } else if !self.setting.is_empty() {
+            Source::Setting
+        } else if self.shared.is_some() {
+            Source::Shared
+        } else {
+            Source::None
+        }
+    }
+
+    /// Save the orchestrator typed in Settings: what the app keeps in
+    /// `desktop.toml` (empty when it is `jobs.toml`'s, so that stays the
+    /// default), and use it unless `--jobs` chose one for this run.
+    pub fn choose(&mut self, typed: &str) -> String {
+        let typed = typed.trim();
+        self.setting = if Some(typed) == self.shared.as_deref() {
+            String::new()
+        } else {
+            typed.to_string()
+        };
+        self.field = TextEdit::new(self.chosen().unwrap_or_default());
+        self.set_url(self.effective());
+        self.setting.clone()
     }
 
     /// Start the worker (interactive runs), on the current orchestrator.
     pub fn start(&mut self, wake: Waker) {
-        if self.url.is_none() {
-            match crate::backend::default_jobs_url() {
-                Ok(url) => self.url = url,
-                Err(jv::Problem::Failed(message)) => self.messages.push((message, true)),
-                Err(_) => {}
-            }
+        match crate::backend::default_jobs_url() {
+            Ok(url) => self.set_shared(url),
+            Err(jv::Problem::Failed(message)) => self.messages.push((message, true)),
+            Err(_) => {}
         }
         let opener = crate::backend::jobs_opener(self.url.clone());
         self.start_with(opener, wake);
@@ -116,7 +226,45 @@ impl Jobs {
         self.url = url;
         self.forget();
         if let Some(wake) = self.wake.clone() {
-            self.start(wake);
+            let opener = crate::backend::jobs_opener(self.url.clone());
+            self.start_with(opener, wake);
+        }
+    }
+
+    /// Ask whether a credential is saved for the orchestrator in use (the
+    /// worker opens its client afresh), for Settings.
+    pub fn check_credential(&mut self) {
+        if self.url.is_none() {
+            self.credential_state = Credential::Unknown;
+            return;
+        }
+        self.credential_state = Credential::Checking;
+        self.request(Request::Open);
+    }
+
+    /// Settings › Jobs › Credential › Save: hand what was typed to `save`
+    /// (the shared library's, through the backend) for the orchestrator in
+    /// use, then wipe the field whatever happened. Nothing else sees it.
+    pub fn save_credential(&mut self, save: &dyn Fn(&str, &str) -> Result<(), Problem>) {
+        let Some(url) = self.url.clone() else {
+            self.credential.clear();
+            return;
+        };
+        if self.credential.is_empty() {
+            self.credential.clear();
+            return;
+        }
+        let result = save(&url, &self.credential.0.text);
+        self.credential.clear();
+        match result {
+            Ok(()) => {
+                self.credential_error = None;
+                self.messages
+                    .push((format!("Credential saved for {}", jv::clean(&url)), false));
+                // Reopen with it: Settings shows it saved, the board uses it.
+                self.check_credential();
+            }
+            Err(p) => self.credential_error = Some(problem_text(&p)),
         }
     }
 
@@ -132,6 +280,8 @@ impl Jobs {
         self.confirm = None;
         self.cancelling = None;
         self.board_at = None;
+        self.credential_state = Credential::Unknown;
+        self.credential_error = None;
     }
 
     pub fn is_pending(&self, slot: Slot) -> bool {
@@ -328,8 +478,29 @@ impl Jobs {
             (Slot::Board, Ok(Payload::Board(b))) => {
                 self.board = Some(*b);
                 self.problem = None;
+                self.credential_state = Credential::Saved;
             }
-            (Slot::Board, Err(p)) => self.problem = Some(p),
+            (Slot::Board, Err(p)) => {
+                if matches!(p, Problem::NoCredential { .. }) {
+                    self.credential_state = Credential::Missing;
+                }
+                self.problem = Some(p);
+            }
+            (Slot::Open, result) => {
+                self.credential_state = match result {
+                    Ok(_) => Credential::Saved,
+                    Err(Problem::NoCredential { .. }) => Credential::Missing,
+                    Err(Problem::NotConfigured) => Credential::Unknown,
+                    Err(Problem::Failed(m)) => Credential::Problem(m),
+                };
+                // A board that failed for want of a credential may work now.
+                if self.credential_state == Credential::Saved
+                    && matches!(self.problem, Some(Problem::NoCredential { .. }))
+                {
+                    self.problem = None;
+                    self.board_at = None;
+                }
+            }
             (Slot::Detail, Ok(Payload::Detail(d))) => {
                 if self.selected == Some(d.job.id) {
                     self.detail_problem = None;

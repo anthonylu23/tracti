@@ -26,7 +26,7 @@ pub const THREAD_NAME: &str = "tracti-jobs";
 pub const BOARD_EVERY: StdDuration = StdDuration::from_secs(5);
 /// How often the log of an open, running job is read again.
 pub const LOG_EVERY: StdDuration = StdDuration::from_secs(2);
-/// Finished jobs listed (and fetched in detail), newest first.
+/// Finished jobs listed, the latest to finish first.
 pub const RECENT: usize = 20;
 /// Log text kept per open job; older lines are dropped first.
 pub const LOG_KEEP: usize = 256 << 10;
@@ -45,6 +45,9 @@ pub enum Slot {
     Log,
     /// A cancellation. Never superseded or dropped.
     Cancel,
+    /// Open the client afresh: whether a credential is saved for the
+    /// orchestrator, and that it is usable.
+    Open,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +60,9 @@ pub enum Request {
         offset: u64,
     },
     Cancel(JobId),
+    /// Drop the open client and open it again (after a credential was
+    /// saved, or to show in Settings whether one is).
+    Open,
 }
 
 impl Request {
@@ -66,27 +72,48 @@ impl Request {
             Request::Detail(_) => Slot::Detail,
             Request::Log { .. } => Slot::Log,
             Request::Cancel(_) => Slot::Cancel,
+            Request::Open => Slot::Open,
         }
     }
 }
 
-/// The orchestrator's state as of `at`: nodes, every retained job in the
-/// API's order, and the details of the jobs a queue row needs (active
-/// ones that left the queue, and the [`RECENT`] finished ones).
+/// The orchestrator's state as of `at`: nodes, the active jobs and the
+/// [`RECENT`] latest finished ones in the API's order, and, from an older
+/// orchestrator that sends no summaries, the details a queue row needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Board {
     pub at: DateTime<Utc>,
     pub nodes: Vec<JobNode>,
     pub jobs: Vec<Job>,
+    /// Read only for jobs listed without a summary (an older server).
     pub details: BTreeMap<JobId, JobDetail>,
 }
 
-/// Log bytes read from `offset` up to `next_offset`.
+impl Board {
+    /// A job's last attempt: from its summary, else its detail.
+    pub fn last_attempt<'a>(&'a self, job: &'a Job) -> Option<&'a Attempt> {
+        match &job.summary {
+            Some(s) => s.last_attempt.as_ref(),
+            None => self.details.get(&job.id).and_then(|d| d.attempts.last()),
+        }
+    }
+
+    /// Whether a row can show the job's node, times and result.
+    pub fn knows(&self, job: &Job) -> bool {
+        job.summary.is_some() || self.details.contains_key(&job.id)
+    }
+}
+
+/// Log bytes read from `start` up to `next_offset`, asked for from
+/// `offset`. A first read (`offset` 0) of a log longer than [`LOG_KEEP`]
+/// starts near its end instead, when the server reports the length.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRead {
     pub job: JobId,
     pub attempt: u32,
     pub offset: u64,
+    /// Where `bytes` begin: `offset`, or later for a log opened at its tail.
+    pub start: u64,
     pub bytes: Vec<u8>,
     pub next_offset: u64,
     /// Caught up with what the worker has (a running job may write more).
@@ -99,6 +126,8 @@ pub enum Payload {
     Detail(Box<JobDetail>),
     Log(LogRead),
     Cancelled(Box<Job>),
+    /// The client opened: a credential is saved and the endpoint accepted.
+    Opened,
 }
 
 /// Why a request has no answer.
@@ -148,6 +177,11 @@ impl Link {
 
     /// Answer one request.
     pub fn run(&mut self, req: &Request) -> Result<Payload, Problem> {
+        if *req == Request::Open {
+            self.api = None;
+            self.api = Some((self.open)()?);
+            return Ok(Payload::Opened);
+        }
         if self.api.is_none() {
             self.api = Some((self.open)()?);
         }
@@ -161,6 +195,7 @@ impl Link {
                 offset,
             } => read_log(api, *job, *attempt, *offset).map(Payload::Log),
             Request::Cancel(id) => api.cancel(*id).map(|j| Payload::Cancelled(Box::new(j))),
+            Request::Open => unreachable!("answered above"),
         };
         result.map_err(|e| {
             // A rotated or removed credential: read it again next time.
@@ -206,11 +241,24 @@ pub fn group(s: JobState) -> Group {
     }
 }
 
-/// The jobs a queue row needs in detail: every active job that left the
-/// queue, and the [`RECENT`] newest finished ones.
+/// The one listing a board asks for: every active job, and the
+/// [`RECENT`] latest to finish, in the API's order.
+pub fn board_query() -> JobListQuery {
+    JobListQuery {
+        states: Vec::new(),
+        finished_limit: Some(RECENT as u32),
+        newest_first: false,
+    }
+}
+
+/// The jobs a queue row needs in detail, from an older orchestrator whose
+/// listing has no summaries: every active job that left the queue, and
+/// the [`RECENT`] newest finished ones. None when summaries are present.
 pub fn detail_ids(jobs: &[Job]) -> Vec<JobId> {
+    let bare = |j: &&Job| j.summary.is_none();
     let mut finished: Vec<JobId> = jobs
         .iter()
+        .filter(bare)
         .filter(|j| group(j.state) == Group::Finished)
         .map(|j| j.id)
         .collect();
@@ -218,6 +266,7 @@ pub fn detail_ids(jobs: &[Job]) -> Vec<JobId> {
     finished.truncate(RECENT);
     let mut ids: Vec<JobId> = jobs
         .iter()
+        .filter(bare)
         .filter(|j| group(j.state) == Group::Running)
         .map(|j| j.id)
         .chain(finished)
@@ -226,9 +275,12 @@ pub fn detail_ids(jobs: &[Job]) -> Vec<JobId> {
     ids
 }
 
+/// Nodes and one filtered listing. Only an older orchestrator, whose
+/// listing carries no summaries, costs a `get` per active or recent row
+/// (finished ones read once, then cached).
 fn board(api: &dyn JobsApi, cache: &mut BTreeMap<JobId, JobDetail>) -> ApiResult<Board> {
     let nodes = api.nodes()?;
-    let jobs = api.list()?;
+    let jobs = api.list_filtered(&board_query())?;
     let mut details = BTreeMap::new();
     for id in detail_ids(&jobs) {
         let state = jobs.iter().find(|j| j.id == id).map(|j| j.state);
@@ -261,28 +313,48 @@ fn board(api: &dyn JobsApi, cache: &mut BTreeMap<JobId, JobDetail>) -> ApiResult
     })
 }
 
+fn chunk(api: &dyn JobsApi, job: JobId, attempt: u32, at: u64) -> ApiResult<LogChunk> {
+    let chunk = api.logs(
+        job,
+        &LogQuery {
+            attempt,
+            offset: at,
+            limit: MAX_CHUNK_BYTES,
+        },
+    )?;
+    if chunk.bytes.len() > MAX_CHUNK_BYTES as usize
+        || at.checked_add(chunk.bytes.len() as u64) != Some(chunk.next_offset)
+    {
+        return Err(ApiError::internal("invalid log chunk"));
+    }
+    Ok(chunk)
+}
+
+/// Read on from `offset`, at most [`LOG_READ`] bytes. A first read
+/// (`offset` 0) of a log the server says is longer than [`LOG_KEEP`]
+/// jumps to its last [`LOG_KEEP`] bytes; without a length it reads from
+/// the start.
 fn read_log(api: &dyn JobsApi, job: JobId, attempt: u32, offset: u64) -> ApiResult<LogRead> {
     let mut bytes = Vec::new();
     let mut at = offset;
+    let mut start = offset;
     let mut eof = false;
     while bytes.len() < LOG_READ {
-        let chunk = api.logs(
-            job,
-            &LogQuery {
-                attempt,
-                offset: at,
-                limit: MAX_CHUNK_BYTES,
-            },
-        )?;
-        if chunk.bytes.len() > MAX_CHUNK_BYTES as usize
-            || at.checked_add(chunk.bytes.len() as u64) != Some(chunk.next_offset)
+        let c = chunk(api, job, attempt, at)?;
+        if at == 0
+            && !c.eof
+            && let Some(total) = c.total
+            && total > LOG_KEEP as u64
         {
-            return Err(ApiError::internal("invalid log chunk"));
+            // Skip to the tail; this first chunk is dropped.
+            at = total - LOG_KEEP as u64;
+            start = at;
+            continue;
         }
-        at = chunk.next_offset;
-        let empty = chunk.bytes.is_empty();
-        bytes.extend(chunk.bytes);
-        if chunk.eof {
+        at = c.next_offset;
+        let empty = c.bytes.is_empty();
+        bytes.extend(c.bytes);
+        if c.eof {
             eof = true;
             break;
         }
@@ -294,6 +366,7 @@ fn read_log(api: &dyn JobsApi, job: JobId, attempt: u32, offset: u64) -> ApiResu
         job,
         attempt,
         offset,
+        start,
         bytes,
         next_offset: at,
         eof,
@@ -322,13 +395,14 @@ impl Queue {
         self.cancels.is_empty() && self.rest.is_empty()
     }
 
-    /// Cancellations first, then the detail and log (small, and what the
-    /// user is looking at), then the board.
+    /// Cancellations first, then a reopen (so what follows uses a newly
+    /// saved credential), the detail and log (small, and what the user is
+    /// looking at), then the board.
     pub fn pop(&mut self) -> Option<(u64, Request)> {
         if !self.cancels.is_empty() {
             return Some(self.cancels.remove(0));
         }
-        for slot in [Slot::Detail, Slot::Log, Slot::Board] {
+        for slot in [Slot::Open, Slot::Detail, Slot::Log, Slot::Board] {
             if let Some(r) = self.rest.remove(&slot) {
                 return Some(r);
             }
@@ -396,7 +470,8 @@ pub fn serve(
 
 // ------------------------------------------------------------ the queue
 
-/// One queue row: a job and its last attempt, when its detail was read.
+/// One queue row: a job and its last attempt (from its summary, or its
+/// detail from an older orchestrator).
 #[derive(Debug, Clone, Copy)]
 pub struct Row<'a> {
     pub job: &'a Job,
@@ -431,10 +506,13 @@ impl<'a> Lists<'a> {
     }
 }
 
-/// When a finished job finished: its last attempt's exit, else its last
-/// event.
-pub fn finished_at(job: &Job, detail: Option<&JobDetail>) -> Option<DateTime<Utc>> {
-    let d = detail?;
+/// When a finished job finished: as its summary says, else its last
+/// attempt's exit or its last event (an older orchestrator's detail).
+pub fn finished_at(board: &Board, job: &Job) -> Option<DateTime<Utc>> {
+    if let Some(s) = &job.summary {
+        return s.finished_at.or(Some(job.submitted_at));
+    }
+    let d = board.details.get(&job.id)?;
     d.attempts
         .last()
         .and_then(|a| a.exit.as_ref().map(|e| e.finished_at))
@@ -446,17 +524,16 @@ pub fn lists(board: &Board) -> Lists<'_> {
     let mut l = Lists::default();
     let mut finished = Vec::new();
     for job in &board.jobs {
-        let detail = board.details.get(&job.id);
         let row = Row {
             job,
-            attempt: detail.and_then(|d| d.attempts.last()),
+            attempt: board.last_attempt(job),
         };
         match group(job.state) {
             Group::Running => l.running.push(row),
             Group::Queued => l.queued.push(row),
             Group::Finished => {
-                if detail.is_some() {
-                    finished.push((finished_at(job, detail), row));
+                if board.knows(job) {
+                    finished.push((finished_at(board, job), row));
                 }
             }
         }
@@ -481,12 +558,18 @@ pub enum Condition {
     Ready,
     /// Paused by its owner: running jobs continue, nothing new is placed.
     Draining,
+    /// A forced loss waits for the worker to confirm its fence; nothing is
+    /// placed until it does.
+    FencePending,
     /// Placement blocked, for the API's reason.
     Blocked(PendingReason),
 }
 
 impl Condition {
     pub fn of(n: &JobNode) -> Condition {
+        if n.fence_pending {
+            return Condition::FencePending;
+        }
         match (n.blocked, n.draining) {
             (Some(r), _) => Condition::Blocked(r),
             (None, true) => Condition::Draining,
@@ -498,6 +581,7 @@ impl Condition {
         match self {
             Condition::Ready => "ready",
             Condition::Draining => "draining",
+            Condition::FencePending => "fence pending",
             Condition::Blocked(r) => reason(r),
         }
     }
@@ -506,7 +590,7 @@ impl Condition {
         match self {
             Condition::Ready => Tone::Normal,
             Condition::Draining => Tone::Faint,
-            Condition::Blocked(_) => Tone::Warn,
+            Condition::FencePending | Condition::Blocked(_) => Tone::Warn,
         }
     }
 }
@@ -520,16 +604,38 @@ pub struct Reserved {
     pub jobs: usize,
 }
 
+/// What a node offers the scheduler, as its last inventory reported:
+/// CPUs, memory, and the GPUs in its pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub cpus: u32,
+    pub memory: u64,
+    pub gpus: usize,
+}
+
+impl Capacity {
+    pub fn of(c: &NodeCapacity) -> Capacity {
+        Capacity {
+            cpus: c.cpus,
+            memory: c.memory,
+            gpus: c.gpus.iter().filter(|g| g.in_pool).count(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRow {
     pub name: String,
     pub condition: Condition,
     pub last_contact: Option<DateTime<Utc>>,
     pub reserved: Reserved,
+    /// None from an older orchestrator, or before the node reported.
+    pub capacity: Option<Capacity>,
 }
 
-/// One row per enrolled node (in the API's order), with what its active
-/// attempts reserve. The API does not report capacity yet.
+/// One row per enrolled node (in the API's order): what it reserves, as
+/// the orchestrator reports it or else summed from its active attempts,
+/// and its capacity when reported.
 pub fn nodes(board: &Board) -> Vec<NodeRow> {
     board
         .nodes
@@ -541,7 +647,7 @@ pub fn nodes(board: &Board) -> Vec<NodeRow> {
                 .iter()
                 .filter(|j| group(j.state) == Group::Running)
             {
-                let Some(a) = board.details.get(&j.id).and_then(|d| d.attempts.last()) else {
+                let Some(a) = board.last_attempt(j) else {
                     continue;
                 };
                 if a.node == n.name && a.worker_id == n.worker_id {
@@ -551,14 +657,29 @@ pub fn nodes(board: &Board) -> Vec<NodeRow> {
                     r.jobs += 1;
                 }
             }
+            if let Some(res) = &n.reserved {
+                r.cpus = res.cpus;
+                r.memory = res.memory;
+                r.gpus = res.devices.len();
+            }
             NodeRow {
                 name: clean(&n.name),
                 condition: Condition::of(n),
                 last_contact: n.last_contact,
                 reserved: r,
+                capacity: n.capacity.as_ref().map(Capacity::of),
             }
         })
         .collect()
+}
+
+/// A share of a node's capacity in percent (0 when it has none).
+pub fn pct(used: u64, of: u64) -> f64 {
+    if of == 0 {
+        0.0
+    } else {
+        used as f64 * 100.0 / of as f64
+    }
 }
 
 // -------------------------------------------------------------- wording
@@ -716,6 +837,24 @@ pub fn reserved_parts(r: &Reserved) -> (String, String, String) {
     (r.cpus.to_string(), memory, r.gpus.to_string())
 }
 
+/// Reserved against capacity as table figures: `6/16`, `16/64 GiB`
+/// (one unit when both share it), `1/2`.
+pub fn reserved_of(r: &Reserved, c: &Capacity) -> (String, String, String) {
+    let memory = match (
+        size(r.memory).split_once(' '),
+        size(c.memory).split_once(' '),
+    ) {
+        _ if r.memory == 0 => format!("0/{}", size(c.memory)),
+        (Some((a, ua)), Some((b, ub))) if ua == ub => format!("{a}/{b} {ub}"),
+        _ => format!("{}/{}", size(r.memory), size(c.memory)),
+    };
+    (
+        format!("{}/{}", r.cpus, c.cpus),
+        memory,
+        format!("{}/{}", r.gpus, c.gpus),
+    )
+}
+
 /// A duration to the second: `42s`, `3m 12s`, `2h 05m`, `3d 4h`.
 pub fn duration(d: Duration) -> String {
     let s = d.num_seconds().max(0);
@@ -850,10 +989,30 @@ impl LogTail {
     /// Apply a read; false (and nothing changes) unless it continues
     /// this tail from its offset.
     pub fn apply(&mut self, r: &LogRead) -> bool {
-        if self.job != Some(r.job) || self.attempt != r.attempt || self.offset != r.offset {
+        if self.job != Some(r.job)
+            || self.attempt != r.attempt
+            || self.offset != r.offset
+            || r.start < r.offset
+        {
             return false;
         }
-        self.carry.extend_from_slice(&r.bytes);
+        let mut bytes = &r.bytes[..];
+        if r.start > r.offset {
+            // Opened near the end of a long log: what came before is not
+            // shown, and the text starts on a whole line (or at least a
+            // whole character).
+            self.text.clear();
+            self.carry.clear();
+            self.trimmed = true;
+            bytes = match bytes.iter().position(|&b| b == b'\n') {
+                Some(nl) if nl < 4096 => &bytes[nl + 1..],
+                _ => {
+                    let lead = bytes.iter().take_while(|&&b| b & 0xc0 == 0x80).count();
+                    &bytes[lead..]
+                }
+            };
+        }
+        self.carry.extend_from_slice(bytes);
         escape_into(&mut self.text, &mut self.carry, false);
         self.offset = r.next_offset;
         self.eof = r.eof;
@@ -934,21 +1093,37 @@ mod tests {
             .collect();
         assert_eq!(ids(&l.queued), api_order);
         // Finished: the latest to finish first.
-        let ends: Vec<_> = l
-            .finished
-            .iter()
-            .map(|r| finished_at(r.job, b.details.get(&r.job.id)))
-            .collect();
+        let ends: Vec<_> = l.finished.iter().map(|r| finished_at(&b, r.job)).collect();
         assert!(ends.windows(2).all(|w| w[0] >= w[1]), "{ends:?}");
         assert_eq!(counts(&b).0, l.running.len());
     }
 
     #[test]
-    fn only_recent_finished_jobs_are_fetched_and_finished_details_are_cached() {
+    fn a_board_is_one_listing_with_summaries_and_no_gets() {
         let s = SampleJobs::new(Utc::now());
         s.add_finished(RECENT + 5);
         let mut link = opened(&s);
         let b = board_of(&mut link);
+        assert_eq!((s.lists(), s.gets()), (1, 0), "nodes and one listing");
+        assert!(b.details.is_empty());
+        let finished = b.jobs.iter().filter(|j| j.state.finished()).count();
+        assert_eq!(finished, RECENT, "the listing is limited");
+        let l = lists(&b);
+        assert_eq!(l.finished.len(), RECENT);
+        // Rows still show node, time and result, from the summaries.
+        assert!(l.running.iter().all(|r| r.attempt.is_some()));
+        assert!(l.finished.iter().any(|r| result_text(r).is_some()));
+        board_of(&mut link);
+        assert_eq!((s.lists(), s.gets()), (2, 0));
+    }
+
+    #[test]
+    fn an_older_orchestrator_costs_a_bounded_get_per_row_with_finished_ones_cached() {
+        let s = SampleJobs::new(Utc::now()).legacy();
+        s.add_finished(RECENT + 5);
+        let mut link = opened(&s);
+        let b = board_of(&mut link);
+        assert!(b.jobs.iter().all(|j| j.summary.is_none()));
         let finished = b
             .details
             .values()
@@ -959,18 +1134,151 @@ mod tests {
             b.details.values().all(|d| d.job.state != JobState::Queued),
             "queued jobs need no detail"
         );
-        let gets = s.gets();
-        board_of(&mut link);
         let running = b
             .jobs
             .iter()
             .filter(|j| group(j.state) == Group::Running)
             .count();
+        assert_eq!(s.gets(), running + RECENT);
+        let l = lists(&b);
+        assert_eq!(l.finished.len(), RECENT);
+        assert!(l.running.iter().all(|r| r.attempt.is_some()));
+        let gets = s.gets();
+        board_of(&mut link);
         assert_eq!(
             s.gets() - gets,
             running,
             "finished details come from the cache"
         );
+        // Without reported capacity, nodes sum their active attempts.
+        let n = nodes(&b);
+        assert!(n.iter().all(|n| n.capacity.is_none()));
+        let desk = n.iter().find(|n| n.name == "desk").unwrap();
+        assert_eq!((desk.reserved.cpus, desk.reserved.jobs), (6, 1));
+    }
+
+    #[test]
+    fn nodes_show_reserved_against_capacity_and_a_pending_fence() {
+        let s = SampleJobs::new(Utc::now());
+        let b = board_of(&mut opened(&s));
+        let n = nodes(&b);
+        let desk = n.iter().find(|n| n.name == "desk").unwrap();
+        let cap = desk.capacity.expect("reported");
+        assert_eq!((cap.cpus, cap.memory, cap.gpus), (16, 64 << 30, 1));
+        assert_eq!(
+            reserved_of(&desk.reserved, &cap),
+            ("6/16".into(), "16/64 GiB".into(), "0/1".into())
+        );
+        assert_eq!(pct(6, 16), 37.5);
+        assert_eq!(pct(1, 0), 0.0);
+        let gpu = n.iter().find(|n| n.name == "gpu-box").unwrap();
+        assert!(gpu.capacity.is_none(), "an older worker reports none");
+        let spare = n.iter().find(|n| n.name == "spare").unwrap();
+        assert_eq!(spare.condition, Condition::FencePending);
+        assert_eq!(spare.condition.text(), "fence pending");
+        assert_eq!(spare.condition.tone(), Tone::Warn);
+        let c = Capacity {
+            cpus: 4,
+            memory: 16 << 30,
+            gpus: 0,
+        };
+        let r = Reserved {
+            memory: 512 << 20,
+            ..Default::default()
+        };
+        assert_eq!(reserved_of(&r, &c).1, "512 MiB/16 GiB");
+        assert_eq!(reserved_of(&Reserved::default(), &c).1, "0/16 GiB");
+    }
+
+    #[test]
+    fn a_long_log_opens_at_its_tail_unless_its_length_is_unknown() {
+        let line = |i: usize| format!("line {i:06} {}\n", "x".repeat(88));
+        let log: String = (0..10_000).map(line).collect();
+        let total = log.len();
+        assert!(total > 3 * LOG_KEEP);
+        for legacy in [false, true] {
+            let s = SampleJobs::new(Utc::now());
+            let s = if legacy { s.legacy() } else { s };
+            let job = s.running_job();
+            s.set_log(job, log.clone().into_bytes());
+            let mut link = opened(&s);
+            let r = match link.run(&Request::Log {
+                job,
+                attempt: 1,
+                offset: 0,
+            }) {
+                Ok(Payload::Log(r)) => r,
+                other => panic!("{other:?}"),
+            };
+            let mut tail = LogTail::new(job, 1);
+            assert!(tail.apply(&r));
+            if legacy {
+                // From the start, LOG_READ at a time.
+                assert_eq!((r.start, r.next_offset), (0, LOG_READ as u64));
+                assert!(!r.eof && tail.text.starts_with("line 000000"));
+            } else {
+                assert_eq!(r.start, (total - LOG_KEEP) as u64);
+                assert!(r.eof && r.next_offset == total as u64);
+                // One dropped first chunk, then the tail.
+                assert_eq!(s.log_bytes(), MAX_CHUNK_BYTES as usize + LOG_KEEP);
+                assert!(tail.trimmed && tail.text.starts_with("line "));
+                assert!(tail.text.ends_with(&line(9_999)));
+                // Following continues from the end.
+                s.append_log(job, b"more\n");
+                let next = match link.run(&Request::Log {
+                    job,
+                    attempt: 1,
+                    offset: tail.offset,
+                }) {
+                    Ok(Payload::Log(r)) => r,
+                    other => panic!("{other:?}"),
+                };
+                assert!(tail.apply(&next));
+                assert_eq!(tail.last_lines(1), vec!["more"]);
+            }
+        }
+        // A short log is read from its start either way.
+        let s = SampleJobs::new(Utc::now());
+        let job = s.running_job();
+        match opened(&s).run(&Request::Log {
+            job,
+            attempt: 1,
+            offset: 0,
+        }) {
+            Ok(Payload::Log(r)) => assert!(r.start == 0 && r.eof),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_drops_the_client_and_reports_a_missing_credential() {
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sv, op) = (saved.clone(), opens.clone());
+        let s = SampleJobs::new(Utc::now());
+        let mut link = Link::new(Box::new(move || {
+            op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if sv.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Box::new(s.clone()) as Box<dyn JobsApi>)
+            } else {
+                Err(Problem::NoCredential {
+                    url: "http://q:7878".into(),
+                })
+            }
+        }));
+        assert!(matches!(
+            link.run(&Request::Open),
+            Err(Problem::NoCredential { .. })
+        ));
+        saved.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(link.run(&Request::Open), Ok(Payload::Opened));
+        assert!(link.run(&Request::Board).is_ok());
+        assert_eq!(link.run(&Request::Open), Ok(Payload::Opened));
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let mut q = Queue::default();
+        q.push(1, Request::Board);
+        q.push(2, Request::Open);
+        assert_eq!(q.pop().map(|(g, _)| g), Some(2), "reopen before the board");
     }
 
     #[test]
@@ -985,6 +1293,7 @@ mod tests {
         let desk = n.iter().find(|n| n.name == "desk").unwrap();
         assert_eq!(desk.condition, Condition::Ready);
         assert!(desk.reserved.jobs >= 1 && desk.reserved.cpus >= 1);
+        assert_eq!(desk.reserved.cpus, 6, "as the orchestrator reports");
         assert!(n.iter().any(|n| n.condition == Condition::Draining));
         assert!(
             n.iter()
@@ -1005,6 +1314,7 @@ mod tests {
             job: id,
             attempt: 1,
             offset,
+            start: offset,
             bytes: part.to_vec(),
             next_offset: offset + part.len() as u64,
             eof: false,
@@ -1076,6 +1386,7 @@ mod tests {
                 job: id,
                 attempt: 1,
                 offset,
+                start: offset,
                 bytes: line.as_bytes().to_vec(),
                 next_offset: offset + 100,
                 eof: false,

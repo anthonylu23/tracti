@@ -103,24 +103,47 @@ The Jobs view is a client of an orchestrator, on every platform, through
 depend on `tracti-jobs`, never opens `jobs.db` and never starts an agent.
 The orchestrator is `--jobs URL`, else `jobs_orchestrator` in
 `desktop.toml` (Settings › Jobs), else `[client] orchestrator` in
-`jobs.toml` for interactive runs. The usage flag `--remote` is independent.
+`jobs.toml` for interactive runs (`Jobs::source` says which; saving the
+jobs.toml address unchanged keeps the setting empty). The usage flag
+`--remote` is independent. Settings offers no machine choices: peers are
+SSH destinations, and nothing the app has records where a machine's
+`tracti serve` listens; it never probes for one.
 
 `backend::jobs_opener` uses `tracti_client::jobs_config` for the shared
 path, settings, exact endpoint exceptions and remote open. A missing
 credential returns `NotFound` at open, mapped to `Problem::NoCredential`
-so the view can show the command that saves one. The app never enters,
-shows or stores the token.
+so the view can point to Settings and show the command that saves one.
+
+Settings › Jobs › Credential is a secure Rune `TextEdit`
+(`jobs::CredentialField`: masked, no undo, copy or IME, wiped on clear
+and drop). Save hands the text to `backend::save_credential`, which calls
+`jobs_config::save_remote` (validation, a 0600 file in a 0700 directory,
+an atomic rename) and nothing else; the field is cleared whatever
+happens, and when Settings closes. Library errors are shown escaped. The
+app never reads a credential back: whether one is saved comes from
+opening the client (`Request::Open` on the jobs worker, sent on entering
+Settings and after a save, which also makes the next board use the new
+credential) and from each board's outcome (`jobs::Credential`).
 
 Requests go to a second worker thread (`tracti-jobs`,
 `tracti_view::jobs::serve`), separate from the usage worker, so a slow or
 failing orchestrator never delays a usage view. It builds the client on
 its thread when first asked, and again after a refused credential. Slots
-are `Board`, `Detail`, `Log` and `Cancel`; replies carry a generation and
-stale ones are dropped. A board is the nodes, the list, and details for
-active non-queued jobs plus the 20 newest finished ones (finished details
-are cached). The board reloads every 5 s while the view is shown; the open
-job's log is read every 2 s while it runs, even on another view, from the
-last offset, and kept to 256 KiB. Job output is untrusted:
+are `Board`, `Detail`, `Log`, `Cancel` and `Open`; replies carry a
+generation and stale ones are dropped. A board is two requests: the nodes
+and one `list_filtered` (`board_query`: every active job and the 20
+latest finished), whose summaries give each row its last attempt and
+finish time. From an older orchestrator without summaries (it ignores the
+query; the client filters) the board falls back to a `get` for each
+active non-queued job and each listed finished one, caching finished
+details. Nodes show reserved against capacity when `JobNode` reports
+both, else reserved figures summed from the active attempts; a fence
+pending is its own condition. The board reloads every 5 s while the view
+is shown. The open job's log is read every 2 s while it runs, even on
+another view, from the last offset, and kept to 256 KiB. Its first read
+uses `LogChunk.total` to start at the last 256 KiB of a longer log
+(`LogRead.start`; the tail then begins on a whole line); without a total
+it reads from the start. Job output is untrusted:
 `tracti_view::jobs::LogTail` (logs) and `clean` (every other remote
 string) escape control characters except newline and tab, every format
 character (Unicode category Cf: bidi controls, zero-width characters,
@@ -150,10 +173,15 @@ synthetic logs (`src/tests.rs`).
 The `compute` scene shows the resource cards and `machines` shows sync status,
 usage and accounts. The jobs scenes run over a synthetic `JobsApi`
 (`tracti_view::jobs::sample`), never an orchestrator: `jobs`, `jobs-detail`
-(a running job and its log, with a hostile line), `jobs-cancel` (the
-confirmation), `jobs-empty`, `jobs-error` (an orchestrator that stopped
-answering), `jobs-unconfigured` and `jobs-credential`. Snapshot them with
-`TRACTI_JOBS_CONFIG` pointing into a temporary directory. The `update` scene shows a synthetic newer release in the sidebar.
+(a running job and its long log, opened at its tail, ending in a hostile
+line), `jobs-cancel` (the confirmation), `jobs-empty`, `jobs-error` (an
+orchestrator that stopped answering), `jobs-unconfigured`,
+`jobs-credential`, `jobs-legacy` (an older orchestrator: no summaries,
+capacity or log length) and `settings-jobs` (the orchestrator from
+jobs.toml, no credential saved; take it at `--size 1240x1500` to see the
+group). Snapshot them with `--db` on a throwaway file and
+`TRACTI_CONFIG`, `TRACTI_JOBS_CONFIG` and `TRACTI_JOBS_STATE` pointing
+into a temporary directory. The `update` scene shows a synthetic newer release in the sidebar.
 Interactive runs poll the [shared release checker](architecture.md#versions-and-releases)
 on the regular UI tick. Settings persists `auto_update` in `desktop.toml`.
 The desktop download worker stages the selected packages. The UI commits

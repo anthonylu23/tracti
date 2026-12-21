@@ -206,6 +206,35 @@ fn open_jobs(_: &str) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_vie
     ))
 }
 
+/// Settings › Jobs › Credential: store `token` for the orchestrator `url`
+/// with the shared library's save, and nothing else. The app keeps no
+/// copy: the caller clears its field whatever happens. Errors are the
+/// library's, escaped, and never contain the token.
+pub fn save_credential(url: &str, token: &str) -> Result<(), tracti_view::jobs::Problem> {
+    save_credential_at(&jobs_path()?, url, token)
+}
+
+#[cfg(unix)]
+pub(crate) fn save_credential_at(
+    config: &std::path::Path,
+    url: &str,
+    token: &str,
+) -> Result<(), tracti_view::jobs::Problem> {
+    tracti_client::jobs_config::save_remote(config, url, token.trim().as_bytes())
+        .map_err(|e| tracti_view::jobs::Problem::failed(&e))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn save_credential_at(
+    _: &std::path::Path,
+    _: &str,
+    _: &str,
+) -> Result<(), tracti_view::jobs::Problem> {
+    Err(tracti_view::jobs::Problem::Failed(
+        "the jobs client needs macOS or Linux".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +287,50 @@ mod tests {
             open_jobs_at("http://q:7878/path", &config),
             Err(Problem::Failed(_))
         ));
+    }
+
+    #[test]
+    fn a_saved_credential_is_private_and_opens_the_client() {
+        use std::os::unix::fs::PermissionsExt;
+        use tracti_view::jobs::Problem;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("sub").join("jobs.toml");
+        let url = "http://127.0.0.1:7878";
+        let token = "0123456789abcdef".repeat(4);
+        // Refused by the library's validation: nothing written, and the
+        // error (escaped) does not repeat what was typed.
+        for bad in ["short", "\u{202e}secret", &token.to_uppercase()] {
+            match save_credential_at(&config, url, bad) {
+                Err(Problem::Failed(m)) => {
+                    assert!(!m.contains(bad) && !m.contains('\u{202e}'), "{m}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!dir.path().join("sub").exists());
+        match save_credential_at(&config, "http://q:7878/\u{1b}path", &token) {
+            Err(Problem::Failed(m)) => assert!(!m.contains('\u{1b}'), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // Pasted with surrounding blanks.
+        save_credential_at(&config, url, &format!("  {token}\n")).unwrap();
+        let path = tracti_client::JobsClient::token_path(url, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "{dir_mode:o}");
+        assert!(
+            open_jobs_at(url, &config).is_ok(),
+            "the client opens with it"
+        );
+        // Only the credential file was written beside the config.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![path.file_name().unwrap().to_owned()]);
     }
 }

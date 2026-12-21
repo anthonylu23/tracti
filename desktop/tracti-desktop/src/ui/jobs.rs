@@ -84,16 +84,33 @@ fn not_configured(p: Paint) -> El {
         )
 }
 
-/// The one command that saves the credential, run on the orchestrator.
+/// Where to save the credential: Settings › Jobs, or the one command
+/// that saves it, run on the orchestrator.
 fn no_credential(p: Paint, url: &str) -> El {
     col()
         .key("jobs-credential")
         .gap(8.0)
         .child(section(p, "No credential for this orchestrator", None))
-        .child(note(
-            p,
-            "On the orchestrator machine, run (for another machine, see docs/jobs.md, Client):",
-        ))
+        .child(
+            row()
+                .gap(12.0)
+                .items_center()
+                .child(note(p, "Paste its token in Settings › Jobs › Credential."))
+                .child(button(
+                    p,
+                    "jobs-credential-settings",
+                    "Open Settings",
+                    |s| s.set_view(View::Settings),
+                )),
+        )
+        .child(
+            note(
+                p,
+                "Or, on the orchestrator machine, run (for another machine, see \
+                 docs/jobs.md, Client):",
+            )
+            .mt(8.0),
+        )
         .child(
             row()
                 .key("jobs-credential-command")
@@ -168,6 +185,31 @@ fn error_line(p: Paint, message: &str, since: Option<DateTime<Utc>>) -> El {
         .child(text(t).font(theme::BODY).color(p.danger).wrap().min_w(0.0))
 }
 
+/// One resource of a node: reserved against capacity as a meter and its
+/// figure (`6/16`), or the plain reserved figure when the node reports no
+/// capacity. The figures line up either way.
+fn resource(
+    p: Paint,
+    (w, fig_w): (f32, f32),
+    figure: String,
+    share: Option<f64>,
+    fill: Color,
+    zero: bool,
+) -> El {
+    let figure = text(figure)
+        .font(theme::NUM)
+        .color(if zero { p.faint } else { p.text })
+        .align(rune::Align::End)
+        .w(fig_w)
+        .nowrap();
+    let cell = row().w(w).gap(8.0).items_center();
+    match share {
+        Some(pct) => cell.child(widgets::meter(p, pct, fill)).child(figure),
+        None if fig_w < w => cell.child(el().grow(1.0)).child(figure),
+        None => cell.child(figure),
+    }
+}
+
 fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
     let rows = jv::nodes(b);
     let mut out = col()
@@ -179,18 +221,27 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
     }
     // GPUs and the job count give way first when narrow.
     let wide = width >= 760.0;
-    let (w_cond, w_seen) = if wide { (150.0, 110.0) } else { (110.0, 96.0) };
+    let (w_cond, w_seen) = if wide { (130.0, 100.0) } else { (110.0, 90.0) };
+    // A meter beside each figure when any node reports capacity.
+    let metered = rows.iter().any(|n| n.capacity.is_some());
+    // Column and figure widths: the figures share a width so the meters
+    // beside them line up.
+    let (w_cpu, w_mem, w_gpu) = match (metered, wide) {
+        (true, true) => ((128.0, 48.0), (168.0, 80.0), (112.0, 36.0)),
+        (true, false) => ((112.0, 48.0), (150.0, 80.0), (0.0, 0.0)),
+        (false, _) => ((56.0, 56.0), (76.0, 76.0), (56.0, 56.0)),
+    };
     let mut hdr = vec![
         el().w(8.0),
         head("Node", 0.0, p, false).min_w(widgets::NAME_MIN_W),
         head("Condition", w_cond, p, false),
         head("Last contact", w_seen, p, false),
-        head("CPUs", 56.0, p, true),
-        head("Memory", 76.0, p, true),
+        head("CPUs", w_cpu.0, p, true),
+        head("Memory", w_mem.0, p, true),
     ];
     if wide {
-        hdr.push(head("GPUs", 56.0, p, true));
-        hdr.push(head("Jobs", 48.0, p, true));
+        hdr.push(head("GPUs", w_gpu.0, p, true));
+        hdr.push(head("Jobs", 44.0, p, true));
     }
     out = out.child(header_row(hdr));
     for (i, n) in rows.iter().enumerate() {
@@ -199,9 +250,27 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
             Condition::Draining => p.faint,
             _ => color,
         };
-        let (cpus, memory, gpus) = jv::reserved_parts(&n.reserved);
-        let quiet = |v: &str, zero: bool, w: f32| {
-            num(v.to_string(), w, if zero { p.faint } else { p.text })
+        let r = &n.reserved;
+        // The accent while the node takes work; quiet while it does not.
+        let fill = if n.condition == Condition::Ready {
+            p.accent
+        } else {
+            p.faint
+        };
+        let (cpus, memory, gpus, shares) = match &n.capacity {
+            Some(c) => {
+                let (a, m, g) = jv::reserved_of(r, c);
+                let shares = (
+                    Some(jv::pct(r.cpus as u64, c.cpus as u64)),
+                    Some(jv::pct(r.memory, c.memory)),
+                    Some(jv::pct(r.gpus as u64, c.gpus as u64)),
+                );
+                (a, m, g, shares)
+            }
+            None => {
+                let (a, m, g) = jv::reserved_parts(r);
+                (a, m, g, (None, None, None))
+            }
         };
         let mut cells = vec![
             widgets::dot(dot),
@@ -222,15 +291,21 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
                 .color(p.muted)
                 .w(w_seen)
                 .truncate(),
-            quiet(&cpus, n.reserved.cpus == 0, 56.0),
-            quiet(&memory, n.reserved.memory == 0, 76.0),
+            resource(p, w_cpu, cpus, shares.0, fill, r.cpus == 0),
+            resource(p, w_mem, memory, shares.1, fill, r.memory == 0),
         ];
         if wide {
-            cells.push(quiet(&gpus, n.reserved.gpus == 0, 56.0));
-            cells.push(quiet(
-                &n.reserved.jobs.to_string(),
-                n.reserved.jobs == 0,
-                48.0,
+            // No meter for a node with no GPUs in its pool: nothing to fill.
+            let gpu_share = shares.2.filter(|_| n.capacity.is_some_and(|c| c.gpus > 0));
+            let gpu_figure = match (&n.capacity, gpu_share) {
+                (Some(_), None) => "–".to_string(),
+                _ => gpus,
+            };
+            cells.push(resource(p, w_gpu, gpu_figure, gpu_share, fill, r.gpus == 0));
+            cells.push(num(
+                r.jobs.to_string(),
+                44.0,
+                if r.jobs == 0 { p.faint } else { p.text },
             ));
         }
         out = out.child(widgets::table_row(
