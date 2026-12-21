@@ -597,6 +597,121 @@ fn serve_exits_on_sigterm_with_an_enrolled_node_before_token_creation() {
     serve_case("no-token-body");
 }
 
+// No readiness request. A status read can wait on the engine until the
+// initial scan has finished, missing shutdown during startup entirely.
+fn plain_serve(f: &Fixture, delay_ms: u64, hold_scan: Option<fs::File>) {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::time::Instant;
+
+    let mut child = f
+        .env(Command::new(CLI))
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--no-scan",
+            "--no-pull",
+            "--no-poll",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(delay_ms));
+    kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    if let Some(gate) = hold_scan {
+        // The old jobs deadline abandoned the scan at two seconds and
+        // runtime shutdown then gave up on its blocking thread at four.
+        std::thread::sleep(Duration::from_millis(4500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "abandoned startup scan"
+        );
+        drop(gate);
+    }
+    // Allow the release's two-second runtime wait and scheduling slack.
+    // Spending a second two-second budget on an idle listener must fail.
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_millis(3200) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("idle shutdown exceeded 3.2 s after SIGTERM at {delay_ms} ms");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && log.contains("shutting down"),
+        "{log}"
+    );
+}
+
+fn plain_starts(case: &str) {
+    for delay_ms in [300, 3000] {
+        let f = Fixture::new(false);
+        symlink("/usr/bin/false", f.path("tailscale")).unwrap();
+        fs::remove_file(f.path("usage.db")).unwrap();
+        fs::create_dir_all(f.path(".claude/projects/fixture")).unwrap();
+        f.write(".claude/projects/fixture/test.jsonl", "{}\n");
+        match case {
+            "missing" => fs::remove_file(f.path("jobs.toml")).unwrap(),
+            "disabled" => f.write("jobs.toml", "[orchestrator]\nenabled = false\n"),
+            "invalid" => f.write("jobs.toml", "not toml ["),
+            "enabled" => {}
+            "local" => f.enroll(),
+            _ => unreachable!(),
+        }
+        assert!(!f.path("usage.db").exists());
+        plain_serve(&f, delay_ms, None);
+        assert!(f.path("usage.db").exists());
+        assert_eq!(
+            f.path("state/orchestrator/jobs.db").exists(),
+            matches!(case, "enabled" | "local")
+        );
+        plain_serve(&f, delay_ms, None);
+    }
+}
+
+#[test]
+fn plain_shutdown_without_jobs_file() {
+    plain_starts("missing");
+}
+#[test]
+fn plain_shutdown_disabled() {
+    plain_starts("disabled");
+}
+#[test]
+fn plain_shutdown_invalid() {
+    plain_starts("invalid");
+}
+#[test]
+fn plain_shutdown_enabled() {
+    plain_starts("enabled");
+}
+#[test]
+fn plain_shutdown_local() {
+    plain_starts("local");
+}
+
+#[test]
+fn plain_shutdown_joins_an_active_startup_scan_with_jobs() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Fixture::new(false);
+    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
+    fs::remove_file(f.path("usage.db")).unwrap();
+    // The server's first account discovery reads this synthetic profile
+    // under the engine lock. A pipe keeps it there without a test hook.
+    let path = f.path(".claude.json");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    plain_serve(&f, 300, Some(gate));
+}
+
 fn await_stall(f: &Fixture) -> u32 {
     loop {
         if let Ok(pid) = fs::read_to_string(f.path("stall"))

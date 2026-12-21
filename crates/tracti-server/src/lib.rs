@@ -204,26 +204,20 @@ pub fn serve_with_jobs<G>(
             result = &mut serving => Some(result),
         };
         state.shutdown();
-        let published = state.jobs_published();
         drop(background);
-        let finish = async {
-            let result = match served {
-                Some(result) => result,
-                None => serving.await,
-            };
-            let _ = scanner.await;
-            let _ = sampler.await;
-            if let Some(p) = pulls {
-                let _ = p.await;
-            }
-            result
+        // serve_on bounds the drain of published job listeners. Usage
+        // tasks can still be finishing the initial scan or waiting for
+        // its engine lock. Always join them before stopping the runtime.
+        let result = match served {
+            Some(result) => result,
+            None => serving.await,
         };
-        if published {
-            // Closing the owned runtime drops connections still in flight.
-            tokio::time::timeout(DRAIN, finish).await.unwrap_or(Ok(()))
-        } else {
-            finish.await
+        let _ = scanner.await;
+        let _ = sampler.await;
+        if let Some(p) = pulls {
+            let _ = p.await;
         }
+        result
     });
     // The file watcher may be mid-wait on a blocking thread; don't wait for it.
     rt.shutdown_timeout(Duration::from_secs(2));

@@ -44,17 +44,21 @@ At server shutdown the HTTP runtime signals the jobs companion while
 connections drain. It waits at most two seconds for the companion,
 including startup. Shutdown also interrupts the wait for listener
 handoff. Without published job routes, drain all accepted usage requests
-and join scan, sample and pull tasks without a deadline, as in usage-only
-service. The existing runtime shutdown timeout remains two seconds.
-Once jobs are published, the original usage listener and the published
-listener share one two-second drain budget. Missing credentials deny requests on an
-already published listener. They do not prevent publication. After the
-companion stops with routes published, allow at most two seconds in total for listener and
-background task joins, then two seconds for runtime shutdown. This
-bounds the CLI shutdown waits at six seconds plus scheduling overhead,
-even with an idle socket or an unfinished request. Dropping the owned
-runtime closes remaining connections. An accepted operation may already
-have committed. A queued stop message wakes the companion even if
+without a deadline. Once jobs are published, the original usage listener
+and the published listener share one two-second drain budget. Missing
+credentials deny requests on an already published listener. They do not
+prevent publication. An accepted operation may already have committed.
+
+In either case join the usage scanner, sampler and any pull task before
+the existing two-second runtime shutdown. The jobs deadline applies only
+to connection draining. The server always runs an initial incremental
+scan, even with the CLI's `--no-scan` flag. The scan can hold the engine
+lock while the sampler waits for it. A fresh usage database and a large
+log history can make that work much slower than a subsequent start,
+especially on a debug build. Allow for that work separately from the
+jobs shutdown waits. Dropping the runtime closes remaining connections.
+
+A queued stop message wakes the companion even if
 it has yet to start waiting. The companion, scheduler and jobs HTTP
 handle share one `JobShutdown`. CLI hosts wake the scheduler and
 allow up to one second for its thread to finish. A detached scheduler
