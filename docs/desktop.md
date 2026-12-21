@@ -96,12 +96,27 @@ offline tailnet nodes are listed only when that switch is on. With
 `--remote` the group says which machine manages them instead. When there
 are no peers yet, the Machines view offers **Find machines** too.
 
-The **Jobs** group has one field, **Orchestrator**: the address of the
-`tracti serve` that runs your [job queue](jobs.md#more-than-one-machine),
-such as `http://antpc:7878` (or `http://127.0.0.1:7878` on that machine).
-**Save** stores it and the Jobs view uses it at once. An empty field
-uses `[client] orchestrator` from [jobs.toml](jobs.md#client), if set.
-`--jobs URL` overrides it for one run.
+The **Jobs** group chooses the orchestrator and saves its credential.
+
+- **Orchestrator**: the address of the `tracti serve` that runs your
+  [job queue](jobs.md#more-than-one-machine), such as
+  `http://antpc:7878` (or `http://127.0.0.1:7878` on that machine). The
+  field shows the one in use and the line under it says where it comes
+  from: saved in the app, or `[client] orchestrator` in
+  [jobs.toml](jobs.md#client), which the CLI uses too. **Save** stores an
+  address in the app and the Jobs view uses it at once; saving the
+  jobs.toml address unchanged, or an empty field, keeps following
+  jobs.toml. `--jobs URL` overrides both for one run. Type the address:
+  the app does not offer your machines as choices, since it knows their
+  SSH destinations, not where their `tracti serve` listens.
+- **Credential**: whether a credential is saved on this machine for that
+  orchestrator. To save one, print it on the orchestrator with
+  `tracti jobs token`, paste it into the masked field and press **Save**.
+  It is stored as `tracti jobs remote add` stores it (a private file
+  beside jobs.toml), and the field is cleared at once, and whenever
+  Settings closes. The app never shows a saved credential and never keeps
+  it in `desktop.toml`. A refused paste shows why, and nothing is
+  written.
 
 The Data group shows where the data comes from (database or server), this
 machine, and the config file.
@@ -111,9 +126,10 @@ machine, and the config file.
 **Jobs** (⌘9) shows the [compute job queue](jobs.md) of the orchestrator
 selected by the flag, setting or shared configuration. The app never runs jobs or
 opens the jobs database, and needs the orchestrator's credential saved on
-this machine, as for `tracti jobs --remote`. Without one, the view shows
-the command that saves it; run it on the orchestrator machine itself (for
-another machine, see [Client](jobs.md#client)):
+this machine, as for `tracti jobs --remote`. Without one, the view points
+to Settings › Jobs › Credential and also shows the command that saves it;
+run that on the orchestrator machine itself (for another machine, see
+[Client](jobs.md#client)):
 
 ```sh
 tracti jobs token | tracti jobs remote add http://antpc:7878
@@ -122,9 +138,13 @@ tracti jobs token | tracti jobs remote add http://antpc:7878
 The view has a line with the orchestrator and the running and queued
 counts, then:
 
-- **Nodes**: each worker's condition (ready, draining, or why it is
-  blocked, such as unreachable), its last contact, and the CPUs, memory,
-  GPUs and jobs reserved on it now.
+- **Nodes**: each worker's condition (ready, draining, fence pending
+  while a forced loss waits for the worker to confirm its fence, or why it
+  is blocked, such as unreachable), its last contact, and the CPUs,
+  memory and GPUs reserved on it, each as a meter against what the node
+  offers (`6/16`, `16/64 GiB`), then its job count. A node that reports
+  no capacity (an older worker or orchestrator) shows the reserved
+  figures alone.
 - **Queue**: running jobs, then queued ones in the order the orchestrator
   will try them, then the 20 most recently finished. Each row shows the
   state, number, name, project, priority, node, requested resources, run
@@ -133,8 +153,9 @@ counts, then:
 - **Detail** (click a row; beside the queue when the window is wide):
   state, image and resources, project and tags, output collection, the
   log, attempts (node, times, exit code and out-of-memory evidence) and
-  events. The log follows a running job every 2 seconds, keeping the last
-  256 KiB. Control characters and invisible format characters in job
+  events. A long log opens at its end (its last 256 KiB, when the
+  orchestrator reports its length; an older one is read from the start),
+  then follows a running job every 2 seconds, keeping the last 256 KiB. Control characters and invisible format characters in job
   output (text-direction overrides, zero-width characters, the byte order
   mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never
   interpreted. The same goes for names and errors from the orchestrator.
@@ -144,7 +165,9 @@ anything; it is the only thing the view changes. To submit, drain or
 resolve jobs, use [`tracti jobs`](jobs.md).
 
 The board refreshes on opening the view, every 5 seconds while it is
-shown, and with Refresh. When the orchestrator stops answering, the last
+shown, and with Refresh: one listing of the active jobs and the latest
+finished ones, plus the nodes. Only an older orchestrator, whose listing
+lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
 board stays, marked stale, under the error. Nothing is asked while
 another view is shown, except the log of an open running job.
 

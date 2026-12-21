@@ -322,15 +322,25 @@ fixed hour.
 **Jobs** (desktop only). A line with the orchestrator, `N running · M
 queued` and the age (warn `stale · as of …` with the error line in danger
 when a refresh failed). Nodes: dot (accent ready, faint draining, warn
-blocked), name, condition, last contact, then reserved CPUs, memory, GPUs
-and jobs as plain figures, faint at zero; GPUs and jobs drop below 760 pt.
+blocked or fence pending), name, condition (`fence pending` in warn while
+a forced loss waits for its fence), last contact, then CPUs, memory and
+GPUs reserved against capacity: a meter (accent while the node is ready,
+faint otherwise; never warn, a full node is not a fault) beside
+`6/16`-style figures of one width so the meters line up; a node with no
+reported capacity shows plain reserved figures in the same columns, faint
+at zero, and one without GPUs in its pool `–`. Then jobs. GPUs and jobs
+drop below 760 pt.
 Queue: group label rows (`Running · 2`), then state (accent running, danger
 failed or lost, warn uncertain or cancelling), number, name, and as width
 allows project, priority, node, requested resources, then time and result;
 a queued job's result is `waits: reason` in warn. The detail lists the
 job's fields, the cancel control (a confirmation card), the log (mono,
-pinned to the bottom, every control and format character escaped), attempts and the
-last eight events.
+pinned to the bottom, every control and format character escaped; `last
+256 KiB` in its aside when older output is not shown), attempts and the
+last eight events. Settings › Jobs has two rows: Orchestrator (the field
+shows the address in use; the line under it says where it comes from)
+and Credential (a masked field and Save; the line says only whether one
+is saved, warn when none is, and a refused save adds a danger line).
 
 **Machines.** At narrow widths the desktop's machines table drops the
 version column and the accounts table drops the account id, so names keep
