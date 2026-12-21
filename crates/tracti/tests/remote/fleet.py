@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -92,6 +93,8 @@ formats = '\u061c\u200e\u200f\u200b\u200d\ufeff\U000e007f'
 
 def environment(host):
     return dict(HOME=str(host), TRACTI_DB=str(host / 'usage.db'),
+                TRACTI_CONFIG=str(host/'config.toml'), XDG_CONFIG_HOME=str(host/'config'), XDG_DATA_HOME=str(host/'data'),
+                SHELL='/bin/false', ENV=str(root/'bad-env'), BASH_ENV=str(root/'bad-env'),
                 PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE='/usr/bin/false',
                 GIT_CEILING_DIRECTORIES=str(client), TMPDIR=str(root),
                 TRACTI_JOBS_STATE=str(host / 'state'), TRACTI_JOBS_CONFIG=str(host / 'jobs.toml'),
@@ -529,7 +532,15 @@ def stalls():
     for r in readers:
         r.start()
     waiting('output_manifest',2)
-    assert manifest()==503
+    assert manifest() == 503
+    (code / 'any.yaml').write_text((code / 'sleep.yaml').read_text().replace('placement: {nodes: [main]}', ''))
+    pinned = api('plan', '-f', 'any.yaml', '--node', 'other')
+    assert pinned['candidates'] == ['other']
+    any_node = api('plan', '-f', 'any.yaml')
+    assert any_node['candidates'] == ['other'] and any_node['excluded']['main'] == 'unreachable', any_node
+    probed = {n['name']: n for n in api('nodes', 'probe')}
+    assert probed['other']['probe']['reachable']
+    assert not probed['main']['probe']['reachable'] and probed['main']['blocked'] == 'unreachable'
     assert api('list') and api('nodes')
     assert api('cancel',job)['state']=='cancel_requested'
     waiting('stop')
@@ -597,6 +608,118 @@ def replace():
     (two/'hold').unlink()
 
 
+def raw(method, suffix, data=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=8)
+    conn.request(method, '/v1/jobs' + suffix, None if data is None else json.dumps(data),
+                 {'Authorization': 'Bearer ' + token.decode(), 'Content-Type': 'application/json'})
+    response = conn.getresponse()
+    body = response.read()
+    conn.close()
+    assert token not in body
+    return response.status, json.loads(body)
+
+
+def reuse_archives():
+    global token
+    # Neither publication is screened against the future credential. Use
+    # actual submitters to put complete tar files while no node is present.
+    future = os.urandom(32).hex().encode()
+    jobs = []
+    for publisher in (client, server):
+        (code / 'data').write_bytes(b'x' * (65536 - 530) + future + publisher.name.encode())
+        job = api('submit', '-f', 'job.yaml', host=publisher)
+        assert api('cancel', str(job['id']))['state'] == 'cancelled'
+        jobs.append(job)
+    (code / 'data').write_bytes(payload)
+    assert jobs[0]['resolved']['artifact'] != jobs[1]['resolved']['artifact']
+    for job in jobs:
+        archive = server / 'state/orchestrator/snapshots' / job['resolved']['artifact']['sha256']
+        assert 65536 - 64 < archive.read_bytes().index(future) < 65536
+    # Publish exactly the token embedded across the first chunk boundary.
+    path = server / 'state/orchestrator/jobs.token'
+    stage = path.with_suffix('.new')
+    stage.write_bytes(future + b'\n')
+    stage.chmod(0o600)
+    stage.replace(path)
+    token = future
+    end = time.monotonic() + 5
+    while raw('GET', '')[0] != 200:
+        assert time.monotonic() < end
+        time.sleep(.02)
+    call('remote', 'add', url, stdin=token)
+    for job in jobs:
+        resolved = job['resolved']
+        status, error = raw('POST', '', dict(spec=resolved['spec'], artifact=resolved['artifact'],
+                                            context=job['context'], idempotency_key='reuse-' + str(job['id'])))
+        assert status == 400 and 'archive contains a private credential' in error['message'], error
+        remove(str(job['id']))
+    assert not api('list')
+    for large in (2**63, 2**64 - 1):
+        assert raw('GET', f'/{large}')[0] == 404
+
+
+def restart_after(op):
+    global serving
+    waiting(op)
+    serving.terminate()
+    assert serving.wait(timeout=10) == 0
+    (one / ('stall-' + op)).unlink()
+    serving = start_server(port)
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        assert serving.poll() is None
+        try:
+            if raw('GET', '')[0] == 200:
+                return
+        except ConnectionRefusedError:
+            pass
+        time.sleep(.03)
+    raise AssertionError('no jobs listener after restart')
+
+
+def restart():
+    secret = state / 'secrets.toml'
+    secret.write_text('HF_TOKEN="private-test-value"\n')
+    secret.chmod(0o600)
+    (code / 'secret.yaml').write_text((code / 'sleep.yaml').read_text() + 'secrets: [HF_TOKEN]\n')
+    job = str(api('submit', '-f', 'secret.yaml')['id'])
+    until(job, ['running'])
+    cid = (state / 'starts').read_text().strip()
+    (state / (cid + '.log')).write_bytes(b'visible')
+    (one / 'check-secret-logs').touch()
+    for offset in (0, 2**64 - 1):
+        status, chunk = raw('GET', f'/{job}/logs?attempt=1&offset={offset}&limit=16')
+        assert status == 200 and 'total' not in chunk
+        assert base64.b64decode(chunk['bytes']) == (b'visible' if offset == 0 else b'')
+    assert (one / 'checked-secret-logs').exists()
+    (one / 'stall-stop').touch()
+    assert api('cancel', job)['state'] == 'cancel_requested'
+    restart_after('stop')
+    call('wait', job, status=130)
+    assert api('show', job)['job']['state'] == 'cancelled'
+    (one / 'stall-collect').touch()
+    api('rm', job)
+    assert api('show', job)['removal_requested']
+    restart_after('collect')
+    end = time.monotonic() + 15
+    while api('list'):
+        assert time.monotonic() < end
+        time.sleep(.05)
+    (one / 'failure').write_text('drop')
+    job = str(api('submit', '-f', 'sleep.yaml')['id'])
+    until(job, ['uncertain'])
+    (one / 'failure').unlink()
+    (one / 'stall-fence').touch()
+    assert api('resolve-lost', job + '.1', '--yes')['state'] == 'uncertain'
+    assert api('show', job)['resolution_requested']['number'] == 1
+    (one / 'hold').unlink()
+    restart_after('fence')
+    call('wait', job, status=126)
+    assert api('show', job)['job']['state'] == 'manually_lost'
+    assert len((state / 'starts').read_text().splitlines()) == 2
+    remove(job)
+
+
 def deadline():
     api('nodes','add','other','--ssh','user@two')
     (one/'failure').write_text('hang')
@@ -634,6 +757,18 @@ def deadline():
         (one/flag).unlink()
         assert api('show',job)['job']['state']=='uncertain'
     (one/'bad-key').touch()
+    path = f'/{job}/attempts/1/'
+    status, evidence = raw('POST', path + 'loss-evidence')
+    assert status == 200 and evidence == 'host_key_failure'
+    (one / 'bad-key').unlink()
+    (one / 'timeout').touch()
+    status, error = raw('POST', path + 'force-resolve-lost', evidence)
+    assert status == 400 and 'loss evidence changed' in error['message'], error
+    (root / 'deadline').unlink()
+    (one / 'timeout').unlink()
+    assert api('show', job)['job']['state'] == 'uncertain'
+    assert not (root / 'bad-ssh-environment').exists()
+    (one / 'bad-key').touch()
     result=call(*args,'--json',stdin=b'y\n')
     assert b'Evidence: SSH host-key verification failed' in result.stderr
     assert json.loads(result.stdout)['state']=='forced_lost'
@@ -682,9 +817,15 @@ setup()
 if real:
     assert not containers()
 log = (server / 'log').open('wb')
-serving = subprocess.Popen([exe, 'serve', '--listen', '127.0.0.1:0', '--no-poll',
-                            '--no-pull', '--machine', 'fixture'],
-                           cwd=server, env=dict(environment(server), TRACTI_LOG='trace'), stderr=log)
+
+
+def start_server(bind_port):
+    env = dict(environment(server), HOME=tempfile.mkdtemp(dir=server), TRACTI_LOG='trace')
+    return subprocess.Popen([exe, 'serve', '--listen', f'127.0.0.1:{bind_port}', '--no-poll',
+                             '--no-pull', '--machine', 'fixture'], cwd=server, env=env, stderr=log)
+
+
+serving = start_server(0)
 try:
     while True:
         assert serving.poll() is None
@@ -753,6 +894,8 @@ try:
         assert not list((server / 'state/orchestrator/snapshots').glob(digest+'*'))
     for bad in ['-bad', 'user@bad\tname', 'user@bad\x01', 'user@' + 'z'*400]:
         call('nodes', 'add', 'box', '--ssh=' + bad, status=1)
+    if scenario == 'restart':
+        reuse_archives()
     if scenario == 'prewrite':
         (one / 'hold').touch()
     if scenario == 'replace':
@@ -764,9 +907,13 @@ try:
     assert hello() == before
     probe = api('nodes', 'probe')[0]['probe']
     assert hello() == before + 1
+    if scenario=='deadline':
+        assert not (root/'bad-ssh-environment').exists()
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
     assert not (root / 'untrusted').exists()
-    if scenario == 'faults':
+    if scenario == 'restart':
+        restart()
+    elif scenario == 'faults':
         faults()
     elif scenario == 'replace':
         replace()

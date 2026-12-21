@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 cli = sys.argv[1]
@@ -33,10 +34,10 @@ def until(condition):
 
 @contextlib.contextmanager
 def server(**env):
-    with (root / 'server.log').open('w') as log:
+    with tempfile.TemporaryDirectory(dir=root) as home, (root / 'server.log').open('w') as log:
         proc = subprocess.Popen([cli, 'serve', '--listen', '127.0.0.1:0',
                                  '--no-scan', '--no-pull', '--no-poll'],
-                                env=dict(os.environ, **env), stderr=log)
+                                env=dict(os.environ, HOME=home, **env), stderr=log)
         try:
             def ready():
                 assert proc.poll() is None, (root / 'server.log').read_text()

@@ -56,3 +56,8 @@ fn replacing_a_route_discards_stale_inventory_and_staging() {
 fn ssh_launch_expires_and_fresh_force_probe_preserves_fence() {
     run("deadline");
 }
+
+#[test]
+fn archive_reuse_secret_logs_and_restart_with_pending_operations() {
+    run("restart");
+}
