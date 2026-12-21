@@ -183,14 +183,19 @@ reconcile any jobs that finished in the meantime.
 `list` shows state, node, exit code and pending reason. `show ID` adds
 attempts, recent events, inputs and collection status. Use `show ID --json`
 for the full detail. `logs ID` reads retained logs.
-On a terminal, printable text, newlines and tabs are preserved. Control
-bytes and invalid text are escaped. Redirection and pipes preserve the
+On a terminal, logs preserve printable text, newlines and tabs. They
+escape other controls, invalid bytes and all Unicode format characters,
+including direction marks and zero-width characters. Human-readable job
+fields and errors also escape format characters. Redirection and pipes preserve the
 original bytes. Use `logs ID --raw` only if you trust everything that
 could have written to the log. It allows terminal control sequences.
 Add `--follow` to poll until terminal. Docker rotates logs, so offsets
 can shift. `cancel ID` cancels a queued job immediately or requests a
-fenced stop. `wait ID` polls without driving the queue. Both `wait` and
-`run` return the container status. Cancellation returns 130, launch
+fenced stop. A remote request returns once the queue records the change.
+Repeating `cancel` while the job is `cancel_requested` leaves the pending
+stop alone. The scheduler retries unconfirmed stops. Use `show ID` for
+progress or `wait ID` to poll for the outcome. Neither drives the queue.
+Both `wait` and `run` return the container status. Cancellation returns 130, launch
 failure without a container exit returns 125 and a resolved loss returns
 126. An OOM with exit code zero returns 137. Check the job state to
 distinguish a container that returned the same number.
@@ -206,7 +211,8 @@ All commands except the protocol endpoint support `--json`. The token,
 public key and authorization line print as JSON strings. The CLI
 prints the API response. `logs` emits one compact JSON object per chunk
 with base64 bytes. `run --json` streams logs on stderr and prints the
-final job detail on stdout. Successful removals print JSON `null`.
+final job detail on stdout. An accepted removal prints JSON `null`,
+including when remote cleanup is still pending.
 
 ## Retrieve and clean up
 
@@ -224,12 +230,18 @@ in place. Large files or manifests can exceed the worker's hash budget.
 
 The last attempt's container, logs and shared output tree expire together
 after the scheduler observes completion. The default is seven days.
-Collection runs while the scheduler is active. `rm ID` requests immediate
-collection and removes a finished job. Its ID and key stay reserved.
-If output cleanup fails, `show` reports the failure and the scheduler
-retries. Fix the filesystem problem, then repeat `rm` if needed. If a
-container disappears, cleanup requires a recorded exit or a worker fence.
-The queue keeps job details until the worker confirms cleanup.
+Collection runs while the scheduler is active. Remote `rm ID` records a
+request to remove a finished job. If the worker needs to clean up, the
+scheduler collects the data and removes the entry after confirmation.
+Check `show ID` for pending cleanup or errors. Fix any filesystem problem
+and let the scheduler retry. A missing container requires a recorded exit
+or a worker fence. The job disappears after removal. Its ID and key stay
+reserved.
+
+Without a remote URL the CLI can issue a new stop, fence or cleanup
+itself, even with the scheduler stopped. Run the scheduler to retry a
+pending stop or complete an earlier remote request. After a failed local
+cleanup, retry `rm` to remove the entry.
 
 Unreferenced archives and worker snapshots age out under the retention
 setting. Cleanup runs on scheduler ticks and worker inventory checks.
@@ -254,24 +266,46 @@ disk quota. The fence journal persists.
   A matching later observation can restore progress. Use `show ID` to find
   the current attempt, written as `JOB.NUMBER`.
 - `resolve-lost 7.1` asks the worker to stop and permanently fence that
-  exact uncertain attempt. An acknowledgement marks the job lost without
-  retry. Use `resolve-lost 7.1 --force` only if you accept that **the
-  container may still be running** and writing outputs. On SSH, this
-  requires a fresh probe that fails with a connection failure, timeout
-  or host-key failure. Investigate key changes independently. Any answer
-  prevents this override. The job is marked lost without retry. The node
-  takes no placements until it confirms the fence or you remove the
-  route. Both variants ask for confirmation unless given `--yes`.
+  exact uncertain attempt. A remote call saves the request for the
+  scheduler. The job keeps its reservation until the worker confirms
+  the fence. Confirmation marks the job lost without retry. Use `show`
+  to check the pending request and `wait` for the result.
+- Use `resolve-lost 7.1 --force` only if you accept that **the container
+  may still be running** and writing outputs. A fresh SSH check must
+  establish one of the following.
+  - The orchestrator cannot resolve the name or its TCP connection
+    is refused, unreachable or times out.
+  - TCP connects and OpenSSH reports host-key verification failure.
+    Investigate key changes independently.
+  - SSH authenticates and the probe receives no answer by its deadline.
+
+  A timeout proves only that no answer arrived. An unusable local key,
+  failed authentication, any worker reply or an unclassified exit cannot
+  authorize the override. The confirmation names the evidence. The
+  orchestrator checks again before committing and refuses changed evidence.
+  Both variants accept `--yes` to skip the prompt. Forced loss still needs
+  a fresh check and records the evidence in the job history. It releases
+  the reservation without retry. The worker stays blocked until it
+  confirms the fence, including after re-enrollment.
 
 Prefix each command above with `tracti jobs`.
 
 ## More than one machine
 
-**Keep remote execution disabled pending adversarial review.** These
-setup instructions describe the candidate for Linux CPU jobs. The
-orchestrator owns the queue. A client packages files locally and talks
+**Keep remote execution disabled pending a decision on listener
+authentication and independent review.** These setup instructions
+describe the candidate for Linux CPU jobs. The orchestrator owns the
+queue. A client packages files locally and talks
 to the orchestrator over HTTP. The orchestrator alone connects to workers
 over SSH. None of these roles needs a usage sync peer.
+
+**Plain HTTP cannot verify which process holds the port.** The tailnet
+encrypts the connection and authenticates the machine. The client has
+no proof that `tracti serve` accepted it. While the service is down,
+another local account can bind the port, capture the bearer and submitted
+data, and reuse the bearer against the real service when it returns.
+Loopback has the same risk. The endpoint checks and the examples below
+do not prevent this. Keep remote credentials off such a listener.
 
 Use only machines and accounts you trust with your Docker access and
 the data you send. **Exactly-once launch and fencing rely on honest
@@ -302,16 +336,21 @@ The key command prints only the public SSH key. Keep the private key on
 the orchestrator. Share the token **only with trusted submitting clients**.
 Keep it out of job files, mounted data, snapshots, worker secret stores,
 shell arguments and logs. Use `tracti jobs token --rotate` to replace it.
-Repeat `jobs remote add` on each trusted client after rotation. The next
-request needs the new token. Rotate any credential exposed in a trace.
+Repeat `jobs remote add` on each trusted client after rotation. The server
+refreshes its token about every 100 ms and rejects cached credentials at
+one second of age. Work already accepted can finish. Rotate any credential
+exposed in a trace.
 
-After review, run `tracti serve` on the orchestrator. Use the default
-tailnet and loopback addresses. Binding beyond these networks exposes
-the routes on that network too. HTTP itself is unencrypted. Connect
+Once the transport is settled and reviewed, run `tracti serve` on the
+orchestrator. Use the default tailnet and loopback addresses. Binding
+beyond these networks exposes the routes on that network too. HTTP itself is unencrypted. Connect
 directly over the tailnet or loopback, never through a proxy. A wildcard
 listen address (`0.0.0.0` or `::`) disables job routes on **all**
 listeners unless `[orchestrator] allow_unspecified_listen = true`.
-Usage and scheduling continue independently.
+Usage and scheduling continue independently. On each listener publishing
+job routes the server allows 256 concurrent connections and ten seconds
+for request headers. These limits apply to all new connections on that
+listener. With job routes disabled the usual usage listener applies.
 
 Job routes require the token even on direct loopback. Otherwise the
 calling tailnet device must belong to the same login as the orchestrator.
@@ -389,7 +428,8 @@ tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
 ```
 
 This stores a mode 0600 file beside `jobs.toml`, keyed by scheme, host
-and port. Keep the directory private. The old shared `jobs.token` file
+and port. Equivalent IPv6 spellings use one file. Omit the final dot
+from DNS names. Keep the directory private. The old shared `jobs.token` file
 is ignored. Never paste a token into an argument. Set the default
 orchestrator in the client's `jobs.toml`.
 
@@ -430,15 +470,23 @@ fetch starts over and still verifies sizes and available digests. Reads
 of running jobs can change while downloading. Use stable completed
 outputs for reproducible results.
 
-Each remote cancel or resolution call waits up to 465 seconds, allowing
-for the worker's stop or fence and the job's grace period. Remove, node
-changes and probes allow 165 seconds. Planning and individual log or
-output requests allow 150 seconds. Other requests allow ten seconds.
-These limits apply per HTTP operation, including any automatic retry.
-Polling and multi-chunk transfers can take longer. Cancellation intent is
-saved before stop. If a reply is interrupted, the change may still take
-effect. Check `jobs show ID`, `jobs list` or `jobs nodes` before retrying.
-A `cancel_requested` job is waiting for stop confirmation.
+The server handles queue requests separately from calls that wait on
+workers. Up to two such calls can wait on one destination at a time.
+The client uses these limits per HTTP operation, including any automatic
+retry.
+
+| Operation | Seconds |
+| --- | ---: |
+| Queue reads, submit, upload, cancel, drain, resume, remove job or node, ordinary loss resolution | 20 |
+| Forced loss evidence check or forced resolution | 40 each |
+| Probe nodes | 85 |
+| Add a node, plan, read logs or outputs, get a manifest | 145 |
+
+Polling and transfers can take longer. Remote control requests return
+after the queue commits. The scheduler completes pending worker actions.
+After an interrupted, malformed or mismatched reply the outcome may be
+unknown even if the command reported an error. Check `jobs show ID`,
+`jobs list` or `jobs nodes` before retrying.
 
 ## Locations
 

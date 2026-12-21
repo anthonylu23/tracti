@@ -72,7 +72,12 @@ After a single byte, a stall, partial line, malformed or oversized reply,
 interruption or abnormal exit gives `Lost`. Shutdown can race a write.
 Classify delivery by the write result. Kill the owned process group on
 interruption, timeout or pipe failure and reap the leader in the background.
-The Docker daemon may already have received an operation.
+Jobs commands share one reaper per process. Reserve one of 128 slots
+before spawning, including live children and those still awaiting reap.
+If the thread cannot start or the slots are full, refuse to spawn. The
+reaper polls outstanding children with `try_wait` every 10 ms. A stuck
+child retains its slot. The Docker daemon may already have received an
+operation.
 Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
 the requested wait for Wait, 120 for Inspect, Collect, Logs and final
 artifact chunks, and 60 for other requests.
@@ -85,8 +90,25 @@ including its responses to unknown paths. If any listener uses an
 unspecified address, including IPv4-mapped zero, publication fails unless
 `[orchestrator] allow_unspecified_listen = true`. Scheduling can still
 run. Any binding outside loopback and the tailnet exposes this interface
-on that network. HTTP has no transport encryption of its own. Use direct
-loopback or a trusted encrypted tailnet connection.
+on that network.
+
+**Plain HTTP does not authenticate the listener.** Tailscale authenticates
+the machine and encrypts traffic between peers. Neither it nor a loopback
+connection tells the client which process accepted the socket. Another
+local account can occupy the port while `tracti serve` is down, read jobs
+and the bearer, then reuse that token against the restarted service.
+Keep remote execution disabled pending the owner's transport decision
+and independent review.
+
+With jobs disabled use the original Axum server, usage router and HTTP
+settings. A startup listener delegates accepts to Axum until publication,
+then hands the listening socket to the jobs-enabled HTTP/1 server.
+Previously accepted sockets keep serving usage alone. On each enabled
+listener admit **256 concurrent connections** and give each request
+**ten seconds for headers** via Hyper's Tokio timer. Drop excess sockets
+before parsing. Both limits apply to new usage connections there too.
+The cap bounds resource use. It cannot guarantee availability under
+connection saturation.
 
 All paths below are relative to `/v1/jobs`. The model owns the constants.
 Responses are the corresponding `JobsApi` results in JSON with the usual
@@ -96,15 +118,16 @@ Responses are the corresponding `JobsApi` results in JSON with the usual
 | Method | Suffix | Input | JobsApi |
 | --- | --- | --- | --- |
 | GET | empty | | `list` |
-| POST | empty | `SubmitJob` | `submit` |
+| POST | empty | `SubmitJob` | `submit_screened` |
 | POST | `/plan` | `SubmitJob` | `plan` |
 | POST | `/preflight` | `SubmitJob` | `preflight` |
-| PUT | `/artifact` | `ArtifactChunk` | `put_artifact` |
+| PUT | `/artifact` | `ArtifactChunk` | `put_screened` |
 | GET | `/{id}` | | `get` |
 | DELETE | `/{id}` | | `remove` |
 | POST | `/{id}/cancel` | | `cancel` |
 | POST | `/{id}/attempts/{number}/resolve-lost` | | `resolve_lost` |
-| POST | `/{id}/attempts/{number}/force-resolve-lost` | | `force_resolve_lost` |
+| POST | `/{id}/attempts/{number}/loss-evidence` | | `loss_evidence` |
+| POST | `/{id}/attempts/{number}/force-resolve-lost` | `LossEvidence` or `null` | `confirm_loss` or `force_resolve_lost` |
 | GET | `/{id}/logs` | flat `LogQuery` | `logs` |
 | GET | `/{id}/attempts/{number}/outputs` | | `output_manifest` |
 | GET | `/{id}/attempts/{number}/output` | flat `OutputQuery` | `read_output` |
@@ -123,13 +146,23 @@ get the usual denial. Other paths still use the original router.
 
 Reject browser origins, unrecognized hosts and proxy markers, including
 forwarded and Tailscale user headers. Require exactly one
-`Authorization: Bearer …` header. Reopen the private credential file
-for each comparison and compare 64 bytes in constant time. Only a
-matching bearer can acquire one of 32 work permits. A failed client
-cannot hold a permit with an incomplete upload. Blocking tasks handle
-credential lookup, identity, decoding, the synchronous API and encoding.
-After authentication each request body gets ten seconds and 1 MiB.
-An occupied pool returns 503 to otherwise eligible work.
+`Authorization: Bearer …` header. The companion loads the token before
+publication. A dedicated thread rereads it at 100 ms intervals outside
+the comparison lock. A failed read clears the token and a sample aged
+one second expires even if the next read stalls. Compare all 64 bytes
+in memory in constant time before admission and again after identity and
+body collection. Rotation does not revoke a call already dispatched.
+
+Only a matching credential can acquire a permit. Reserve 32 for queue
+operations and a separate 16 for plan, node enrollment and probe, logs,
+manifests, output reads and both forced-loss checks. Limit these worker
+exchanges to two per destination on the HTTP handle. Fleet reads take
+a slot for each destination while querying it. Refuse excess work with
+503. The scheduler uses independent per-worker paths. Non-loopback owner
+checks run on dedicated threads bounded by the permits. No request
+reaches the blocking pool used for usage until authentication succeeds.
+Limit the body to ten seconds and 1 MiB. Run decoding, synchronous
+dispatch and encoding on the blocking pool.
 
 Only direct loopback or the owner of the local tailnet node qualifies.
 Never consult usage `allow_logins`. For remote callers compare Tailscale
@@ -148,8 +181,10 @@ correct bearer from an ineligible peer can have a longer response time.
 A relay that appears on loopback and strips proxy headers leaves the
 bearer as the sole evidence. Do not expose such a relay. Count failed
 credential attempts by canonical address in 60-second windows, keeping
-at most 4096 records. After 16 failures delay further denials by 100 ms.
-A correct credential never consumes or depends on that failure budget.
+at most 4096 records. After 16 failures delay further credential denials
+by 100 ms, with up to 32 delayed responses across addresses. Further
+denials return immediately with `Connection: close`. A correct credential
+never consumes or depends on that failure budget.
 
 Replace caller-supplied submitter, machine and transport for plan,
 preflight and submit. Local CLI, loopback and direct tailnet all share
@@ -169,8 +204,14 @@ The CLI checks job files and archives before upload. The server checks
 decoded metadata, path parameters, output queries and each decoded 64 KiB
 chunk. HTTP uploads use `JobsApi::put_screened`, whose default refuses
 publication. Under the spool lock scan the complete file with 63 bytes of
-overlap before publication. Remove a matching partial. These checks catch
-an accidental literal bearer, including a split at a chunk boundary.
+overlap before publication. Remove a matching partial. Recheck even a
+replayed final chunk for an existing digest. For every newly accepted
+HTTP job, `JobsApi::submit_screened` holds the same lock through enqueue,
+rehashes the archive and repeats the complete scan against this request's
+credential. This covers local, older and pre-rotation publications without
+a stored token fingerprint. Its default rejects archive submissions.
+Returning an existing job by key never stages new input. These checks
+catch an accidental literal bearer split at a chunk boundary.
 They cannot stop deliberate encoding or a credential in an allowed mount.
 Aggregate spool quotas and upload reservations remain open.
 
@@ -181,7 +222,8 @@ the local queue. `run --local` always stays local, as do worker, agent
 and credential commands. Human output names the selected orchestrator.
 `jobs remote add URL` reads redirected stdin and atomically writes
 `jobs-<sha256>.token` beside `jobs.toml`. Hash the canonical endpoint
-(scheme, lowercase host and explicit port). Ignore legacy `jobs.token`
+(scheme, lowercase host, canonical bracketed IPv6 literals and explicit
+port). Reject trailing dots in host names. Ignore legacy `jobs.token`
 there. Read the matching file before any connection or identity call.
 
 Resolve `localhost` to loopback directly. Otherwise accept literal loopback
@@ -200,7 +242,11 @@ Require HTTP/1.1 and CRLF framing. Only 200 supplies a successful JSON
 result. Handle 4xx and 5xx as errors. Reject interim responses, upgrades,
 redirects, other success codes, trailers and any transfer or content
 coding. Require exactly one decimal Content-Length. Never reuse the
-connection. Cap the status line and headers together at 16 KiB and allow
+connection. Reject surplus bytes already buffered with the response.
+Stop reading at the declared length without waiting for EOF. Later
+surplus bytes go undetected and are discarded with the socket, so they
+cannot become a second reply. Cap the status line and headers together
+at 16 KiB and allow
 at most 64 fields. Cap errors at 64 KiB, unit results at 64 bytes, log
 and output chunks at 128 KiB,
 node listings at 4 MiB, job detail at 8 MiB, job lists at 32 MiB and
@@ -213,18 +259,28 @@ and named nodes. JSON shapes for byte chunks stay unchanged.
 Use a two-second connect limit within one deadline per operation,
 including any automatic replay.
 
-| HTTP operation | Seconds |
-| --- | ---: |
-| Cancel and both resolutions | 465 |
-| DELETE, named node changes and explicit probes | 165 |
-| Plan, logs, output chunks and manifests | 150 |
-| Other requests | 10 |
+| HTTP operation | Client seconds | Server seconds |
+| --- | ---: | ---: |
+| Queue operations including upload, submit, cancel, drain, resume, DELETE and ordinary resolution | 20 | 18 |
+| Evidence check or forced resolution | 40 | 38 |
+| Explicit node probes | 85 | 83 |
+| Node enrollment, plan, logs, output chunks and manifests | 145 | 143 |
 
-Wait through the worker budget, including up to 420 seconds for Stop or
-Fence and 120 seconds for Collect. Cancellation intent commits first.
-An unconfirmed stop leaves `cancel_requested` for scheduler retry.
-A lost mutation reply has an unknown outcome. Check show, list or nodes
-before another action. Polling and file transfers use many such calls.
+The server timer covers authentication through response construction
+after route matching. A dispatch timeout returns 503 with an unknown
+outcome. A blocking call may finish later and holds its permit until it
+returns. Bound the queue connection mutex, SQLite busy timeout and spool
+publication lock to one second each. The client reports a pending or
+unknown outcome for socket, framing, identity or JSON failures after
+possible delivery. Check show, list or nodes before another action.
+Polling and file transfers use many such calls.
+
+HTTP cancellation, ordinary resolution and removal commit intent and
+wake the scheduler. Drain, resume and node removal complete in the queue.
+No worker exchange runs under these HTTP permits. Stop and Fence still
+allow up to 420 seconds on the scheduler, Collect up to 120. The local
+CLI can perform a new Stop, Fence or Collect directly with no scheduler.
+Pending requests need a scheduler for automatic retry.
 
 On an unavailable or interrupted reply retry once with identical bytes
 for submit, preflight, job detail and chunk or manifest transfers. The
@@ -234,7 +290,8 @@ offsets and available hashes before publishing downloads. A fresh
 invocation starts transfers at zero. Use an explicit key when retrying
 a submission across invocations.
 
-Escape controls in human-readable remote fields and errors. Terminal
+Escape controls and all Unicode format characters (category Cf) in
+human-readable remote fields, errors and terminal logs. Terminal
 logs and foreground streams preserve printable UTF-8 across chunk
 boundaries, tabs and newlines, escaping other controls and invalid bytes.
 `logs --raw` and redirected logs preserve bytes. JSON keeps base64 chunks.
@@ -299,13 +356,16 @@ with that write even across processes. No new bytes can be handed to SSH
 after revocation. Already buffered bytes cannot be recalled. Recheck
 while waiting, before consuming results and at state transitions. A
 replacement gets a new generation even at the same address. Idle sessions
-poll for revocation every 100 ms.
+poll for revocation every 100 ms. The serving handle prunes retired
+generation links on node listing, removal and SSH link lookup. Carry
+each maintenance task's captured binding through Stop, Fence and Collect
+and verify it again in the result transaction.
 
 A handle backs off failed destinations exponentially from one to 30
 seconds. Hello bypasses backoff. Once a production scheduler sees SSH,
 run one maintenance task per enrolled generation for stop retries, due
-collection, inspection, fence recovery and staging. Poll results across
-ticks with one fleet-wide grace of at most 40 ms for new work. Each
+collection, pending loss requests, inspection, fence recovery and staging.
+Poll results across ticks with one fleet-wide grace of at most 40 ms for new work. Each
 sample carries the event boundary and removal count. Skip pending workers.
 After committing reservations, deliver in order per worker concurrently
 across workers. Only join finished batches. Exclude unfinished batches
@@ -318,7 +378,8 @@ handle and generation. Retire it at 256 requests or 15 seconds idle.
 A bounded queue admits eight waiting frames. One deadline covers
 admission, transmission, response and at most one replay of the same
 frame on a new session. Require the exact request id, protocol and frame
-size. All other operations use one exchange per child, including Launch,
+size. A delayed reply for a previous request fails the next id check.
+All other operations use one exchange per child, including Launch,
 Stop, Fence and Collect. Locked agents can read ahead up to 8 MiB of
 sequential logs for jobs without secrets. Secret-bearing logs keep the
 individual screening path.
@@ -329,8 +390,12 @@ Hermetic tests use ephemeral loopback HTTP, injected identities, a
 fault-injecting SSH substitute, the real forced agent and fake Docker.
 They exercise authorization, interrupted replies, chunk replay, worker
 failures, stalled maintenance, enrollment replacement, injected SSH
-deadline expiry, forced loss, locked process state, terminal rendering
-and queue recovery. The opt-in BusyBox path uses local Docker
+deadline expiry, classified loss evidence, locked process state, terminal
+rendering and queue recovery. A Linux client test uses OpenSSL to generate
+a disposable certificate, then checks the pinned socket and the URL name
+with rustls. This exercises existing HTTPS client support. It provides no
+server authentication for the plain HTTP listener. The opt-in BusyBox
+path uses local Docker
 with the same loopback and SSH substitute. This does not qualify live
 tailnet identities, SSH servers, remote host keys, large-transfer
 throughput, GPU execution or deployment. Keep the feature disabled
@@ -459,7 +524,9 @@ state and a removal marker to `jobs`. Migration 3 appends OOM evidence
 to attempts, defaulting to unknown. Migration 4 adds `unsent`, keyed by
 job and storing the reserved attempt number. Migration 5 seeds enrollment
 generations from existing node rowids, adds the monotonic queue counter
-and indexes keys across principals. Writes use immediate
+and indexes keys across principals. Migration 6 adds removal intent and
+the requested resolution attempt number to jobs. Migration 7 adds optional
+forced-loss evidence to events. Writes use immediate
 transactions. Read-only operations use deferred transactions on the same
 connection. The queue never syncs.
 
@@ -557,10 +624,12 @@ A launch reply can change job state only while its dispatch is current.
   uncertain, including an attempt whose job has a pending cancellation.
   Node responses show this block even when draining or resuming. A tick
   can reconcile uncertainty from a matching start or exit when there is
-  no pending cancellation.
+  no pending cancellation or resolution.
 - Queued cancellation completes locally. Otherwise commit cancel intent
-  first, then issue stop. A matching stop acknowledgement completes
-  cancellation and releases capacity. A delayed launch cannot undo the
+  first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
+  Repeated cancellation in this state changes nothing and sends no Stop.
+  A matching stop acknowledgement completes cancellation and releases
+  capacity. A delayed launch cannot undo the
   worker's stop fence. An unconfirmed stop leaves the job cancel requested
   and its attempt uncertain. An accepted container that vanished without
   exit evidence remains unresolved. Active reservations prevent removal.
@@ -577,29 +646,47 @@ A launch reply can change job state only while its dispatch is current.
 
 Both operations below require the exact current uncertain attempt, even
 when its job is cancel requested. Check it before the worker exchange and
-again inside the commit. The commit releases the reservation and records
-the terminal decision on the job, attempt and event history. Neither
+again inside the terminal transaction. That transaction releases the
+reservation and records the decision on the job, attempt and event
+history. Neither
 operation retries the job. The in-process caller is trusted. HTTP
 requires fresh owner authentication and the token for both operations.
 
-- `JobsApi::resolve_lost(AttemptId)` uses
-  `POST /v1/jobs/{id}/attempts/{number}/resolve-lost`. Ask the worker to
-  stop the matching container and fence all later launches of this attempt.
-  A matching `Fenced` reply must confirm absence or a stopped container
-  before committing `manually_lost`. A lost, invalid or refused reply
-  leaves the reservation in place.
-- `JobsApi::force_resolve_lost(AttemptId)` uses
-  `POST /v1/jobs/{id}/attempts/{number}/force-resolve-lost`. It probes the
-  worker with Hello during this call. On SSH use a new child even in
-  backoff. Require no response bytes and a connection or host-key failure
-  (SSH exit 255) or expiry of the 15-second probe. An answer, even a
-  malformed frame, prevents forced loss. Missing local key, spawn failure,
-  shutdown and enrollment changes do not qualify. Other transports
-  require an explicit `Unreachable` result.
-  Execution may still be in progress. The attempt retains a durable
-  `fence_pending` flag. The worker id carries this block across restarts
-  and routing changes. A different worker answering at the recorded
-  destination cannot clear the fence or take the reserved worker's place.
+- `resolve_lost` saves the exact attempt as `JobDetail.resolution_requested`
+  on the HTTP path. The scheduler asks the worker to stop the matching
+  container and fence later launches. A matching `Fenced` reply confirming
+  absence or a stopped container is required to commit `manually_lost`.
+  Lost, invalid and refused replies leave the reservation in place.
+- For interactive forced loss, `loss_evidence` previews the classification.
+  The CLI names the evidence and warns that execution may continue.
+  `confirm_loss` probes again and requires the same classification.
+  With `--yes`, `force_resolve_lost` performs just the committing probe.
+  Store the result as `JobEvent.loss_evidence` with the terminal event.
+  Each SSH probe is fresh even in backoff. Other transports require an
+  explicit `Unreachable` result.
+
+For SSH allow 25 seconds overall. Check private key ownership and mode,
+then require `ssh-keygen -y` to read the Ed25519 key without a passphrase
+(three seconds). Resolve names with `/usr/bin/getent ahosts` (three
+seconds). A missing name qualifies. For literal IPs skip name resolution.
+Try the stream addresses on TCP port 22 with a shared five seconds.
+Only classified failures across all addresses qualify as refusal,
+unreachability or timeout. After a successful connection use a new
+OpenSSH child with `LC_ALL=C` and up to 15 seconds for Hello. Accept only
+these two outcomes.
+
+- Exit 255 with empty stdout and the exact final diagnostic
+  `Host key verification failed.` in at most 16 KiB of stderr.
+- A live process at deadline after delivery of Hello, with exactly the
+  fixed authentication marker printed by the probe's OpenSSH local
+  command and no worker bytes.
+
+A timeout proves only that no answer arrived. Authentication failure,
+an unusable local key, malformed replies, unknown exits, shutdown and
+enrollment changes cannot authorize forced loss. Keep a durable
+`fence_pending` flag on forced loss. The worker id carries this block
+across restarts and routing changes. A different worker at the recorded
+destination cannot clear the fence or take the reserved worker's place.
 
 When the worker returns, a tick sends Fence even if inventory is empty,
 since delivery may be delayed. A matching acknowledgement clears the
@@ -628,10 +715,14 @@ worker requires a retained container to read outputs and Collect removes
 shared outputs on the last attempt. Retain both together until the
 configured age since the last terminal event (default seven days).
 Collection requires a durable terminal decision and no pending fence.
-An explicit `JobsApi::remove` requests collection immediately. A matching
+Remote `JobsApi::remove` commits `JobDetail.removal_requested` when
+worker cleanup remains. The scheduler removes the row automatically
+after confirmation. A job needing no worker cleanup can disappear in
+the initial transaction. Local removal attempts collection directly. A matching
 `OutputCleanupFailed` records the optional errno in `JobDetail.collection`.
 Retry on later ticks even after early removal failed. A failed removal
-keeps the job visible. Repeat it after cleanup succeeds. Other ambiguous
+keeps the job visible. Repeat a failed local removal after cleanup
+succeeds. Other ambiguous
 replies leave collection outstanding. Only `Collected` confirms worker
 cleanup for a sent, accepted attempt. Replay of a completed Collect with
 matching digest returns `Collected`. On Collect, `NotFound` means the
