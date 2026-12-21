@@ -54,19 +54,44 @@ pub(super) fn secrets(
     ensure!(meta.is_file() && meta.uid() == geteuid().as_raw() && meta.mode() & 0o7777 == 0o600);
     ensure!(meta.len() <= MAX_FRAME_BYTES as u64);
     let version = StoreVersion::from(meta);
-    let mut store: Secrets = toml::from_str(&io::read_to_string(&file)?)
-        .map_err(|_| anyhow::anyhow!("invalid secret store"))?;
+    let text = io::read_to_string((&file).take(MAX_FRAME_BYTES as u64 + 1))?;
+    ensure!(text.len() <= MAX_FRAME_BYTES);
+    let mut store: Secrets =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid secret store"))?;
     for name in names {
         let key = name.as_str();
         // These values become part of the CLI's own environment. Never let
         // them change its endpoint, config, program lookup or loader.
+        let upper = key.to_ascii_uppercase();
         ensure!(
             !matches!(
-                key,
-                "PATH" | "HOME" | "ENV" | "BASH_ENV" | "TMPDIR" | "GODEBUG" | "GOTRACEBACK"
-            ) && !["DOCKER_", "LD_", "XDG_", "COMPOSE_", "DYLD_"]
-                .iter()
-                .any(|p| key.starts_with(p))
+                upper.as_str(),
+                "PATH"
+                    | "HOME"
+                    | "ENV"
+                    | "BASH_ENV"
+                    | "TMPDIR"
+                    | "GODEBUG"
+                    | "GOTRACEBACK"
+                    | "GCONV_PATH"
+                    | "GLIBC_TUNABLES"
+                    | "LOCPATH"
+                    | "NLSPATH"
+                    | "LANG"
+                    | "LANGUAGE"
+                    | "HOSTALIASES"
+                    | "MALLOC_TRACE"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+                    | "LOCALDOMAIN"
+                    | "RES_OPTIONS"
+            ) && ![
+                "DOCKER_", "LD_", "XDG_", "COMPOSE_", "DYLD_", "LC_", "OTEL_"
+            ]
+            .iter()
+            .any(|p| upper.starts_with(p))
         );
         let value = store
             .remove(key)
@@ -189,8 +214,13 @@ pub(super) fn chunk(
     let start = data.len().min(before as usize);
     let end = data.len().min(start + limit as usize);
     for value in secrets.values() {
+        if start == end {
+            break;
+        }
+        let overlap = value.len() - 1;
+        let band = start.saturating_sub(overlap)..(end + overlap).min(data.len());
         ensure!(
-            !data
+            !data[band]
                 .windows(value.len())
                 .any(|part| part == value.as_bytes())
         );

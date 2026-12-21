@@ -78,23 +78,62 @@ fn volume_path(path: &Path, root: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute());
     let resolved = path.canonicalize()?;
     let home = std::env::home_dir().ok_or_else(|| anyhow::anyhow!("no home"))?;
-    for denied in [
-        home.join(".ssh"),
-        home.join(".config"),
+    // NSS, independent of a caller-supplied HOME. Fail closed if the
+    // worker's account cannot be resolved.
+    let user = Command::new("/usr/bin/getent")
+        .args(["passwd", &geteuid().as_raw().to_string()])
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(user.status.success());
+    let entry = std::str::from_utf8(&user.stdout)?;
+    let account = Path::new(entry.split(':').nth(5).unwrap_or_default());
+    check_protected(path, &resolved, root, [&home, account])?;
+    let meta = resolved.metadata()?;
+    ensure!(meta.is_dir() || meta.is_file());
+    Ok(resolved)
+}
+
+fn check_protected(path: &Path, resolved: &Path, root: &Path, homes: [&Path; 2]) -> Result<()> {
+    let mut protected = vec![
         root.to_owned(),
         "/var/run/docker.sock".into(),
         "/run/docker.sock".into(),
-    ] {
+    ];
+    for home in homes {
+        ensure!(home.is_absolute());
+        // Canonicalize the home first, even if .ssh or .config is absent.
+        for base in [home.to_owned(), home.canonicalize()?] {
+            protected.extend([base.join(".ssh"), base.join(".config")]);
+        }
+    }
+    for denied in protected {
         let real = denied.canonicalize().unwrap_or_else(|_| denied.clone());
         for blocked in [&denied, &real] {
-            for candidate in [path, resolved.as_path()] {
+            for candidate in [path, resolved] {
                 ensure!(!candidate.starts_with(blocked) && !blocked.starts_with(candidate));
             }
         }
     }
-    let meta = resolved.metadata()?;
-    ensure!(meta.is_dir() || meta.is_file());
-    Ok(resolved)
+    Ok(())
+}
+
+#[test]
+fn protects_login_home_and_socket_even_with_different_environment_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let homes = [dir.join("env"), dir.join("account")];
+    for home in &homes {
+        fs::create_dir(home).unwrap();
+    }
+    for path in [
+        homes[0].join(".ssh/id"),
+        homes[1].join(".config/sub"),
+        homes[1].clone(),
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/docker.sock"),
+    ] {
+        assert!(check_protected(&path, &path, &dir.join("state"), [&homes[0], &homes[1]]).is_err());
+    }
 }
 
 pub(super) struct Create {
