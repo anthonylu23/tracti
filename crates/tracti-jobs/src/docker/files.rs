@@ -370,7 +370,8 @@ pub(super) fn logs(
     let result = chunk(&mut counted, offset, limit, secrets);
     io::copy(&mut counted, &mut io::sink())?;
     let mut result = result?;
-    result.total = Some(u64::MAX - counted.limit());
+    // Only the requested band and its overlap were screened.
+    result.total = secrets.is_empty().then(|| u64::MAX - counted.limit());
     Ok(result)
 }
 

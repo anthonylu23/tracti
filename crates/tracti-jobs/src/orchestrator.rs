@@ -1305,9 +1305,9 @@ impl JobsApi for Orchestrator {
         if !(1..=MAX_CHUNK_BYTES).contains(&query.limit) {
             return Err(ApiError::invalid("log limit out of range"));
         }
-        let attempt = self
-            .store
-            .read(|db| Ok(db.get(id)?.attempts))?
+        let record = self.store.read(|db| db.get(id))?;
+        let attempt = record
+            .attempts
             .into_iter()
             .find(|a| a.id.number == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
@@ -1321,11 +1321,11 @@ impl JobsApi for Orchestrator {
                 limit: query.limit,
             },
         ) {
-            Ok(AgentReply::Logs(chunk))
-                if chunk.bytes.len() <= query.limit as usize
-                    && query.offset.checked_add(chunk.bytes.len() as u64)
-                        == Some(chunk.next_offset) =>
-            {
+            Ok(AgentReply::Logs(mut chunk)) if chunk.valid_for(query) => {
+                // Older workers counted bytes outside the screened band.
+                if !record.job.resolved.spec.secrets.is_empty() {
+                    chunk.total = None;
+                }
                 Ok(chunk)
             }
             Ok(AgentReply::NotFound) => Err(ApiError::not_found("worker has no such attempt")),

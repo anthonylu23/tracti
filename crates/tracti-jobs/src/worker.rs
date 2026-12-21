@@ -71,6 +71,7 @@ struct Local {
     starts: usize,
     unresolved: BTreeMap<AttemptId, Reservation>,
     fenced: BTreeSet<AttemptId>,
+    secret_jobs: BTreeSet<JobId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
     outputs: BTreeMap<JobId, BTreeMap<OutputPath, Vec<u8>>>,
     artifacts: BTreeSet<String>,
@@ -113,6 +114,7 @@ impl FakeWorker {
                 starts: 0,
                 unresolved: BTreeMap::new(),
                 fenced: BTreeSet::new(),
+                secret_jobs: BTreeSet::new(),
                 logs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
                 artifacts: BTreeSet::new(),
@@ -329,12 +331,16 @@ impl Local {
                     return Ok(AgentReply::NotFound);
                 }
                 let data = self.logs.get(&attempt).map_or(&[][..], Vec::as_slice);
-                AgentReply::Logs(chunk(data, offset, limit).unwrap_or_else(|| LogChunk {
+                let mut part = chunk(data, offset, limit).unwrap_or_else(|| LogChunk {
                     total: Some(data.len() as u64),
                     bytes: Vec::new(),
                     next_offset: offset,
                     eof: true,
-                }))
+                });
+                if self.secret_jobs.contains(&attempt.job) {
+                    part.total = None;
+                }
+                AgentReply::Logs(part)
             }
             OutputManifest { attempt } => {
                 if !self.containers.contains_key(&attempt) {
@@ -547,6 +553,9 @@ impl Local {
             started_at,
             exit: None,
         };
+        if !spec.secrets.is_empty() {
+            self.secret_jobs.insert(attempt.job);
+        }
         self.accepted.insert(attempt, container.digest.clone());
         self.unresolved
             .insert(attempt, container.reservation.clone());

@@ -364,6 +364,20 @@ pub struct LogChunk {
     pub eof: bool,
 }
 
+impl LogChunk {
+    /// Rotation can leave the requested offset past the end of this read.
+    pub fn valid_for(&self, query: &LogQuery) -> bool {
+        (1..=MAX_CHUNK_BYTES).contains(&query.limit)
+            && self.bytes.len() <= query.limit as usize
+            && query.offset.checked_add(self.bytes.len() as u64) == Some(self.next_offset)
+            && if self.bytes.is_empty() {
+                self.eof
+            } else {
+                self.total.is_none_or(|total| self.next_offset <= total)
+            }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactChunk {

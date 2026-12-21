@@ -1498,7 +1498,7 @@ fn secret_windows_touch_only_requested_bytes_and_cover_names() {
                 offset,
                 limit: n
             }),
-            AgentReply::Logs(_)
+            AgentReply::Logs(LogChunk { total: None, .. })
         ));
     }
     for offset in 2..5 {

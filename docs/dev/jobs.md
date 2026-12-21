@@ -940,8 +940,13 @@ also refer to the original bytes.
   offset and a limit from 1 through 65536. Replies return bytes, the next
   offset and an end-of-file flag. At or beyond the end of a log, return an
   empty chunk with the requested offset unchanged and `eof` set.
-  `LogChunk.total` is the byte count of the worker's current stream, absent
-  on older workers. To read the last N bytes, request one byte, subtract N
+  `LogChunk.total` describes one worker read, which a session can cache
+  across chunks. Omit it for jobs with secrets because screening covers
+  only the requested band and its overlap. Older workers may omit it too.
+  The orchestrator and client reject a nonempty chunk ending past its
+  total. An empty EOF past the total is valid after rotation. The same
+  offset can refer to different bytes even if the length stays the same.
+  To read the last N bytes when a total is present, request one byte, subtract N
   from the length with saturation at zero and read from there in bounded
   chunks. Rotation or new writes can change the length. Docker counts the
   stream it already drains without buffering the skipped bytes.

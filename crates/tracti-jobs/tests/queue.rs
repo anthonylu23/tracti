@@ -831,3 +831,42 @@ fn observed_devices_are_visible_even_on_a_cpu_only_worker() {
     assert!(gpus.iter().all(|gpu| !gpu.in_pool));
     assert_eq!(gpus[1].name.as_deref(), Some("Synthetic GPU"));
 }
+
+#[test]
+fn log_total_can_shrink_but_cannot_contradict_a_nonempty_chunk() {
+    struct Contradiction(Arc<FakeWorker>);
+    impl Worker for Contradiction {
+        fn call(&self, r: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(r)?;
+            if let AgentReply::Logs(c) = &mut response.reply
+                && c.bytes == b"bad"
+            {
+                c.total = Some(2);
+            }
+            Ok(response)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(Contradiction(w.clone())), settings());
+    q.add_node(&node("node")).unwrap();
+    let id = q.submit(&request("logs")).unwrap().id;
+    q.tick().unwrap();
+    let read = |offset| {
+        q.logs(
+            id,
+            &LogQuery {
+                attempt: 1,
+                offset,
+                limit: 10,
+            },
+        )
+    };
+    w.set_logs(attempt(id), b"long".to_vec());
+    let first = read(0).unwrap();
+    assert_eq!(first.total, Some(4));
+    w.set_logs(attempt(id), b"bad".to_vec());
+    let end = read(first.next_offset).unwrap();
+    assert!(end.eof && end.bytes.is_empty() && end.next_offset == 4 && end.total == Some(3));
+    assert!(read(0).is_err());
+}

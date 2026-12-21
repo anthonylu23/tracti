@@ -220,8 +220,10 @@ In JSON, `oom_evidence` is `inspect`, `event` or `unknown`. The legacy
 All commands except the protocol endpoint support `--json`. The token,
 public key and authorization line print as JSON strings. The CLI
 prints the API response. `logs` emits one compact JSON object per chunk
-with base64 bytes. Its optional `total` is the current byte length, so
-API clients can start a bounded tail read near the end. `run --json` streams logs on stderr and prints the
+with base64 bytes. Its optional `total` gives the length of one worker
+read for a bounded tail request. A session can reuse that read. Rotation
+can change the bytes at an offset even if the length stays the same.
+Jobs with secrets omit the length. `run --json` streams logs on stderr and prints the
 final job detail on stdout. An accepted removal prints JSON `null`,
 including when remote cleanup is still pending.
 
