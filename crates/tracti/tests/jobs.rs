@@ -974,3 +974,58 @@ fn manifest_caps_hashes_and_reports_truncation_without_fd_fanout() {
     }
     assert_eq!(list()["truncated"], true);
 }
+
+fn collect(l: &Launch) -> AgentCommand {
+    AgentCommand::Collect {
+        attempt: l.attempt,
+        digest: l.resolved.digest.clone(),
+    }
+}
+
+#[test]
+fn collection_repairs_closed_directories_without_following_links() {
+    let a = Agent::enrolled();
+    a.write("fault", "exit:0");
+    let l = job(1, "");
+    run_job(&a, &l);
+    let root = a.path("state/outputs/1");
+    fs::create_dir(root.join("locked")).unwrap();
+    a.write("state/outputs/1/locked/file", "data");
+    a.write("outside", "safe");
+    symlink(a.path("outside"), root.join("locked/link")).unwrap();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = a.call(collect(&l));
+    if root.exists() {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        if root.join("locked").exists() {
+            fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    assert_eq!(result, AgentReply::Collected);
+    assert!(!root.exists());
+    assert_eq!(fs::read(a.path("outside")).unwrap(), b"safe");
+}
+
+#[test]
+fn failed_cleanup_is_distinct_and_can_be_retried() {
+    let a = Agent::enrolled();
+    a.write("fault", "exit:0");
+    let l = job(1, "");
+    run_job(&a, &l);
+    fs::remove_dir(a.path("state/outputs/1")).unwrap();
+    a.write("state/outputs/1", "unexpected regular file");
+    assert!(
+        serde_json::to_value(a.call(collect(&l)))
+            .unwrap()
+            .get("output_cleanup_failed")
+            .is_some()
+    );
+    assert!(
+        fs::read_to_string(a.path("state/journal.json"))
+            .unwrap()
+            .contains("CleanupFailed")
+    );
+    fs::remove_file(a.path("state/outputs/1")).unwrap();
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+}

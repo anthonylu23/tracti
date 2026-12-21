@@ -2,15 +2,19 @@
 //! boundaries. Resolve every output lookup from a pinned directory fd.
 use anyhow::{Result, ensure};
 use rustix::{
-    fs::{Dir, Mode, OFlags, ResolveFlags, openat2},
+    fs::{AtFlags, Dir, Mode, OFlags, ResolveFlags, openat2, unlinkat},
     process::geteuid,
 };
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::File,
+    ffi::{CStr, CString},
+    fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::Path,
 };
 use tracti_model::jobs::*;
@@ -49,7 +53,16 @@ pub(super) fn secrets(
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(root.join("secrets.toml"))?;
+        .open(root.join("secrets.toml"))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+            {
+                anyhow::anyhow!("missing or linked secret store")
+            } else {
+                e.into()
+            }
+        })?;
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.uid() == geteuid().as_raw() && meta.mode() & 0o7777 == 0o600);
     ensure!(meta.len() <= MAX_FRAME_BYTES as u64);
@@ -132,6 +145,76 @@ fn open(root: &File, path: &OutputPath) -> io::Result<File> {
         CONTAINED,
     )?
     .into())
+}
+
+// O_PATH pins even a mode-000 directory. chmod via our own descriptor
+// works on kernels without fchmodat2(AT_EMPTY_PATH). No guest path is
+// resolved again after checking the type, owner and mount.
+fn repair(parent: impl AsFd, name: &CStr) -> io::Result<Dir> {
+    let pinned = File::from(openat2(
+        parent,
+        name,
+        OFlags::PATH | DIRECTORY,
+        Mode::empty(),
+        CONTAINED,
+    )?);
+    let meta = pinned.metadata()?;
+    if meta.uid() == geteuid().as_raw() && meta.mode() & 0o700 != 0o700 {
+        fs::set_permissions(
+            format!("/proc/self/fd/{}", pinned.as_raw_fd()),
+            fs::Permissions::from_mode(0o700),
+        )?;
+    }
+    Ok(Dir::new(openat2(
+        pinned,
+        ".",
+        OFlags::RDONLY | DIRECTORY,
+        Mode::empty(),
+        CONTAINED,
+    )?)?)
+}
+
+// Keep just the ancestors open. unlinkat removes links and special files
+// as directory entries, without opening or following them.
+pub(super) fn clean(state: &Path, job: JobId) -> io::Result<()> {
+    let parent = openat2(
+        File::open(state)?,
+        "outputs",
+        OFlags::RDONLY | DIRECTORY,
+        Mode::empty(),
+        CONTAINED,
+    )?;
+    let name = CString::new(job.0.to_string()).unwrap();
+    let root = match repair(&parent, &name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let mut stack = vec![(name, root)];
+    while let Some((_, dir)) = stack.last_mut() {
+        if let Some(entry) = dir.next() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            match unlinkat(dir.fd()?, name, AtFlags::empty()) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::ISDIR) => {
+                    let child = repair(dir.fd()?, name)?;
+                    stack.push((name.to_owned(), child));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            let (name, _) = stack.pop().unwrap();
+            let at = match stack.last() {
+                Some((_, dir)) => dir.fd()?,
+                None => parent.as_fd(),
+            };
+            unlinkat(at, name.as_c_str(), AtFlags::REMOVEDIR)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn manifest(root: &File, attempt: AttemptId, secrets: &Secrets) -> Result<AgentReply> {

@@ -148,6 +148,16 @@ pub(super) struct Owned {
     pub container: Container,
 }
 
+impl Owned {
+    pub fn collectible(&self) -> bool {
+        self.container.exit.is_some()
+            || matches!(
+                self.container.unconfirmed_status.as_deref(),
+                Some("dead" | "removing")
+            )
+    }
+}
+
 pub(super) struct Cli<'a> {
     pub program: &'a OsStr,
     pub root: &'a Path,

@@ -35,6 +35,10 @@ pub(super) enum Record {
         digest: String,
         reservation: Reservation,
     },
+    CleanupFailed {
+        digest: String,
+        errno: Option<i32>,
+    },
     Collected {
         digest: String,
     },
@@ -46,6 +50,7 @@ impl Record {
             Self::Fenced { accepted } => accepted.as_deref(),
             Self::Accepted { digest, .. }
             | Self::Collecting { digest, .. }
+            | Self::CleanupFailed { digest, .. }
             | Self::Collected { digest } => Some(digest),
         }
     }

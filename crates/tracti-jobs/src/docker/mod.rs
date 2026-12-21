@@ -453,7 +453,9 @@ impl Session<'_> {
             }
         } else if !matches!(
             record,
-            Some(Record::Collecting { .. } | Record::Collected { .. })
+            Some(
+                Record::Collecting { .. } | Record::Collected { .. } | Record::CleanupFailed { .. }
+            )
         ) {
             let accepted = if missing {
                 record.and_then(|r| r.digest().map(str::to_owned))
@@ -477,15 +479,23 @@ impl Session<'_> {
         let name = attempt.container_name();
         let owned = self.cli().find(attempt)?;
         match self.journal.attempts.get(&name) {
-            Some(Record::Collecting {
-                digest: expected, ..
-            }) if *expected == digest => {}
-            Some(Record::Collecting { .. }) => return Ok(AgentReply::Invalid),
+            Some(
+                Record::Collecting {
+                    digest: expected, ..
+                }
+                | Record::CleanupFailed {
+                    digest: expected, ..
+                },
+            ) => {
+                if *expected != digest {
+                    return Ok(AgentReply::Invalid);
+                }
+            }
             _ => {
                 let Some(item) = &owned else {
                     return Ok(AgentReply::NotFound);
                 };
-                if item.container.digest != digest || item.container.exit.is_none() {
+                if item.container.digest != digest || !item.collectible() {
                     return Ok(AgentReply::Invalid);
                 }
                 self.record(
@@ -497,21 +507,20 @@ impl Session<'_> {
                 )?;
             }
         }
-        if let Some(item) = owned {
-            ensure!(item.container.exit.is_some());
-            self.cli().remove(&item)?;
-        }
-        // Outputs belong to the job and can span attempts.
         let prefix = format!("tracti-{}-a", attempt.job.0);
-        if !self.journal.attempts.iter().any(|(k, v)| {
+        let last = !self.journal.attempts.iter().any(|(k, v)| {
             k != &name
                 && k.starts_with(&prefix)
                 && matches!(v, Record::Accepted { .. } | Record::Collecting { .. })
-        }) {
-            match fs::remove_dir_all(self.outputs(attempt)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+        });
+        if let Some(item) = owned {
+            ensure!(item.collectible());
+            self.cli().remove(&item)?;
+        }
+        if last && let Err(e) = files::clean(&self.root, attempt.job) {
+            let errno = e.raw_os_error();
+            self.record(attempt, Record::CleanupFailed { digest, errno })?;
+            return Ok(AgentReply::OutputCleanupFailed { attempt, errno });
         }
         self.record(attempt, Record::Collected { digest })?;
         Ok(AgentReply::Collected)
