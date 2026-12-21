@@ -45,7 +45,7 @@ if (root / 'observe-lock').exists():
             print(op, held, os.readlink('/proc/self/fd/0'), file=f)
 if mode == 'pause-' + op:
     (root / 'waiting').touch()
-    for _ in range(300):
+    for _ in range(2400 if op == 'create' else 300):
         if (root / 'resume').exists():
             break
         time.sleep(0.01)

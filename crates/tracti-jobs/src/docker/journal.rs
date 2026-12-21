@@ -76,7 +76,7 @@ impl Record {
 }
 
 impl Journal {
-    pub fn lock(root: &Path) -> Result<(File, Self)> {
+    fn prepare(root: &Path) -> Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -87,6 +87,34 @@ impl Journal {
             "invalid worker directory"
         );
         ensure!(meta.mode() & 0o077 == 0, "worker directory must be private");
+        Ok(())
+    }
+
+    // A rename publishes one complete version. A reader never opens
+    // journal.tmp or creates an identity without the writer lock.
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let state: Self = match File::open(root.join("journal.json")) {
+            Ok(file) => serde_json::from_reader(file)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            state.version == FORMAT_VERSION,
+            "unsupported worker journal format"
+        );
+        Ok(Some(state))
+    }
+
+    pub fn snapshot(root: &Path) -> Result<Self> {
+        Self::prepare(root)?;
+        match Self::read(root)? {
+            Some(journal) => Ok(journal),
+            None => Ok(Self::lock(root)?.1),
+        }
+    }
+
+    pub fn lock(root: &Path) -> Result<(File, Self)> {
+        Self::prepare(root)?;
         let lock = File::options()
             .read(true)
             .write(true)
@@ -94,9 +122,9 @@ impl Journal {
             .truncate(false)
             .open(root.join("launch.lock"))?;
         lock.lock()?;
-        let state = match File::open(root.join("journal.json")) {
-            Ok(file) => serde_json::from_reader(file)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+        let state = match Self::read(root)? {
+            Some(journal) => journal,
+            None => {
                 let mut bytes = [0; 16];
                 File::open("/dev/urandom")?.read_exact(&mut bytes)?;
                 let state = Self {
@@ -110,12 +138,7 @@ impl Journal {
                 state.save(root)?;
                 state
             }
-            Err(e) => return Err(e.into()),
         };
-        ensure!(
-            state.version == FORMAT_VERSION,
-            "unsupported worker journal format"
-        );
         Ok((lock, state))
     }
 

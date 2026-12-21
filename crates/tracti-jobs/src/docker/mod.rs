@@ -92,13 +92,17 @@ impl DockerWorker {
 
     fn lock(&self) -> Result<Session<'_>> {
         let (lock, journal) = Journal::lock(&self.root)?;
+        self.session(Some(lock), journal)
+    }
+
+    fn session(&self, lock: Option<File>, journal: Journal) -> Result<Session<'_>> {
         let settings = Settings::load(&self.config)?;
         Ok(Session {
             worker: self,
             root: self.root.canonicalize()?,
             retention: settings.retention(),
             policy: settings.worker,
-            lock: Some(lock),
+            lock,
             journal,
         })
     }
@@ -110,7 +114,11 @@ impl DockerWorker {
     }
 
     fn exchange(&self, request: AgentRequest) -> Result<AgentReply> {
-        let mut session = self.lock()?;
+        let mut session = if matches!(request.command, AgentCommand::Hello) {
+            self.session(None, Journal::snapshot(&self.root)?)?
+        } else {
+            self.lock()?
+        };
         let correct_target = match &request.worker_id {
             Some(id) => id == &session.journal.worker_id,
             None => matches!(request.command, AgentCommand::Hello),
@@ -131,10 +139,20 @@ impl DockerWorker {
         }
         match request.command {
             AgentCommand::Hello => {
-                session.unlock();
                 let status = session.status(&mut Containers::new())?;
+                // A concurrent enrollment may have committed during Docker info.
+                // Never advertise a different controller's capabilities.
+                let current = Journal::snapshot(&self.root)?;
+                ensure!(current.worker_id == session.journal.worker_id);
+                if current
+                    .controller
+                    .as_ref()
+                    .is_some_and(|id| id != &controller)
+                {
+                    return Ok(AgentReply::Refused(PendingReason::ControllerMismatch));
+                }
                 let mut caps = status.capabilities;
-                caps.enrolled = Some(status.controller_id.is_some());
+                caps.enrolled = Some(current.controller.is_some());
                 caps.nvidia_registered = status.nvidia_runtime_registered;
                 Ok(AgentReply::Hello(caps))
             }

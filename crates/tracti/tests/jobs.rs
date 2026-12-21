@@ -2123,3 +2123,83 @@ fn docker_stop_reports_the_confirmed_start_and_worker_clock() {
     );
     assert!(response["worker_now"].is_string());
 }
+
+#[test]
+fn hello_answers_while_create_holds_launch_lock_past_probe_deadline() {
+    use std::time::{Duration, Instant};
+    let a = Agent::enrolled();
+    a.write("fault", "pause-create");
+    a.write("observe-lock", "");
+    std::thread::scope(|scope| {
+        let launch = scope.spawn(|| a.launch(1, ""));
+        let start = Instant::now();
+        while !a.path("waiting").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = Instant::now();
+        let hello = scope.spawn(|| (a.call(AgentCommand::Hello), before.elapsed()));
+        std::thread::sleep(Duration::from_secs(16));
+        let replied = hello.is_finished();
+        let held = !launch.is_finished();
+        a.write("resume", "");
+        assert!(matches!(
+            launch.join().unwrap(),
+            AgentReply::Launched { .. }
+        ));
+        let (answer, latency) = hello.join().unwrap();
+        assert!(matches!(answer,AgentReply::Hello(c) if c.enrolled==Some(true)));
+        assert!(latency < Duration::from_secs(15), "Hello took {latency:?}");
+        let locks = fs::read_to_string(a.path("locks")).unwrap();
+        assert!(
+            locks.contains("create True") && locks.contains("start True"),
+            "{locks}"
+        );
+        assert!(
+            held && replied,
+            "Hello waited behind create, elapsed {:?}",
+            before.elapsed()
+        );
+    });
+}
+
+#[test]
+fn worker_terminal_escapes_identifier() {
+    let a = Agent::enrolled();
+    let p = a.path("state/journal.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    journal["worker_id"] = "id\u{202e}é".into();
+    fs::write(p, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let out = a.cmd().arg("worker").output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("id\\u{202e}é")
+    );
+}
+
+#[test]
+fn hello_rechecks_enrollment_after_status() {
+    let a = Agent::new(false);
+    a.write("fault", "pause-info");
+    std::thread::scope(|scope| {
+        let mut foreign = a.request(AgentCommand::Hello);
+        foreign.controller_id = "other".into();
+        let agent = &a;
+        let probe = scope.spawn(move || agent.send(&foreign));
+        for _ in 0..200 {
+            if a.path("waiting").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(a.path("waiting").exists());
+        assert_eq!(a.call(AgentCommand::Enroll), AgentReply::Enrolled);
+        a.write("resume", "");
+        assert_eq!(
+            probe.join().unwrap(),
+            AgentReply::Refused(PendingReason::ControllerMismatch)
+        );
+    });
+}
