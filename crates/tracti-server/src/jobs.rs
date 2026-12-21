@@ -25,10 +25,16 @@ use tower::ServiceExt;
 use tracti_engine::tailnet::{self, Caller};
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
+const REFRESH: Duration = Duration::from_millis(100);
+const MAX_AGE: Duration = Duration::from_secs(1);
+const WORKERS: usize = 16;
+const DELAYS: usize = 32;
+const CONNECTIONS: usize = 256;
+const HEADERS: Duration = Duration::from_secs(10);
 type Api = dyn JobsApi + Send + Sync;
 struct Service {
     api: Arc<Api>,
-    token: Box<dyn Fn() -> Option<[u8; 64]> + Send + Sync>,
+    token: Mutex<(Instant, Option<[u8; 64]>)>,
 }
 #[derive(Clone)]
 pub struct JobRoutes(Arc<Inner>);
@@ -39,6 +45,9 @@ struct Inner {
     identify_owner: Identify,
     callers: Mutex<HashMap<IpAddr, Attempts>>,
     permits: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
+    delayed: Semaphore,
+    enabled: tokio::sync::watch::Sender<bool>,
 }
 struct Attempts {
     start: Instant,
@@ -60,25 +69,56 @@ impl JobRoutes {
             identify_owner,
             callers: Mutex::default(),
             permits: Arc::new(Semaphore::new(32)),
+            workers: Arc::new(Semaphore::new(WORKERS)),
+            delayed: Semaphore::new(DELAYS),
+            enabled: tokio::sync::watch::channel(false).0,
         }))
     }
-    /// Called only by the enabled companion. Read the pinned private
-    /// credential anew per request so rotation works without a restart.
+    /// Called only by the enabled companion. Refresh the credential on
+    /// one dedicated thread, independent of incoming traffic.
     pub fn enable(
         &self,
         api: Arc<Api>,
         token: impl Fn() -> Option<[u8; 64]> + Send + Sync + 'static,
         allow_unspecified: bool,
     ) -> bool {
-        (!self.0.unspecified || allow_unspecified)
-            && self
+        if (self.0.unspecified && !allow_unspecified) || self.0.service.get().is_some() {
+            return false;
+        }
+        let first = (Instant::now(), token());
+        let weak = Arc::downgrade(&self.0);
+        if std::thread::Builder::new()
+            .name("jobs-credential".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(REFRESH);
+                    let Some(inner) = weak.upgrade() else { break };
+                    // Never hold the comparison lock during I/O. A stalled reader
+                    // cannot extend the lifetime of the previous credential.
+                    let next = (Instant::now(), token());
+                    if let Some(service) = inner.service.get() {
+                        *service.token.lock().unwrap() = next;
+                    }
+                }
+            })
+            .is_err()
+            || self
                 .0
                 .service
                 .set(Service {
                     api,
-                    token: Box::new(token),
+                    token: Mutex::new(first),
                 })
-                .is_ok()
+                .is_err()
+        {
+            return false;
+        }
+        self.0.enabled.send_replace(true);
+        true
+    }
+
+    pub(crate) fn activation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.enabled.subscribe()
     }
 
     pub(crate) fn router(self, usage: Router, hosts: Arc<Vec<String>>) -> Router {
@@ -202,11 +242,27 @@ fn forbidden() -> Failure {
 }
 type Params = HashMap<String, String>;
 
-async fn denial(inner: &Inner, ip: IpAddr) -> Failure {
+async fn denial(inner: &Inner, ip: IpAddr) -> Response {
+    let mut reply = forbidden().into_response();
     if inner.throttled(ip) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(_slot) = inner.delayed.try_acquire() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        } else {
+            reply.headers_mut().insert(
+                header::CONNECTION,
+                header::HeaderValue::from_static("close"),
+            );
+        }
     }
-    forbidden()
+    reply
+}
+
+fn worker_call(path: &str, method: &Method) -> bool {
+    use routes::*;
+    matches!(
+        path,
+        PLAN | LOGS | MANIFEST | OUTPUT | PROBE | FORCE_RESOLVE_LOST
+    ) || (path == NODE && *method == Method::PUT)
 }
 
 async fn handle(
@@ -245,31 +301,41 @@ async fn handle(
     let write = !matches!(method, Method::GET | Method::HEAD);
     let inner = jobs.0.clone();
     let Some(credential) = provided else {
-        return Err(denial(&inner, ip).await);
+        return Ok(denial(&inner, ip).await);
     };
-    let check = inner.clone();
-    let valid = tokio::task::spawn_blocking(move || {
-        (check.service.get()?.token)().map(|v| bool::from(v.ct_eq(&credential)))
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if !valid || !allowed(route.as_str(), &method) {
-        return Err(denial(&inner, ip).await);
+    let service = inner.service.get().ok_or_else(forbidden)?;
+    let (at, current) = *service.token.lock().unwrap();
+    if at.elapsed() >= MAX_AGE
+        || !current.is_some_and(|v| bool::from(v.ct_eq(&credential)))
+        || !allowed(route.as_str(), &method)
+    {
+        return Ok(denial(&inner, ip).await);
     }
-    // No body is read and no work permit is held on the failed bearer path.
-    let permit = inner
-        .permits
+    let pool = if worker_call(route.as_str(), &method) {
+        &inner.workers
+    } else {
+        &inner.permits
+    };
+    let permit = pool
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::unavailable("job service busy"))?;
-    let (caller, permit) =
-        tokio::task::spawn_blocking(move || inner.check(ip, write).map(|c| (c, permit)))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(forbidden)?;
+    let (caller, permit) = if ip.is_loopback() {
+        (inner.check(ip, write).ok_or_else(forbidden)?, permit)
+    } else {
+        // Even a valid bearer with an ineligible owner never uses the
+        // blocking pool shared with usage. Keep the permit through disconnect.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let check = inner.clone();
+        std::thread::Builder::new()
+            .name("jobs-identity".into())
+            .spawn(move || {
+                let _ = tx.send((check.check(ip, write), permit));
+            })
+            .map_err(|_| forbidden())?;
+        let (caller, permit) = rx.await.map_err(|_| forbidden())?;
+        (caller.ok_or_else(forbidden)?, permit)
+    };
     if matches!(method, Method::PUT | Method::POST)
         && !req
             .headers()
@@ -295,7 +361,12 @@ async fn handle(
     .await
     .map_err(|_| invalid())?
     .map_err(|_| invalid())?;
-    let api = jobs.0.service.get().ok_or_else(forbidden)?.api.clone();
+    // Recheck rotation after identity and a potentially slow upload.
+    let (at, current) = *service.token.lock().unwrap();
+    if at.elapsed() >= MAX_AGE || !current.is_some_and(|v| bool::from(v.ct_eq(&credential))) {
+        return Ok(denial(&inner, ip).await);
+    }
+    let api = service.api.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         dispatch(
@@ -460,3 +531,46 @@ fn identify_owner(_: IpAddr) -> Option<Caller> {
 }
 #[cfg(test)]
 mod tests;
+
+// Axum's default HTTP/1 builder installs no header timer. Only switch
+// accept loops once the companion has actually published its API.
+pub(crate) async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    stopped: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        server::graceful::GracefulShutdown,
+        service::TowerToHyperService,
+    };
+    let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let drain = GracefulShutdown::new();
+    tokio::pin!(stopped);
+    loop {
+        let accepted = tokio::select! {
+            _=&mut stopped => break,
+            result=listener.accept()=>result,
+        };
+        let Ok((socket, addr)) = accepted else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let service =
+            TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(addr))));
+        let conn = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADERS)
+            .serve_connection(TokioIo::new(socket), service);
+        let connection = drain.watch(conn);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = connection.await;
+        });
+    }
+    drain.shutdown().await;
+    Ok(())
+}

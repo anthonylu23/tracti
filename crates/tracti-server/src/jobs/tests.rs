@@ -203,7 +203,9 @@ impl Fixture {
             },
         ));
         rt.spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            super::serve(listener, app, std::future::pending())
+                .await
+                .unwrap();
         });
         Self {
             _rt: rt,
@@ -324,7 +326,7 @@ fn limits_rotation_and_slow_calls_leave_usage_available() {
         assert!(jobs.enable(f.stub.clone(), || Some(TOKEN), true));
     }
     f.enable();
-    for _ in 0..16 {
+    for _ in 0..17 {
         assert_eq!(f.raw("GET", "jobs", OWNER, "", "").0, 403);
     }
     assert!(
@@ -413,4 +415,115 @@ fn admission_precedes_method_fallback_and_slow_bodies_need_authentication() {
     assert_eq!(f.raw("GET", "jobs", local, "", "").0, 403);
     assert_eq!(f.raw("GET", "jobs", local, &auth(), "").0, 503);
     assert_eq!(f.raw("GET", "status", local, "", "").0, 200);
+}
+
+#[test]
+fn failed_bearers_do_not_read_the_token_on_request_threads() {
+    let f = Fixture::new();
+    let reads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let seen = reads.clone();
+    let caller = std::thread::current().id();
+    assert!(f.jobs.enable(
+        f.stub.clone(),
+        move || {
+            if std::thread::current().id() != caller {
+                seen.lock()
+                    .unwrap()
+                    .insert(std::thread::current().name().unwrap_or_default().to_owned());
+            }
+            Some(TOKEN)
+        },
+        false
+    ));
+    for _ in 0..17 {
+        assert_eq!(
+            f.raw(
+                "GET",
+                "jobs",
+                OWNER,
+                &auth().replace(&"a".repeat(64), &"b".repeat(64)),
+                ""
+            )
+            .0,
+            403
+        );
+    }
+    assert!(
+        f.raw("GET", "jobs", OWNER, &auth(), "")
+            .1
+            .contains("dispatched list")
+    );
+    assert!(
+        reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|name| name == "jobs-credential")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_headers_expire_and_excess_denials_close() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(super::serve(
+        listener,
+        Router::new(),
+        std::future::pending(),
+    ));
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(b"GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    // Virtual time advances only once the connection is waiting for I/O.
+    socket.read_to_end(&mut buf).await.unwrap();
+    assert!(buf.is_empty() || buf.starts_with(b"HTTP/1.1 408"));
+    let routes = JobRoutes::production(&[], "server".into());
+    let ip = OWNER.parse().unwrap();
+    for _ in 0..16 {
+        assert!(!routes.0.throttled(ip));
+    }
+    let _full = routes.0.delayed.try_acquire_many(DELAYS as u32).unwrap();
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        denial(&routes.0, ip).await.headers()[header::CONNECTION],
+        "close"
+    );
+    assert_eq!(now, tokio::time::Instant::now());
+}
+
+#[test]
+fn saturated_worker_calls_leave_queue_and_usage_live() {
+    let f = Fixture::new();
+    f.enable();
+    let mut sockets = vec![];
+    for _ in 0..WORKERS {
+        let mut socket = TcpStream::connect(f.addr).unwrap();
+        write!(socket,"POST /v1/jobs/probe-nodes HTTP/1.1\r\nHost: localhost\r\nX-Test-Ip: {OWNER}\r\n{}Content-Type: application/json\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",auth()).unwrap();
+        let mut ready = [0; 25];
+        socket.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+        sockets.push(socket);
+    }
+    assert_eq!(
+        f.raw("POST", "jobs/probe-nodes", OWNER, &auth(), "null").0,
+        503
+    );
+    assert_eq!(f.jobs.0.permits.available_permits(), 32);
+    for (m, path) in [
+        ("GET", "jobs"),
+        ("GET", "jobs/1"),
+        ("GET", "jobs/nodes"),
+        ("POST", "jobs/1/cancel"),
+    ] {
+        assert!(
+            f.raw(m, path, OWNER, &auth(), "null")
+                .1
+                .contains("dispatched")
+        );
+    }
+    assert_eq!(f.raw("GET", "status", OWNER, "", "").0, 200);
 }

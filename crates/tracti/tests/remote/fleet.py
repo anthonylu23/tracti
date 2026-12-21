@@ -611,6 +611,18 @@ try:
     old = token
     token = call('token', '--rotate', host=server).stdout.strip()
     assert token != old
+    # Wait for the periodic reader to observe the new credential. A
+    # successful new request must be followed by denial of the old one.
+    while True:
+        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn.request('GET', '/v1/jobs', headers={'Authorization': 'Bearer ' + token.decode()})
+        reply = conn.getresponse()
+        reply.read()
+        conn.close()
+        if reply.status == 200:
+            break
+        assert reply.status == 403
+        time.sleep(.02)
     call('list', status=1)
     call('remote', 'add', url, stdin=token)
     if scenario == 'fake':

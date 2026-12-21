@@ -158,10 +158,41 @@ pub async fn serve_on(
     state: ServerState,
 ) -> std::io::Result<()> {
     let stopped = state.stopped();
-    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stopped)
-        .await
+    let Some(jobs) = state.jobs.as_ref() else {
+        let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+        return axum::serve(listener, app)
+            .with_graceful_shutdown(stopped)
+            .await;
+    };
+    let mut active = jobs.activation();
+    if *active.borrow() {
+        return crate::jobs::serve(listener, router(state), stopped).await;
+    }
+    // While the companion opens its DB, run the same usage-only Axum
+    // service as a disabled installation. Never publish jobs to a socket
+    // accepted without the connection budget and HTTP header timer.
+    let mut usage = state.clone();
+    usage.jobs = None;
+    let app = router(usage).into_make_service_with_connect_info::<SocketAddr>();
+    let socket = listener.into_std()?;
+    let previous = tokio::net::TcpListener::from_std(socket.try_clone()?)?;
+    let mut switching = active.clone();
+    let shutdown = state.stopped();
+    let original = axum::serve(previous, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! { _=shutdown=>(), _=switching.wait_for(|v|*v)=>() }
+        })
+        .into_future();
+    let enabled = async move {
+        tokio::select! {
+            _=state.stopped()=>return Ok(()),
+            _=active.wait_for(|v| *v)=>(),
+        }
+        let listener = tokio::net::TcpListener::from_std(socket)?;
+        crate::jobs::serve(listener, router(state), stopped).await
+    };
+    let (old, new) = tokio::join!(original, enabled);
+    old.and(new)
 }
 
 /// An [`ApiError`] with its HTTP status.
