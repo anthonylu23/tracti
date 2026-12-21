@@ -14,7 +14,7 @@ use tracti_model::jobs::*;
 pub struct ProcessWorker {
     executable: PathBuf,
     #[cfg(test)]
-    expiry: Option<PathBuf>,
+    script: Option<PathBuf>,
 }
 
 impl ProcessWorker {
@@ -22,12 +22,18 @@ impl ProcessWorker {
         Self {
             executable,
             #[cfg(test)]
-            expiry: None,
+            script: None,
         }
     }
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.executable);
+        // Test fixtures are data for a stable interpreter. Neither writing
+        // nor reaping a script races another thread's exec of that path.
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            cmd.arg(script);
+        }
         cmd.args(["jobs", "agent"])
             // Ctrl-C belongs to the foreground client, which issues Stop.
             .process_group(0)
@@ -67,7 +73,11 @@ impl ProcessWorker {
         drop(writer);
         while Instant::now() < deadline {
             #[cfg(test)]
-            if self.expiry.as_ref().is_some_and(|p| p.exists()) {
+            if self
+                .script
+                .as_ref()
+                .is_some_and(|p| p.with_extension("expired").exists())
+            {
                 break;
             }
             if !eof {
@@ -140,12 +150,12 @@ impl Worker for ProcessWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     #[test]
     fn only_one_complete_bounded_response_and_a_clean_exit_count() {
         let dir = tempfile::tempdir().unwrap();
-        let mut agent = ProcessWorker::local(dir.path().join("agent"));
+        let missing = ProcessWorker::local(dir.path().join("missing"));
         let mut req = AgentRequest {
             protocol: JOBS_AGENT_PROTOCOL,
             request_id: 5,
@@ -153,7 +163,11 @@ mod tests {
             controller_id: "test".into(),
             command: AgentCommand::Enroll,
         };
-        assert_eq!(agent.call(req.clone()), Err(TransportError::Unreachable));
+        assert_eq!(missing.call(req.clone()), Err(TransportError::Unreachable));
+        let agent = ProcessWorker {
+            executable: "/usr/bin/python3".into(),
+            script: Some(dir.path().join("agent")),
+        };
         for body in [
             "sys.stdout.write(reply[:-2])",
             "print('garbage')",
@@ -161,7 +175,7 @@ mod tests {
             "print(reply); print(reply)",
             "print(reply); sys.exit(1)",
             "print(reply.replace('5','6'))",
-            "print(reply, flush=True); open(sys.argv[0]+'-expired','w'); time.sleep(600)",
+            "print(reply, flush=True); open(sys.argv[0]+'.expired','w'); time.sleep(600)",
             "print(reply)",
         ] {
             let script = format!(
@@ -172,16 +186,14 @@ sys.stdin.read()
 reply='{{"protocol":1,"request_id":5,"reply":"enrolled"}}'
 {body}"#
             );
-            fs::write(&agent.executable, script).unwrap();
-            fs::set_permissions(&agent.executable, fs::Permissions::from_mode(0o700)).unwrap();
-            agent.expiry = Some(dir.path().join("agent-expired"));
+            fs::write(agent.script.as_ref().unwrap(), script).unwrap();
             let result = agent.call(req.clone());
             if body == "print(reply)" {
                 assert_eq!(result.unwrap().reply, AgentReply::Enrolled);
             } else {
-                assert_eq!(result, Err(TransportError::Lost));
+                assert_eq!(result, Err(TransportError::Lost), "{body}");
             }
-            let _ = fs::remove_file(agent.expiry.as_ref().unwrap());
+            let _ = fs::remove_file(dir.path().join("agent.expired"));
         }
         req.controller_id = "a".repeat(MAX_FRAME_BYTES);
         assert_eq!(agent.call(req), Err(TransportError::InvalidFrame));
@@ -192,7 +204,7 @@ reply='{{"protocol":1,"request_id":5,"reply":"enrolled"}}'
 mod recovery {
     use super::*;
     use crate::{FakeWorker, Orchestrator, parse_yaml};
-    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+    use std::{fs, sync::Arc};
 
     // Lose the response *after* a durable side effect. A fresh inventory
     // must adopt the container without issuing a second launch.
@@ -231,10 +243,9 @@ with open(sys.argv[0]+'.fds','w') as out:
                 ),
             )
             .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
             let process = ProcessWorker {
-                expiry: Some(script.with_extension("expired")),
-                executable: script.clone(),
+                script: Some(script.clone()),
+                executable: "/usr/bin/python3".into(),
             };
             let worker = Arc::new(FakeWorker::new(
                 WorkerPolicy {
