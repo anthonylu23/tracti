@@ -1290,11 +1290,20 @@ fn late_dns_label_is_accepted_without_startup_hosts() {
     for host in ["QUEUE:7879", "queue.ours.ts.net"] {
         assert!(job_host(host, &[], Some("queue.ours.ts.net")));
     }
-    assert!(!job_host(
+    for host in [
+        "",
+        ".ours.ts.net",
+        "queue..ts.net",
         "queue.other.ts.net",
-        &[],
-        Some("queue.ours.ts.net")
-    ));
+        "queue2",
+        "aqueue",
+        "que",
+        "eue",
+        "queue.",
+        "queue.ours.ts.net.",
+    ] {
+        assert!(!job_host(host, &[], Some("queue.ours.ts.net")), "{host}");
+    }
 }
 
 #[test]

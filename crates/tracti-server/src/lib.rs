@@ -128,7 +128,9 @@ pub fn serve_with_jobs<G>(
     let db = engine.db_path().display().to_string();
     let mut hosts: Vec<String> = me.iter().map(|n| n.name.clone()).collect();
     hosts.push(engine_host.clone());
-    let (publisher, jobs) = jobs::channel(engine_host, hosts.clone());
+    // Only the usage guard uses the startup tailnet label. Jobs learns
+    // both forms of its MagicDNS name from one running status.
+    let (publisher, jobs) = jobs::channel(engine_host.clone(), vec![engine_host]);
     let state = ServerState::new(SharedEngine::new(engine), Gate::tailscale(allowed.clone()))
         .with_hosts(hosts);
 

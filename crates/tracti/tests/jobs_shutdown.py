@@ -83,17 +83,21 @@ def late_magicdns(stall):
     fake.write_text("""#!/bin/sh
 cd "${0%/*}" || exit 1
 [ "$*" = 'status --json' ] || exit 1
-[ -f ready ] || exit 1
+if [ ! -f ready ]; then
+    printf '{"BackendState":"%s","Self":{"DNSName":"cached.ours.ts.net."}}\n' "$INITIAL_STATE"
+    exit 0
+fi
 echo $$ >> retries
 if [ -f stall ]; then
     sleep 15 &
     echo "$$ $!" > pids
     wait
 fi
-echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
+echo '{"BackendState":"Running","Self":{"DNSName":"queue.ours.ts.net."}}'
 """)
     fake.chmod(0o700)
-    with server(TRACTI_TAILSCALE=str(fake)) as proc:
+    initial = 'NeedsLogin' if stall else 'Stopped'
+    with server(TRACTI_TAILSCALE=str(fake), INITIAL_STATE=initial) as proc:
         request_headers = headers.copy()
 
         def status(host):
@@ -102,6 +106,7 @@ echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
                 return conn.getresponse().status
 
         assert status('queue.ours.ts.net') == status('queue.other.ts.net') == 403
+        assert [status(host) for host in ('cached', 'cached.ours.ts.net')] == [403, 403], initial
         if stall:
             (root / 'stall').touch()
         (root / 'ready').touch()
@@ -114,7 +119,9 @@ echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
         if not stall:
             until(lambda: status('Queue.Ours.ts.net:7878') == 200)
             assert status('QUEUE:7879') == 200
-            assert status('queue.other.ts.net') == 403
+            for host in ('cached', 'cached.ours.ts.net', 'queue.other.ts.net', 'queueing',
+                         'myqueue', 'queue..ts.net', 'queue.', 'queue.ours.ts.net.'):
+                assert status(host) == 403, host
             assert len((root / 'retries').read_text().splitlines()) == 1
             return
         until(lambda: (root / 'pids').exists() and (root / 'pids').read_text())

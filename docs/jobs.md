@@ -737,7 +737,8 @@ that host name.
 
 Job routes accept a request only with a single Host header naming an IP
 literal, `localhost`, the server's host name, its MagicDNS label or the
-full name that Tailscale reports. If the full name is unknown when the
+full name that Tailscale reports while running. Omit the trailing dot
+when using a MagicDNS name. If the full name is unknown when the
 job routes open, the server retries about every 30 seconds. It accepts
 both the full name and its short label as soon as it learns them. The
 server keeps the first full name it learns until it restarts, so restart

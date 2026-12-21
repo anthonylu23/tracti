@@ -172,8 +172,7 @@ impl JobRoutes {
 
 const WINDOW: Duration = Duration::from_secs(60);
 impl Inner {
-    // The usage engine supplies only the short label. Never discover
-    // or replace the exact local name on a request thread.
+    // Discover the exact local name off the request path.
     fn learn_dns_name(&self, tick: impl FnMut()) {
         let Some(bin) = tracti_tailnet::tailscale_bin() else {
             return;
@@ -188,9 +187,10 @@ impl Inner {
             tracti_tailnet::read(&bin, args, end)
         };
         if let Some(status) = status
+            && status["BackendState"] == "Running"
             && let Some(name) = status["Self"]["DNSName"].as_str()
         {
-            let name = name.trim_end_matches('.');
+            let name = name.strip_suffix('.').unwrap_or(name);
             if name.contains('.') && name.split('.').all(|label| !label.is_empty()) {
                 let _ = self.dns_name.set(name.to_owned());
             }

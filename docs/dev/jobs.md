@@ -242,8 +242,12 @@ Reject browser origins, unrecognized hosts and proxy markers, including
 forwarded and Tailscale user headers. Require exactly one Host. Match
 `localhost`, IP literals (bracket IPv6), an exact local host name, the
 local MagicDNS label or the full `Self.DNSName`. Read bounded Tailscale
-status at publication. While the name is unknown, the credential thread
-retries at least 30 seconds after the previous lookup finishes. It keeps
+status at publication. Only use a full name from a running backend with
+no empty labels. Strip one final dot from the reported name and reject
+a trailing dot in the Host header. The usage server's startup tailnet
+label does not enter the jobs list. While the name is unknown, the
+credential thread retries at least 30 seconds after the previous lookup
+finishes. It keeps
 refreshing the token while polling status. Shutdown closes lookup
 admission and kills active lookup process groups. On Linux and macOS,
 even a normal exit triggers group cleanup before reaping the leader.
