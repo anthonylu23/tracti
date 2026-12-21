@@ -17,3 +17,8 @@ pub use input::{parse_yaml, resolve};
 pub use orchestrator::Orchestrator;
 pub use state::{attempt_transition, job_transition};
 pub use worker::{Clock, FakeWorker, LaunchFault, TransportError, Worker};
+
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(target_os = "linux")]
+pub use process::ProcessWorker;
