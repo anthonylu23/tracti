@@ -2,7 +2,7 @@
 
 Usage reads scan new local log data (`--no-scan` skips it), pull new data
 from [configured peers](multi-machine.md) (`--no-pull` skips it), and
-refresh prices and plan meters when due. By default prices refresh daily
+refresh prices and plan meters when due. By default prices refresh hourly
 and meter readings after five minutes. Pass `--no-poll` to skip both
 automatic checks (see [privacy.md](privacy.md)).
 Every command takes `--json`, which prints the
@@ -68,8 +68,10 @@ and writes, exceeds the listed threshold. Antigravity reports no Gemini
 cache writes, so a missing write price there has no effect.
 
 Local usage reads, `tracti pricing`, the TUI, desktop and server check
-[models.dev](privacy.md#model-prices) for new prices once a day per
-provider. An unavailable provider is retried after 15 minutes. Tracti
+[models.dev](privacy.md#model-prices) for new prices once an hour per
+provider, so a new model is priced soon after models.dev lists it. Until
+then its requests are left out of the cost and the model is named below
+the table. An unavailable provider is retried after 15 minutes. Tracti
 keeps the last usable rate for a missing or incomplete model, with the
 bundled tables available even on the first offline run. A matching entry
 in your [pricing file](configuration.md#pricing) takes priority.

@@ -1,7 +1,7 @@
 //! Rendering of efficiency stats.
 
 use crate::fmt;
-use crate::render::{Names, right, table};
+use crate::render::{Names, right, table, unpriced_models};
 use anyhow::Result;
 use tracti_model::{EfficiencyRow, EfficiencyTable, ModelShare, TractiApi};
 
@@ -128,8 +128,9 @@ pub fn efficiency(engine: &dyn TractiApi, t: &EfficiencyTable) -> Result<()> {
     }
     if t.total.unpriced_requests > 0 {
         println!(
-            "* {} request(s) use models with no known price; they are excluded from cost and savings (see `tracti pricing`)",
-            t.total.unpriced_requests
+            "* {} request(s) use models with no known price{}; they are excluded from cost and savings (see `tracti pricing`)",
+            t.total.unpriced_requests,
+            unpriced_models(engine, t.query.from, t.query.to, &t.query.filter)
         );
     }
     Ok(())

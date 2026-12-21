@@ -561,8 +561,13 @@ OpenAI prices native IDs. OpenRouter prices exact `vendor/model` IDs,
 without date or effort suffix removal. Use `feed.url` to distinguish
 the two Codex tables. The cached keys for the original three catalogs
 stay unchanged, with `openrouter` added as a fourth key.
-Each catalog is due after 24 hours, or 15 minutes
-after failure. A one-minute lease in SQLite `meta` coordinates clients.
+Each catalog is due after an hour, or 15 minutes
+after failure. The check sends the ETag of the last accepted download, and
+a 304 confirms the stored quotes. Rates can have a start date and only the
+ones in effect are stored, so the first check of each UTC day sends no ETag
+and downloads the catalog again. So do an explicit refresh, a changed
+baseline and a cache with damaged quotes.
+A one-minute lease in SQLite `meta` coordinates clients.
 The engine downloads in parallel outside the transaction, then checks the
 lease again before publishing. Missing IDs or incomplete replacements
 keep their previous rates. The local `pricing:models.dev:v2` record holds

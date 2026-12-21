@@ -44,7 +44,7 @@ pub struct ServeOptions {
     /// Peers to pull from, and how often.
     pub peers: Vec<PeerConfig>,
     pub pull_interval: Duration,
-    /// Refresh prices daily. Poll plan usage after each pull, at most
+    /// Refresh prices hourly. Poll plan usage after each pull, at most
     /// every `[meters] min_interval_secs`.
     pub poll_meters: bool,
 }

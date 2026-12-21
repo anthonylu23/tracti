@@ -34,7 +34,7 @@ session_titles = true
 # [accounts."antigravity:g-0123456789abcdef"]
 # label = "gemini"
 
-# Prices refresh daily from models.dev. Set auto_refresh to false for
+# Prices refresh hourly from models.dev. Set auto_refresh to false for
 # manual updates only (tracti pricing --refresh). A matching entry in
 # file takes priority over all other rates, in the format of pricing/*.toml.
 # [pricing]

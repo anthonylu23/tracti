@@ -60,7 +60,7 @@ pub struct Background {
     pub peers: PeerSource,
     /// Pull `peers` (nothing to do without any).
     pub pull: bool,
-    /// Refresh prices daily. Poll plan meters at most every
+    /// Refresh prices hourly. Poll plan meters at most every
     /// `[meters] min_interval_secs` when no machine has a fresh reading.
     pub poll: bool,
     pub every: Duration,

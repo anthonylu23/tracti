@@ -50,8 +50,23 @@ fn name(provider: FeedId) -> &'static str {
     }
 }
 
-pub(super) fn fetch(provider: FeedId) -> Result<Vec<u8>, &'static str> {
-    let mut response = ureq::get(url(provider))
+/// What the server sent for one catalog.
+pub(crate) enum Fetched {
+    /// The catalog still matches the ETag sent with the request.
+    Unchanged,
+    Body {
+        data: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+/// Download a catalog, or learn that it still matches `etag`.
+pub(super) fn fetch(provider: FeedId, etag: Option<&str>) -> Result<Fetched, &'static str> {
+    let mut request = ureq::get(url(provider));
+    if let Some(etag) = etag {
+        request = request.header("If-None-Match", etag);
+    }
+    let mut response = request
         .config()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(5)))
@@ -59,10 +74,19 @@ pub(super) fn fetch(provider: FeedId) -> Result<Vec<u8>, &'static str> {
         .build()
         .call()
         .map_err(|_| "unavailable")?;
+    if response.status() == 304 && etag.is_some() {
+        return Ok(Fetched::Unchanged);
+    }
     if response.status() != 200 {
         return Err("unavailable");
     }
-    response
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 256)
+        .map(str::to_owned);
+    let data = response
         .body_mut()
         .with_config()
         .limit(if provider == FeedId::OpenRouter {
@@ -71,7 +95,8 @@ pub(super) fn fetch(provider: FeedId) -> Result<Vec<u8>, &'static str> {
             1024 * 1024
         })
         .read_to_vec()
-        .map_err(|_| "invalid-body")
+        .map_err(|_| "invalid-body")?;
+    Ok(Fetched::Body { data, etag })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +173,7 @@ struct Rule {
     cache: Option<Cache>,
 }
 
-// Return the daily standard rate and, if present, the single prompt-size
+// Return the standard rate for `day` and, if present, the single prompt-size
 // breakpoint that Tracti supports. Reject unfamiliar conditions rather than
 // turning a conditional price into a base rate.
 impl Side {
