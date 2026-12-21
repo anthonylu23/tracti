@@ -115,12 +115,29 @@ impl Lease {
 #[derive(Default)]
 struct ExchangeState<'a> {
     diagnostics: Vec<u8>,
+    truncated: bool,
     status: Option<std::process::ExitStatus>,
     lease: Option<&'a Lease>,
     #[cfg(feature = "test-deadlines")]
     expiry: Option<PathBuf>,
 }
 impl ExchangeState<'_> {
+    fn read_diagnostics(&mut self, pipe: &mut std::process::ChildStderr, buf: &mut [u8]) {
+        // Never fail an exchange because stderr was noisy. Limit work per
+        // poll and discard an oversized diagnostic rather than classifying
+        // a partial line as if it were the last one.
+        while let Ok(n) = pipe.read(buf) {
+            if n == 0 {
+                break;
+            }
+            if self.truncated || self.diagnostics.len() + n > 16 * 1024 {
+                self.truncated = true;
+                self.diagnostics.clear();
+                break;
+            }
+            self.diagnostics.extend_from_slice(&buf[..n]);
+        }
+    }
     fn expired(&self, end: Instant) -> bool {
         #[cfg(feature = "test-deadlines")]
         if self.expiry.as_ref().is_some_and(|p| p.exists()) {
@@ -247,16 +264,7 @@ impl ProcessWorker {
                 check = Instant::now() + Duration::from_millis(50);
             }
             if let Some(pipe) = stderr.as_mut() {
-                match pipe.read(&mut buf) {
-                    Ok(0) => stderr = None,
-                    Ok(n) if state.diagnostics.len() + n <= 16 * 1024 => {
-                        state.diagnostics.extend_from_slice(&buf[..n]);
-                        continue;
-                    }
-                    Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                    Err(e) => return Err(e),
-                }
+                state.read_diagnostics(pipe, &mut buf);
             }
             if !eof {
                 match reader.read(&mut buf) {
@@ -280,11 +288,13 @@ impl ProcessWorker {
                     Err(e) => return Err(e),
                 }
             }
-            if eof
-                && stderr.is_none()
-                && let Some(status) = child.try_wait()?
-            {
+            if eof && let Some(status) = child.try_wait()? {
                 state.status = Some(status);
+                if let Some(pipe) = stderr.as_mut() {
+                    // Catch a diagnostic written between the last poll and exit.
+                    // A descendant retaining stderr cannot hold up a valid reply.
+                    state.read_diagnostics(pipe, &mut buf);
+                }
                 if !input.is_empty() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }

@@ -1361,6 +1361,7 @@ async fn partial_hello_and_tiny_records_cannot_extend_handshake_deadline() {
             _=tiny=> unreachable!(),
             result=rx.read(&mut buf)=>assert!(matches!(result,Ok(0)|Err(_))),
         }
+        assert!(start.elapsed() >= Duration::from_millis(4900));
         assert_eq!(partial.read(&mut [0]).await.unwrap(), 0);
     })
     .await

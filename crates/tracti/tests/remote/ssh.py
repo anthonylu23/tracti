@@ -25,6 +25,8 @@ assert dest in ('user@one', 'user@two')
 assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --forced']
 assert key.stat().st_mode & 0o777 == 0o600
 host = root / dest.split('@')[1]
+if (host / "noisy").exists():
+    print("do-not-echo" * 7000, file=sys.stderr)
 if (host / 'diagnostic').exists():
     mode = (host / 'diagnostic').read_text()
     print('do-not-echo-ssh-diagnostic', file=sys.stderr)

@@ -484,6 +484,12 @@ def lifecycle():
 
 
 def diagnostics():
+    (two / 'noisy').touch()
+    result = call('nodes','add','noisy','--ssh','user@two')
+    assert b'do-not-echo' not in result.stderr + result.stdout
+    assert api('nodes','probe')[0]['probe']['reachable']
+    (two / 'noisy').unlink()
+    api('nodes','remove','noisy')
     flag = two / 'diagnostic'
     cases = [
         ('ssh: Could not resolve hostname two: Name or service not known', b'name does not resolve'),

@@ -54,10 +54,9 @@ impl Endpoint {
     fn progress(&self) -> ExchangeState<'_> {
         ExchangeState {
             lease: self.lease.as_ref(),
-            diagnostics: Vec::new(),
-            status: None,
             #[cfg(feature = "test-deadlines")]
             expiry: std::env::var_os("TRACTI_TEST_SSH_EXPIRY").map(Into::into),
+            ..Default::default()
         }
     }
     fn spawn(&self) -> Result<Child, TransportError> {
