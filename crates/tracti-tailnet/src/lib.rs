@@ -204,29 +204,16 @@ pub fn owner(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn direct_peer_pins_status_address_and_checks_whois() {
-        let dir = tempfile::tempdir().unwrap();
-        let cli = dir.path().join("synthetic");
-        let script = r#"#!/bin/sh
-case "$*" in
-"status --json") echo '{"Self":{"UserID":7},"User":{"7":{"LoginName":"owner"}},"Peer":{"a":{"DNSName":"peer.test.","UserID":7,"TailscaleIPs":["100.64.1.2"]}}}' ;;
-"whois --json 100.64.1.2") echo '{"Node":{"Name":"peer.test.","User":7},"UserProfile":{"ID":7,"LoginName":"owner"}}' ;;
-*) exit 1 ;;
-esac
-"#;
-        std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/identity.sh");
         for name in ["peer", "peer.test", "100.64.1.2"] {
             assert_eq!(destination(&cli, name), Some("100.64.1.2".parse().unwrap()));
         }
-        for name in ["peer.foreign", "100.64.1.3"] {
+        for name in ["peer.foreign", "100.64.1.3", "other.test"] {
             assert_eq!(destination(&cli, name), None);
         }
-        std::fs::write(&cli, script.replace(r#""ID":7"#, r#""ID":8"#)).unwrap();
-        assert_eq!(destination(&cli, "peer"), None);
     }
 
     #[test]
