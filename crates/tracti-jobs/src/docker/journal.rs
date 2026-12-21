@@ -40,6 +40,9 @@ pub(super) enum Record {
         reservation: Reservation,
         #[serde(flatten)]
         protection: Protection,
+        // None is a legacy record with unknown mounts. Empty means image only.
+        #[serde(default)]
+        snapshot: Option<String>,
         stopped: bool,
         stopping: bool,
     },

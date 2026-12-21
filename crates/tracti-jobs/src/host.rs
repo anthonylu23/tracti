@@ -31,6 +31,9 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn retention(&self) -> u32 {
+        self.orchestrator.retention_secs
+    }
     pub fn load(config: &Path) -> Result<Self> {
         match fs::read_to_string(config) {
             Ok(text) => toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid jobs.toml")),

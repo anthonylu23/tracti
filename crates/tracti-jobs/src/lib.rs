@@ -8,6 +8,7 @@ mod input;
 mod manifest;
 mod orchestrator;
 mod schedule;
+mod spool;
 mod state;
 mod store;
 mod worker;

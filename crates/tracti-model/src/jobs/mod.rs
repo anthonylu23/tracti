@@ -242,6 +242,9 @@ pub struct OutputQuery {
 }
 
 pub trait JobsApi {
+    /// Check admission before uploading bytes. A matching retry returns its job.
+    /// Submission repeats the checks atomically.
+    fn preflight(&self, request: &SubmitJob) -> ApiResult<Option<Job>>;
     fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()>;
     fn output_manifest(&self, attempt: AttemptId) -> ApiResult<OutputManifest>;
     fn read_output(&self, attempt: AttemptId, query: &OutputQuery) -> ApiResult<OutputChunk>;

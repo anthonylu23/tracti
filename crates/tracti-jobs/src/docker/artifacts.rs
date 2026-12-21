@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Seek, Write},
+    io::{self, Seek},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -21,20 +21,21 @@ pub(super) fn upload(
     fs::create_dir_all(&dir)?;
     let lock = super::operation_lock(&dir.join(format!("{hash}.lock")))?;
     let spool = dir.join(format!("{hash}.part"));
+    if last && !spool.try_exists()? && dir.join(hash).is_dir() {
+        return Ok(AgentReply::Artifact { present: true });
+    }
     if offset != 0 && !spool.try_exists()? {
         return Ok(AgentReply::Invalid);
     }
     let mut file = File::options()
         .create(offset == 0)
-        .truncate(offset == 0)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&spool)?;
-    if file.metadata()?.len() != offset {
+    if !crate::spool::append(&mut file, offset, bytes, last)? {
         return Ok(AgentReply::Invalid);
     }
-    file.seek(io::SeekFrom::Start(offset))?;
-    file.write_all(bytes)?;
     if last {
         fs::remove_file(spool)?;
         file.rewind()?;
@@ -118,4 +119,53 @@ fn unpack(file: File, dest: &Path) -> Result<()> {
     }
     File::open(dest)?.sync_all()?;
     Ok(())
+}
+
+// The caller holds launch.lock. Never wait here for a digest uploader.
+// Only worker-created digest paths can be removed.
+pub(super) fn expire(root: &Path, keep: &std::collections::BTreeSet<&str>, retention: u32) {
+    let dir = root.join("artifacts");
+    let Ok(items) = fs::read_dir(&dir) else {
+        return;
+    };
+    for item in items.flatten() {
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let hash = name
+            .strip_suffix(".part")
+            .or_else(|| name.strip_suffix(".unpacking"))
+            .unwrap_or(name);
+        let published = name == hash;
+        if !crate::input::valid_digest(hash) || (published && keep.contains(hash)) {
+            continue;
+        }
+        let Ok(lock) = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join(format!("{hash}.lock")))
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let ttl = if published {
+            retention
+        } else {
+            retention.max(60)
+        };
+        let Ok(modified) = item.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if modified
+            .elapsed()
+            .is_ok_and(|d| d.as_secs() >= u64::from(ttl))
+        {
+            if name.ends_with(".part") {
+                let _ = fs::remove_file(item.path());
+            } else {
+                let _ = fs::remove_dir_all(item.path());
+            }
+        }
+    }
 }

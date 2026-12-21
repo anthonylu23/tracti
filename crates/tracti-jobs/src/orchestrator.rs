@@ -255,6 +255,9 @@ impl Orchestrator {
             self.stop(record)?;
         }
         self.expire()?;
+        if !self.stopping() && self.expire_archives().is_err() {
+            eprintln!("tracti jobs: snapshot cleanup pending");
+        }
         if self.stopping() {
             return Ok(());
         }
@@ -758,6 +761,15 @@ fn observe(
 }
 
 impl JobsApi for Orchestrator {
+    fn preflight(&self, request: &SubmitJob) -> ApiResult<Option<Job>> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(ApiError::invalid("idempotency_key required"));
+        }
+        let resolved = self.resolve_request(request)?;
+        self.store
+            .read(|db| db.preflight(request, &resolved, self.settings.max_queued_per_submitter))
+    }
+
     fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
         self.upload(chunk)
     }
@@ -779,6 +791,19 @@ impl JobsApi for Orchestrator {
         let resolved = self.resolve_request(request)?;
         let now = (self.clock)();
         self.changed(self.store.tx(|db| {
+            if self.local.is_some()
+                && let Some(artifact) = &resolved.artifact
+                && !self
+                    .directory
+                    .join("snapshots")
+                    .join(&artifact.sha256)
+                    .is_file()
+                && db
+                    .preflight(request, &resolved, self.settings.max_queued_per_submitter)?
+                    .is_none()
+            {
+                return Err(ApiError::invalid("snapshot expired, retry submission").into());
+            }
             db.submit(
                 request,
                 resolved,

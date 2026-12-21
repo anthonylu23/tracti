@@ -701,3 +701,28 @@ fn exit_during_downtime_is_persisted_once() {
         1
     );
 }
+
+#[test]
+fn rejected_submissions_never_publish_new_archives() {
+    let f = Fixture::new(false);
+    f.git();
+    let mut conf = fs::read_to_string(f.path("jobs.toml")).unwrap();
+    conf.push_str("max_queued_per_submitter=1\n");
+    f.write("jobs.toml", &conf);
+    let submit = ["submit", "-f", "job.yaml", "--key", "one"];
+    let count = || {
+        fs::read_dir(f.path("state/orchestrator/snapshots"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().len() == 64)
+            .count()
+    };
+    let first = f.json(&submit);
+    assert_eq!(first, f.json(&submit));
+    assert_eq!(count(), 1);
+    f.write("code/data", "new");
+    f.call(&submit, 1);
+    assert_eq!(count(), 1);
+    f.call(&["submit", "-f", "job.yaml", "--key", "two"], 1);
+    assert_eq!(count(), 1);
+}

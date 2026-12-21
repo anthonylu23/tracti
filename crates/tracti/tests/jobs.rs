@@ -1763,3 +1763,48 @@ fn missing_live_attempt_needs_a_durable_fence_before_cleanup() {
     assert_eq!(a.call(collect(&l)), AgentReply::Collected);
     assert!(!a.path("state/outputs/1").exists());
 }
+
+#[test]
+fn worker_snapshot_retention_protects_live_mounts_and_expires_orphans() {
+    let a = Agent::enrolled();
+    a.write(
+        "jobs.toml",
+        &format!("{POLICY}\n[orchestrator]\nretention_secs=3600\n"),
+    );
+    let hash = a.upload(&archive());
+    let path = a.path(&format!("state/artifacts/{hash}"));
+    let partial = "b".repeat(64);
+    assert_eq!(
+        a.call(AgentCommand::PutArtifact {
+            sha256: partial.clone(),
+            offset: 0,
+            bytes: vec![1],
+            last: false
+        }),
+        AgentReply::Artifact { present: false }
+    );
+    let part = a.path(&format!("state/artifacts/{partial}.part"));
+    let inspect = || {
+        assert!(matches!(
+            a.call(AgentCommand::Inspect),
+            AgentReply::Inventory(_)
+        ))
+    };
+    inspect();
+    assert!(path.exists() && part.exists());
+    let l = launch(1, "true", Some(hash), "");
+    a.write("fault", "exit:0");
+    run_job(&a, &l);
+    for p in [&path, &part] {
+        std::fs::File::open(p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    inspect();
+    assert!(path.exists());
+    assert!(!part.exists());
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    inspect();
+    assert!(!path.exists());
+}

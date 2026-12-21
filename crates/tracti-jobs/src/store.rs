@@ -147,13 +147,12 @@ impl Db<'_> {
         Ok(stopped)
     }
 
-    pub fn submit(
+    pub fn preflight(
         &self,
         request: &SubmitJob,
-        resolved: ResolvedJob,
-        now: DateTime<Utc>,
+        resolved: &ResolvedJob,
         limit: u32,
-    ) -> Result<Job> {
+    ) -> Result<Option<Job>> {
         let user = &request.context.submitter;
         let key = &request.idempotency_key;
         if let Some((id, removed)) = self
@@ -172,7 +171,7 @@ impl Db<'_> {
             if job.resolved.digest != resolved.digest {
                 return Err(ApiError::invalid("idempotency_key: different resolved job").into());
             }
-            return Ok(job);
+            return Ok(Some(job));
         }
         let queued: i64 = self.0.query_one(
             "SELECT count(*) FROM jobs WHERE submitter=? AND state IN (?,?)",
@@ -186,6 +185,21 @@ impl Db<'_> {
         if queued >= i64::from(limit) {
             return Err(ApiError::invalid("submitter queue limit reached").into());
         }
+        Ok(None)
+    }
+
+    pub fn submit(
+        &self,
+        request: &SubmitJob,
+        resolved: ResolvedJob,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Job> {
+        if let Some(job) = self.preflight(request, &resolved, limit)? {
+            return Ok(job);
+        }
+        let user = &request.context.submitter;
+        let key = &request.idempotency_key;
         let id = JobId(self.0.query_one(
             "INSERT INTO jobs(submitter,idem,resolved,context,submitted,state,pending,bypasses)
             VALUES(?,?,?,?,?,?,?,0) RETURNING id",

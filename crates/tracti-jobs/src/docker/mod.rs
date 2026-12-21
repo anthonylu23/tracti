@@ -58,6 +58,7 @@ impl DockerWorker {
         Ok(Session {
             worker: self,
             root: self.root.canonicalize()?,
+            retention: settings.retention(),
             policy: settings.worker,
             lock: Some(lock),
             journal,
@@ -158,6 +159,7 @@ struct Session<'a> {
     worker: &'a DockerWorker,
     root: PathBuf,
     policy: WorkerPolicy,
+    retention: u32,
     lock: Option<File>,
     journal: Journal,
 }
@@ -323,6 +325,23 @@ impl Session<'_> {
         use AgentCommand::*;
         match command {
             Inspect => {
+                // Serial with the second launch check and Docker create.
+                // Unknown legacy mounts and collecting records pin all trees.
+                let mut keep = BTreeSet::new();
+                let known = self.journal.attempts.values().all(|record| match record {
+                    Record::Accepted {
+                        snapshot: Some(hash),
+                        ..
+                    } => {
+                        keep.insert(hash.as_str());
+                        true
+                    }
+                    Record::Accepted { snapshot: None, .. } | Record::Collecting { .. } => false,
+                    _ => true,
+                });
+                if known {
+                    artifacts::expire(&self.root, &keep, self.retention);
+                }
                 let (all, status) = self.snapshot(None, Self::status)?;
                 let containers = all.into_values().map(|o| o.container).collect();
                 let WorkerStatus {
@@ -353,10 +372,12 @@ impl Session<'_> {
             }
             Collect { attempt, digest } => self.collect(attempt, digest),
             HasArtifact { sha256 } if valid_digest(&sha256) => {
-                self.unlock();
-                Ok(AgentReply::Artifact {
-                    present: self.root.join("artifacts").join(sha256).is_dir(),
-                })
+                let tree = self.root.join("artifacts").join(sha256);
+                let present = tree.is_dir();
+                if present {
+                    File::open(&tree)?.set_modified(std::time::SystemTime::now())?;
+                }
+                Ok(AgentReply::Artifact { present })
             }
             PutArtifact {
                 sha256,
@@ -553,6 +574,13 @@ impl Session<'_> {
                     secrets: spec.secrets.clone(),
                     store: create.store,
                 },
+                snapshot: Some(
+                    resolved
+                        .artifact
+                        .as_ref()
+                        .map(|a| a.sha256.clone())
+                        .unwrap_or_default(),
+                ),
                 stopped: false,
                 stopping: false,
             },

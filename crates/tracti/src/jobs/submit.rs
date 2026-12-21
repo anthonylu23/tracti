@@ -105,28 +105,29 @@ impl Input {
                 .ok(),
             rex_pane: env::var("REX_BLOCK").ok(),
         };
-        let mut artifact = None;
-        if let Some(snapshot) = package(&self.file, &spec.source)? {
-            if upload {
-                let mut offset = 0;
-                for bytes in snapshot.archive.chunks(MAX_CHUNK_BYTES as usize) {
-                    let next = offset + bytes.len() as u64;
-                    api.put_artifact(&ArtifactChunk {
-                        sha256: snapshot.artifact.sha256.clone(),
-                        offset,
-                        bytes: bytes.to_vec(),
-                        last: next == snapshot.archive.len() as u64,
-                    })?;
-                    offset = next;
-                }
-            }
-            artifact = Some(snapshot.artifact);
-        }
-        Ok(SubmitJob {
+        let snapshot = package(&self.file, &spec.source)?;
+        let request = SubmitJob {
             spec,
-            artifact,
+            artifact: snapshot.as_ref().map(|s| s.artifact.clone()),
             idempotency_key: key,
             context,
-        })
+        };
+        if upload
+            && let Some(snapshot) = snapshot
+            && api.preflight(&request)?.is_none()
+        {
+            let mut offset = 0;
+            for bytes in snapshot.archive.chunks(MAX_CHUNK_BYTES as usize) {
+                let next = offset + bytes.len() as u64;
+                api.put_artifact(&ArtifactChunk {
+                    sha256: snapshot.artifact.sha256.clone(),
+                    offset,
+                    bytes: bytes.to_vec(),
+                    last: next == snapshot.archive.len() as u64,
+                })?;
+                offset = next;
+            }
+        }
+        Ok(request)
     }
 }

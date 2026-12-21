@@ -1,11 +1,10 @@
-//! Immutable, content-addressed archives. No SQLite or scheduler lock is
-//! required by an uploader. Publication follows verification and fsync.
+//! Immutable content-addressed archives. Publication follows verification and fsync.
 use super::*;
 use crate::input::valid_digest;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek},
 };
 
 impl Orchestrator {
@@ -25,27 +24,28 @@ impl Orchestrator {
         let upload = || -> anyhow::Result<()> {
             let dir = self.directory.join("snapshots");
             fs::create_dir_all(&dir)?;
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join(format!("{sha256}.lock")))?;
+            let lock = File::open(&dir)?;
             lock.lock()?;
             let dest = dir.join(sha256);
             if dest.try_exists()? {
+                if *last {
+                    File::open(dest)?.set_modified((self.clock)().into())?;
+                }
                 return Ok(());
             }
             let partial = dir.join(format!("{sha256}.part"));
             let mut file = File::options()
                 .create(*offset == 0)
-                .truncate(*offset == 0)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&partial)?;
-            if file.seek(io::SeekFrom::End(0))? != *offset {
-                return Err(ApiError::invalid("unexpected artifact offset").into());
+            if !crate::spool::append(&mut file, *offset, bytes, *last)? {
+                return Err(
+                    ApiError::invalid("unexpected artifact offset or conflicting bytes").into(),
+                );
             }
-            file.write_all(bytes)?;
+            file.set_modified((self.clock)().into())?;
             if *last {
                 file.rewind()?;
                 let mut hash = Sha256::new();
@@ -61,6 +61,71 @@ impl Orchestrator {
             Ok(())
         };
         upload().map_err(|e| e.downcast::<ApiError>().unwrap_or_else(ApiError::internal))
+    }
+
+    // Only the scheduler runs this before staging. Lock out chunk publication,
+    // then recheck references under the same writer lock that admits jobs.
+    pub(super) fn expire_archives(&self) -> ApiResult<()> {
+        let Some(retention) = self.retention_secs else {
+            return Ok(());
+        };
+        let dir = self.directory.join("snapshots");
+        let lock = match File::open(&dir) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(ApiError::internal(e)),
+        };
+        if lock.try_lock().is_err() {
+            return Ok(());
+        }
+        let now = (self.clock)();
+        let mut expired = vec![];
+        for item in fs::read_dir(&dir).map_err(ApiError::internal)? {
+            if self.stopping() {
+                return Ok(());
+            }
+            let item = item.map_err(ApiError::internal)?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let hash = name.strip_suffix(".part").unwrap_or(&name);
+            if valid_digest(hash)
+                && let Ok(time) = item.metadata().and_then(|m| m.modified())
+            {
+                let ttl = if name.ends_with(".part") {
+                    retention.max(60)
+                } else {
+                    retention
+                };
+                if now
+                    .signed_duration_since(chrono::DateTime::<chrono::Utc>::from(time))
+                    .num_seconds()
+                    >= i64::from(ttl)
+                {
+                    expired.push(name);
+                }
+            }
+        }
+        if expired.is_empty() {
+            return Ok(());
+        }
+        self.store.tx(|db| {
+            let mut keep = BTreeSet::new();
+            for r in db.records()? {
+                if let Some(a) = r.job.resolved.artifact
+                    && db.collection(r.job.id)? != Collection::Collected
+                {
+                    keep.insert(a.sha256);
+                }
+            }
+            for name in expired {
+                if self.stopping() {
+                    break;
+                }
+                if !keep.contains(&name) {
+                    fs::remove_file(dir.join(name))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn stage(&self, node: &JobNode, hash: &str) -> Result<(), PendingReason> {

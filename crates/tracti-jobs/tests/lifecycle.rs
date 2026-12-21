@@ -527,3 +527,47 @@ fn shutdown_stops_between_chunks_and_releases_only_unsent_dispatches() {
         }
     }
 }
+
+#[test]
+fn identical_interleaved_chunks_and_archive_retention() {
+    use std::fs::{File, read};
+    let (dir, _w, _, q) = setup();
+    let q = q.with_retention(3600);
+    let data = b"123456789";
+    let hash = format!("{:x}", Sha256::digest(data));
+    let chunk = |start: usize, end: usize| ArtifactChunk {
+        sha256: hash.clone(),
+        offset: start as u64,
+        bytes: data[start..end].into(),
+        last: end == data.len(),
+    };
+    for (start, end) in [(0, 3), (3, 6), (0, 3), (3, 6), (3, 6), (6, 9), (6, 9)] {
+        q.put_artifact(&chunk(start, end)).unwrap();
+    }
+    let snap = dir.path().join("snapshots");
+    let archive = snap.join(&hash);
+    assert_eq!(read(&archive).unwrap(), data);
+    let mut partial = chunk(0, 3);
+    partial.sha256 = "a".repeat(64);
+    q.put_artifact(&partial).unwrap();
+    let pending = snap.join(format!("{}.part", partial.sha256));
+    let protected = snapshot(&q, "protected");
+    let retained = snap.join(&protected.artifact.as_ref().unwrap().sha256);
+    q.submit(&protected).unwrap();
+    let age = |secs: u64| {
+        for path in [&archive, &pending, &retained] {
+            File::open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::from(clock()()) - std::time::Duration::from_secs(secs),
+                )
+                .unwrap();
+        }
+    };
+    age(3599);
+    q.tick().unwrap();
+    assert!(pending.exists() && archive.exists() && retained.exists());
+    age(3600);
+    q.tick().unwrap();
+    assert!(!pending.exists() && !archive.exists() && retained.exists());
+}
