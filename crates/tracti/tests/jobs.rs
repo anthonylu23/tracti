@@ -1567,6 +1567,23 @@ fn collecting_holds_capacity_until_removal_is_recorded() {
 }
 
 #[test]
+fn dangling_protected_alias_blocks_named_volume() {
+    let a = Agent::enrolled();
+    let volume = a.path("data");
+    fs::create_dir(&volume).unwrap();
+    symlink(volume.join("missing"), a.path(".config")).unwrap();
+    a.write(
+        "jobs.toml",
+        &format!("{POLICY}[worker.volumes.v]\npath='{}'", volume.display()),
+    );
+    assert_eq!(
+        a.launch(1, "volumes: [{name: v, target: /data}]"),
+        AgentReply::Refused(PendingReason::Policy)
+    );
+    assert!(!a.calls().iter().any(|v| v[2] == "create"));
+}
+
+#[test]
 fn deep_collection_with_a_low_descriptor_limit() {
     let a = Agent::enrolled();
     let l = job(1, "");
@@ -1582,4 +1599,81 @@ fn deep_collection_with_a_low_descriptor_limit() {
     a.write("limit-fds", "");
     assert_eq!(a.call(collect(&l)), AgentReply::Collected);
     assert!(!root.exists());
+}
+
+#[test]
+fn snapshot_churn_has_a_retry_budget_even_for_wait() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    a.write("fault", "churn");
+    let result = a.call(AgentCommand::Wait {
+        attempt: l.attempt,
+        timeout_ms: 0,
+    });
+    assert_eq!(result, AgentReply::Refused(PendingReason::Unreachable));
+    assert!(
+        fs::read_to_string(a.path("changes"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            <= 4
+    );
+}
+
+#[test]
+fn disappearing_id_is_rechecked_without_ignoring_ownership_conflicts() {
+    let a = Agent::enrolled();
+    a.write("jobs.toml", &POLICY.replace("cpus=1", "cpus=2"));
+    let first = job(1, "");
+    run_job(&a, &first);
+    assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
+    a.write("fault", "vanish-inspect");
+    assert!(
+        matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i)
+        if i.containers.len()==1 && i.containers[0].attempt.job==JobId(2))
+    );
+    a.write("fault", "bad-inspect");
+    assert_eq!(
+        a.call(AgentCommand::Inspect),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+}
+
+#[test]
+fn create_verification_and_start_timeouts_preserve_acceptance() {
+    for phase in ["create", "verify", "start"] {
+        let a = Agent::enrolled();
+        a.write("fault", &format!("hang-{phase}"));
+        a.write("observe-lock", "");
+        let start = std::time::Instant::now();
+        let result = a.launch(1, "");
+        assert_eq!(
+            result,
+            AgentReply::Refused(PendingReason::Unreachable),
+            "{phase}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{phase}"
+        );
+        a.write("fault", "");
+        let AgentReply::Inventory(i) = a.call(AgentCommand::Inspect) else {
+            panic!("{phase}")
+        };
+        assert_eq!(i.containers[0].started_at.is_some(), phase == "start");
+        assert!(matches!(a.launch(1, ""), AgentReply::Launched { .. }));
+        let calls = a.calls();
+        assert_eq!(calls.iter().filter(|v| v[2] == "create").count(), 1);
+        assert_eq!(
+            calls.iter().filter(|v| v[2] == "start").count(),
+            usize::from(phase == "start")
+        );
+        assert!(
+            fs::read_to_string(a.path("locks"))
+                .unwrap()
+                .lines()
+                .all(|line| line.ends_with(" /dev/null"))
+        );
+    }
 }

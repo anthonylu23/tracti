@@ -5,6 +5,7 @@ mod cli;
 mod evidence;
 mod files;
 mod journal;
+mod process;
 
 use crate::{
     Held, TransportError, Worker,
@@ -36,6 +37,7 @@ pub struct DockerWorker {
     root: PathBuf,
     config: PathBuf,
     docker: OsString,
+    getent: OsString,
     sample: Box<dyn Fn(Option<bool>) -> AdmissionEvidence + Send + Sync>,
 }
 
@@ -46,6 +48,7 @@ impl DockerWorker {
             config,
             docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
             sample: Box::new(evidence::sample),
+            getent: "/usr/bin/getent".into(),
         }
     }
 
@@ -206,15 +209,23 @@ impl Session<'_> {
         Ok(lock)
     }
 
-    fn snapshot<T>(&mut self, probe: impl Fn(&Self) -> T) -> Result<(Containers, T)> {
-        loop {
+    fn snapshot<T>(
+        &mut self,
+        target: Option<AttemptId>,
+        probe: impl Fn(&Self, &mut Containers) -> Result<T>,
+    ) -> Result<(Containers, T)> {
+        // Bound contention, including during Wait. An unstable snapshot
+        // is unavailable, never evidence for an admission decision.
+        for _ in 0..4 {
             self.unlock();
-            let all = self.cli().inventory();
-            let sample = probe(self);
+            let result = self.cli().inventory(target).and_then(|mut all| {
+                let sample = probe(self, &mut all)?;
+                Ok((all, sample))
+            });
             if !self.relock()? {
                 continue;
             }
-            let all = all?;
+            let (all, sample) = result?;
             let mut changed = false;
             for owned in all.values() {
                 let c = &owned.container;
@@ -232,15 +243,20 @@ impl Session<'_> {
             }
             return Ok((all, sample));
         }
+        anyhow::bail!("worker snapshot changed repeatedly")
     }
 
     fn find(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
-        Ok(self.snapshot(|_| ())?.0.remove(&attempt))
+        Ok(self
+            .snapshot(Some(attempt), |_, _| Ok(()))?
+            .0
+            .remove(&attempt))
     }
 
     fn cli(&self) -> Cli<'_> {
         Cli {
             program: &self.worker.docker,
+            getent: &self.worker.getent,
             root: &self.root,
             journal: &self.journal,
         }
@@ -290,7 +306,7 @@ impl Session<'_> {
         use AgentCommand::*;
         match command {
             Inspect => {
-                let (all, status) = self.snapshot(Self::status)?;
+                let (all, status) = self.snapshot(None, |s, _| Ok(s.status()))?;
                 let containers = all.into_values().map(|o| o.container).collect();
                 let WorkerStatus {
                     capabilities,
@@ -438,11 +454,11 @@ impl Session<'_> {
             self.record(attempt, Record::Fenced { accepted: None })?;
             return Ok(AgentReply::Invalid);
         }
-        let (mut all, (status, prepared)) = self.snapshot(|session| {
+        let (mut all, (status, prepared)) = self.snapshot(None, |session, _| {
             let prepared = (session.policy.enabled
                 && !session.journal.attempts.contains_key(&name))
             .then(|| session.cli().prepare(&launch, &session.policy));
-            (session.status(), prepared)
+            Ok((session.status(), prepared))
         })?;
         if let Some(previous) = self.journal.attempts.get(&name) {
             if matches!(
@@ -524,9 +540,7 @@ impl Session<'_> {
                 stopping: false,
             },
         )?;
-        let container = self
-            .cli()
-            .create_start(create, attempt, self.lock.as_ref().unwrap())?;
+        let container = self.cli().create_start(create, attempt)?;
         if container.exit.is_some()
             && let Some(Record::Accepted { stopped, .. }) = self.journal.attempts.get_mut(&name)
         {

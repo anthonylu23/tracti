@@ -1,14 +1,11 @@
 //! Only host-local observations count towards launch admission.
-use rustix::fs::{OFlags, fcntl_setfl};
+use super::process;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    process::{Command, Stdio},
-};
-use std::{
-    io::{ErrorKind, Read},
+    process::Command,
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
@@ -73,41 +70,13 @@ fn group<'a>(cgroups: &'a str, id: &str) -> Option<&'a str> {
 // Bound both elapsed time and the response size. A descendant retaining
 // stdout must not make the caller block after the probe exits.
 fn query(arg: &str, deadline: Instant) -> Option<String> {
-    let mut child = Command::new("nvidia-smi")
-        .args([arg, "--format=csv,noheader,nounits"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let result = (|| {
-        let mut pipe = child.stdout.take()?;
-        fcntl_setfl(&pipe, OFlags::NONBLOCK).ok()?;
-        let mut bytes = Vec::new();
-        let mut buf = [0; 8192];
-        while Instant::now() < deadline && bytes.len() <= MAX_FRAME_BYTES {
-            match pipe.read(&mut buf) {
-                Ok(0) => {
-                    if let Some(status) = child.try_wait().ok()? {
-                        return status.success().then(|| String::from_utf8(bytes).ok())?;
-                    }
-                }
-                Ok(n) => {
-                    bytes.extend_from_slice(&buf[..n]);
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => return None,
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
-    })();
-    if result.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+    let (status, bytes) = process::output(
+        Command::new("nvidia-smi").args([arg, "--format=csv,noheader,nounits"]),
+        deadline,
+        MAX_FRAME_BYTES,
+    )
+    .ok()?;
+    status.success().then(|| String::from_utf8(bytes).ok())?
 }
 
 fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {

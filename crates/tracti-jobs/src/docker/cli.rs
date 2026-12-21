@@ -4,6 +4,7 @@ use super::{
     evidence::{self, Info},
     files::{self, Secrets},
     journal::{Journal, Record},
+    process,
 };
 use crate::input::valid_digest;
 use anyhow::{Result, ensure};
@@ -13,10 +14,10 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs::File,
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
 
@@ -74,20 +75,43 @@ impl Mount {
     }
 }
 
-fn volume_path(path: &Path, root: &Path) -> Result<PathBuf> {
+const VERIFY: Duration = Duration::from_secs(2);
+const MUTATE: Duration = Duration::from_secs(3);
+
+fn run(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
+    let (status, bytes) = process::output(cmd, Instant::now() + timeout, MAX_FRAME_BYTES)?;
+    ensure!(status.success());
+    Ok(bytes)
+}
+
+fn account_home(getent: &OsStr) -> io::Result<PathBuf> {
+    let uid = geteuid().as_raw();
+    let invalid = || io::Error::other("account lookup unavailable");
+    let bytes = run(
+        Command::new(getent).args(["passwd", &uid.to_string()]),
+        VERIFY,
+    )
+    .map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let mut lines = text.lines();
+    let fields: Vec<_> = lines.next().ok_or_else(invalid)?.split(':').collect();
+    if fields.len() != 7
+        || lines.next().is_some()
+        || fields[2].parse::<u32>() != Ok(uid)
+        || !Path::new(fields[5]).is_absolute()
+        || fields[5].contains('\0')
+    {
+        return Err(invalid());
+    }
+    Ok(fields[5].into())
+}
+
+fn volume_path(path: &Path, root: &Path, getent: &OsStr) -> Result<PathBuf> {
     ensure!(path.is_absolute());
     let resolved = path.canonicalize()?;
-    let home = std::env::home_dir().ok_or_else(|| anyhow::anyhow!("no home"))?;
-    // NSS, independent of a caller-supplied HOME. Fail closed if the
-    // worker's account cannot be resolved.
-    let user = Command::new("/usr/bin/getent")
-        .args(["passwd", &geteuid().as_raw().to_string()])
-        .stdin(Stdio::null())
-        .output()?;
-    ensure!(user.status.success());
-    let entry = std::str::from_utf8(&user.stdout)?;
-    let account = Path::new(entry.split(':').nth(5).unwrap_or_default());
-    check_protected(path, &resolved, root, [&home, account])?;
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home"))?;
+    let account = account_home(getent)?;
+    check_protected(path, &resolved, root, [&home, &account])?;
     let meta = resolved.metadata()?;
     ensure!(meta.is_dir() || meta.is_file());
     Ok(resolved)
@@ -107,7 +131,17 @@ fn check_protected(path: &Path, resolved: &Path, root: &Path, homes: [&Path; 2])
         }
     }
     for denied in protected {
-        let real = denied.canonicalize().unwrap_or_else(|_| denied.clone());
+        // Only a genuinely absent protected entry may use the spelling
+        // under its canonical home. A dangling link has an unknown target.
+        let real = match denied.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => denied.clone(),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => match denied.canonicalize() {
+                Ok(path) => path,
+                Err(_) if meta.is_symlink() => anyhow::bail!("unresolved protected link"),
+                Err(e) => return Err(e.into()),
+            },
+        };
         for blocked in [&denied, &real] {
             for candidate in [path, resolved] {
                 ensure!(!candidate.starts_with(blocked) && !blocked.starts_with(candidate));
@@ -160,6 +194,7 @@ impl Owned {
 }
 
 pub(super) struct Cli<'a> {
+    pub getent: &'a OsStr,
     pub program: &'a OsStr,
     pub root: &'a Path,
     pub journal: &'a Journal,
@@ -179,16 +214,12 @@ impl Cli<'_> {
     }
 
     pub fn info(&self) -> Option<Info> {
-        let out = self
-            .command("info")
-            .ok()?
-            .args(["--format", "{{json .}}"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&out.stdout).ok()
+        let bytes = run(
+            self.command("info").ok()?.args(["--format", "{{json .}}"]),
+            VERIFY,
+        )
+        .ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn controller(&self) -> &str {
@@ -265,7 +296,7 @@ impl Cli<'_> {
                 .volumes
                 .get(&v.name)
                 .ok_or_else(|| anyhow::anyhow!("unknown volume"))?;
-            let path = volume_path(Path::new(&local.path), self.root)?;
+            let path = volume_path(Path::new(&local.path), self.root, self.getent)?;
             mounts.push(Mount::bind(
                 &path,
                 &v.target,
@@ -285,18 +316,13 @@ impl Cli<'_> {
         Ok(Create { cmd, mounts, store })
     }
 
-    pub fn create_start(
-        &self,
-        mut create: Create,
-        attempt: AttemptId,
-        lock: &File,
-    ) -> Result<Container> {
-        // Only create and start keep the launch lock alive in a surviving child.
-        let output = create.cmd.stdin(lock.try_clone()?).output()?;
-        ensure!(output.status.success());
-        let id = std::str::from_utf8(&output.stdout)?.trim();
+    pub fn create_start(&self, mut create: Create, attempt: AttemptId) -> Result<Container> {
+        // Durable acceptance, not a lock inherited by a stuck CLI, fences
+        // replay after an interrupted or timed-out create/start.
+        let output = run(&mut create.cmd, MUTATE)?;
+        let id = std::str::from_utf8(&output)?.trim();
         ensure!(valid_digest(id));
-        ensure!(self.ids()?.iter().any(|listed| listed == id));
+        ensure!(self.ids(Some(attempt))?.iter().any(|listed| listed == id));
         let owned = self.inspect(id)?;
         // Image-declared extra volumes or a changed mount layout are unsafe.
         ensure!(
@@ -305,19 +331,14 @@ impl Cli<'_> {
                 && owned.container.started_at.is_none()
                 && owned.container.unconfirmed_status.is_none()
         );
-        let start = self
-            .command("start")?
-            .stdin(lock.try_clone()?)
-            .arg(id)
-            .output()?;
-        ensure!(start.status.success() && std::str::from_utf8(&start.stdout)?.trim() == id);
+        let start = run(self.command("start")?.arg(id), MUTATE)?;
+        ensure!(std::str::from_utf8(&start)?.trim() == id);
         Ok(self.inspect(id)?.container)
     }
 
-    fn ids(&self) -> Result<Vec<String>> {
-        let out = self
-            .command("ps")?
-            .args(["--all", "--no-trunc"])
+    fn ids(&self, target: Option<AttemptId>) -> Result<Vec<String>> {
+        let mut cmd = self.command("ps")?;
+        cmd.args(["--all", "--no-trunc"])
             .arg(format!(
                 "--filter=label=tracti.worker={}",
                 self.journal.worker_id
@@ -325,12 +346,14 @@ impl Cli<'_> {
             .arg(format!(
                 "--filter=label=tracti.controller={}",
                 self.controller()
-            ))
-            .args(["--format", PS])
-            .output()?;
-        ensure!(out.status.success());
+            ));
+        if let Some(target) = target {
+            cmd.arg(format!("--filter=label=tracti.job={}", target.job.0))
+                .arg(format!("--filter=label=tracti.attempt={}", target.number));
+        }
+        let out = run(cmd.args(["--format", PS]), VERIFY)?;
         let mut ids = Vec::new();
-        for line in std::str::from_utf8(&out.stdout)?.lines() {
+        for line in std::str::from_utf8(&out)?.lines() {
             let (id, worker, controller): (String, String, String) = serde_json::from_str(line)?;
             ensure!(
                 valid_digest(&id)
@@ -343,14 +366,26 @@ impl Cli<'_> {
     }
 
     fn inspect(&self, id: &str) -> Result<Owned> {
-        let out = self
-            .command("container")?
-            .args(["inspect", "--format", INSPECT, id])
-            .output()?;
-        ensure!(out.status.success());
+        self.inspect_if_present(id)?
+            .ok_or_else(|| anyhow::anyhow!("container missing"))
+    }
+
+    fn inspect_if_present(&self, id: &str) -> Result<Option<Owned>> {
+        let (status, out) = process::output(
+            self.command("container")?
+                .args(["inspect", "--format", INSPECT, id]),
+            Instant::now() + VERIFY,
+            MAX_FRAME_BYTES,
+        )?;
+        if !status.success() {
+            // Concurrent removal is benign only if a fresh, verified
+            // ownership listing confirms absence. Malformed replies and
+            // conflicting labels below are never treated as disappearance.
+            ensure!(!self.ids(None)?.iter().any(|listed| listed == id));
+            return Ok(None);
+        }
         type Inspection = (String, String, BTreeMap<String, String>, State, Vec<Mount>);
-        let (actual, name, labels, state, mut mounts): Inspection =
-            serde_json::from_slice(&out.stdout)?;
+        let (actual, name, labels, state, mut mounts): Inspection = serde_json::from_slice(&out)?;
         ensure!(actual == id);
         let label = |key: &str| {
             labels
@@ -402,7 +437,7 @@ impl Cli<'_> {
             None
         };
         mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
-        Ok(Owned {
+        Ok(Some(Owned {
             id: id.into(),
             mounts,
             container: Container {
@@ -415,25 +450,28 @@ impl Cli<'_> {
                 started_at,
                 exit,
             },
-        })
+        }))
     }
 
-    pub fn inventory(&self) -> Result<BTreeMap<AttemptId, Owned>> {
+    pub fn inventory(&self, target: Option<AttemptId>) -> Result<BTreeMap<AttemptId, Owned>> {
         let mut all = BTreeMap::new();
-        for id in self.ids()? {
-            let item = self.inspect(&id)?;
+        for id in self.ids(target)? {
+            let Some(item) = self.inspect_if_present(&id)? else {
+                continue;
+            };
+            ensure!(target.is_none_or(|attempt| attempt == item.container.attempt));
             ensure!(all.insert(item.container.attempt, item).is_none());
         }
         Ok(all)
     }
 
     pub fn stop(&self, owned: &Owned, grace: u32) -> Result<ExitStatus> {
-        let out = self
-            .command("stop")?
-            .arg(format!("--timeout={grace}"))
-            .arg(&owned.id)
-            .output()?;
-        ensure!(out.status.success());
+        run(
+            self.command("stop")?
+                .arg(format!("--timeout={grace}"))
+                .arg(&owned.id),
+            MUTATE + Duration::from_secs(grace.into()),
+        )?;
         self.inspect(&owned.id)?
             .container
             .exit
@@ -441,11 +479,8 @@ impl Cli<'_> {
     }
 
     pub fn remove(&self, owned: &Owned) -> Result<()> {
-        let out = self
-            .command("rm")?
-            .args(["--volumes", &owned.id])
-            .output()?;
-        ensure!(out.status.success() && std::str::from_utf8(&out.stdout)?.trim() == owned.id);
+        let out = run(self.command("rm")?.args(["--volumes", &owned.id]), MUTATE)?;
+        ensure!(std::str::from_utf8(&out)?.trim() == owned.id);
         Ok(())
     }
 
@@ -458,15 +493,10 @@ impl Cli<'_> {
     ) -> Result<LogChunk> {
         // Merge Docker's two payload streams in write order. Drain with
         // bounded memory and discard even the partial result on CLI error.
-        let (reader, writer) = io::pipe()?;
-        let mut child = self
-            .command("logs")?
-            .arg(&owned.id)
-            .stdout(writer.try_clone()?)
-            .stderr(writer)
-            .spawn()?;
-        let result = files::logs(reader, offset, limit, secrets);
-        ensure!(child.wait()?.success());
-        result
+        process::merged(
+            self.command("logs")?.arg(&owned.id),
+            Instant::now() + Duration::from_secs(30),
+            |reader| files::logs(reader, offset, limit, secrets),
+        )
     }
 }

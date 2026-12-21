@@ -58,6 +58,7 @@ impl TestWorker {
             root,
             config,
             docker: docker.into(),
+            getent: "/usr/bin/getent".into(),
             sample: Box::new(move |_| sample.lock().unwrap().clone()),
         };
         worker.lock().unwrap();
@@ -188,4 +189,98 @@ impl Worker for TestWorker {
             reply
         }
     }
+}
+
+fn dispatch(w: &TestWorker, command: AgentCommand) -> Result<AgentReply, TransportError> {
+    w.call(AgentRequest {
+        protocol: JOBS_AGENT_PROTOCOL,
+        controller_id: "owner".into(),
+        worker_id: Some(w.worker_id()),
+        request_id: 1,
+        command,
+    })
+    .map(|r| r.reply)
+}
+
+fn launch(job: u64, req: SubmitJob) -> AgentCommand {
+    AgentCommand::Launch(Box::new(Launch {
+        attempt: AttemptId {
+            job: JobId(job),
+            number: 1,
+        },
+        reservation: Reservation {
+            cpus: req.spec.resources.cpus,
+            memory: req.spec.resources.memory,
+            devices: vec![],
+        },
+        resolved: crate::resolve(&req).unwrap(),
+    }))
+}
+
+fn launch_with_lookup(
+    records: &str,
+    account_is_volume: bool,
+) -> Result<AgentReply, TransportError> {
+    let mut w = Arc::try_unwrap(common::worker()).ok().unwrap();
+    let dir = w.dir.path();
+    let account = dir.join("account");
+    let data = dir.join("data");
+    fs::create_dir(&account).unwrap();
+    fs::create_dir(&data).unwrap();
+    let lookup = dir.join("getent");
+    let records = records.replace("HOME", account.to_str().unwrap());
+    fs::write(
+        &lookup,
+        format!("#!/bin/sh\ntest \"$1\" = passwd || exit 2\n{records}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&lookup, fs::Permissions::from_mode(0o700)).unwrap();
+    w.worker.getent = lookup.into();
+    let volume = if account_is_volume { &account } else { &data };
+    let mut policy = w.worker.lock().unwrap().policy;
+    policy.volumes.insert(
+        "samples".into(),
+        WorkerVolume {
+            path: volume.display().to_string(),
+            read_only: true,
+        },
+    );
+    fs::write(
+        &w.worker.config,
+        toml::to_string(&std::collections::BTreeMap::from([("worker", policy)])).unwrap(),
+    )
+    .unwrap();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let mut req = common::request("account");
+    req.spec = parse_yaml("name: hello\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 4GiB}\nvolumes: [{name: samples, target: /data}]").unwrap();
+    dispatch(&w, launch(1, req))
+}
+
+#[test]
+fn lookup_must_return_one_matching_uid_and_protect_its_home() {
+    let good = r#"echo "owner:x:$2:1::HOME:/bin/sh""#;
+    assert_eq!(
+        launch_with_lookup(good, true),
+        Ok(AgentReply::Refused(PendingReason::Policy))
+    );
+    assert!(matches!(
+        launch_with_lookup(good, false),
+        Ok(AgentReply::Launched { .. })
+    ));
+    for bad in [
+        "echo owner:x:4294967295:1::HOME:/bin/sh",
+        &format!("{good}\n{good}"),
+        "echo broken",
+        "",
+    ] {
+        assert_eq!(launch_with_lookup(bad, false), Err(TransportError::Lost));
+    }
+}
+
+#[test]
+fn temporary_lookup_failure_is_unavailable() {
+    assert_eq!(
+        launch_with_lookup("exit 2", false),
+        Err(TransportError::Lost)
+    );
 }
