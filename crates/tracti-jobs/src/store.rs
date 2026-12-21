@@ -73,6 +73,7 @@ impl Store {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
+        db.busy_timeout(std::time::Duration::from_secs(1))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
         ensure!(version <= MIGRATIONS.len(), "newer jobs database");
@@ -103,10 +104,19 @@ impl Store {
         mode: TransactionBehavior,
         f: impl FnOnce(Db<'_>) -> Result<T>,
     ) -> ApiResult<T> {
-        let mut conn = self
-            .0
-            .lock()
-            .map_err(|_| ApiError::internal("queue unavailable"))?;
+        let start = std::time::Instant::now();
+        let mut conn = loop {
+            match self.0.try_lock() {
+                Ok(c) => break c,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ApiError::internal("queue unavailable"));
+                }
+                Err(_) if start.elapsed() >= std::time::Duration::from_secs(1) => {
+                    return Err(ApiError::unavailable("queue busy"));
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        };
         let tx = conn
             .transaction_with_behavior(mode)
             .map_err(ApiError::internal)?;
@@ -615,4 +625,13 @@ impl Record {
         a.state = attempt_transition(a.state, attempt)?;
         Ok(())
     }
+}
+
+#[test]
+fn busy_connection_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), "test").unwrap();
+    let _held = store.0.lock().unwrap();
+    let err = store.read(|db| db.nodes()).unwrap_err();
+    assert_eq!(err.kind, tracti_model::ApiErrorKind::Unavailable);
 }

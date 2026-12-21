@@ -260,6 +260,16 @@ pub enum SubmissionTransport {
 pub const OWNER: &str = "owner";
 
 pub trait JobsApi {
+    /// HTTP may reuse local or older publications. Require a fresh check
+    /// before enqueue, even when this client never uploaded a chunk.
+    fn submit_screened(&self, request: &SubmitJob, _: &dyn Fn(&[u8]) -> bool) -> ApiResult<Job> {
+        if request.artifact.is_some() {
+            return Err(crate::ApiError::unavailable(
+                "archive screening unavailable",
+            ));
+        }
+        self.submit(request)
+    }
     /// Require complete-archive screening at the point of publication.
     fn put_screened(&self, _: &ArtifactChunk, _: &dyn Fn(&[u8]) -> bool) -> ApiResult<()> {
         Err(crate::ApiError::unavailable("screened uploads unavailable"))

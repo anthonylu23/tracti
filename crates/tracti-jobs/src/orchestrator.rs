@@ -1006,6 +1006,23 @@ impl JobsApi for Orchestrator {
         self.changed(self.store.tx(|db| db.remove(id)))
     }
 
+    fn submit_screened(
+        &self,
+        request: &SubmitJob,
+        check: &dyn Fn(&[u8]) -> bool,
+    ) -> ApiResult<Job> {
+        // Idempotent recovery of an accepted job never stages a new archive.
+        if let Some(job) = self.preflight(request)? {
+            return Ok(job);
+        }
+        let _guard = request
+            .artifact
+            .as_ref()
+            .map(|a| self.screen_archive(&a.sha256, check))
+            .transpose()?;
+        self.submit(request)
+    }
+
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job> {
         if request.idempotency_key.trim().is_empty() {
             return Err(ApiError::invalid("idempotency_key required"));

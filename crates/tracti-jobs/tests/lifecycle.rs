@@ -720,3 +720,33 @@ fn failed_requeue_after_spawn_failure_preserves_non_delivery() {
     }
     assert_eq!(w.starts(), 2);
 }
+
+#[test]
+fn archive_reuse_requires_current_screening_and_the_spool_lock() {
+    let (dir, _, _, q) = setup();
+    let request = snapshot(&q, "old");
+    let digest = &request.artifact.as_ref().unwrap().sha256;
+    let last = ArtifactChunk {
+        sha256: digest.clone(),
+        offset: u64::from(MAX_CHUNK_BYTES),
+        bytes: vec![7],
+        last: true,
+    };
+    assert!(q.put_screened(&last, &|_| false).is_err());
+    assert!(q.submit_screened(&request, &|_| false).is_err());
+    assert!(q.list().unwrap().is_empty());
+    let guard = std::fs::File::open(dir.path().join("snapshots")).unwrap();
+    guard.lock().unwrap();
+    assert!(
+        q.submit_screened(&request, &|_| true)
+            .unwrap_err()
+            .message
+            .contains("busy")
+    );
+    drop(guard);
+    q.submit_screened(&request, &|_| true).unwrap();
+    let mut next = request;
+    next.idempotency_key = "new".into();
+    assert!(q.submit_screened(&next, &|_| false).is_err());
+    assert_eq!(q.list().unwrap().len(), 1);
+}
