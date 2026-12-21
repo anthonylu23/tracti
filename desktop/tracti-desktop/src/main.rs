@@ -3,7 +3,9 @@
 //!
 //! Data comes through `TractiApi` only: this machine's database (scanned,
 //! peers pulled and meters polled as `tracti tui` does) or `--remote HOST`.
-//! A worker thread runs `tracti_view::worker` so the UI never blocks.
+//! A worker thread runs `tracti_view::worker` so the UI never blocks; the
+//! Jobs view has a worker of its own (`tracti_view::jobs`), talking to a
+//! jobs orchestrator over HTTP only.
 //!
 //! Headless (agents, tests): `tracti-desktop --snap out.png --scene overview`
 //! renders a view with data loaded synchronously; see docs/dev/desktop.md.
@@ -11,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod jobs;
 mod restart;
 mod settings;
 mod state;
@@ -37,6 +40,8 @@ struct Boot {
     backend: Option<Backend>,
     headless: bool,
     no_poll: bool,
+    /// `--jobs URL`.
+    jobs: Option<String>,
     restart: Option<Restart>,
     settings: Settings,
     settings_path: Option<std::path::PathBuf>,
@@ -61,6 +66,7 @@ fn init() -> State {
         *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some((b.hook.take(), b.events.take()));
     }
     let mut s = State::new(boot.backend);
+    s.jobs.flag = boot.jobs;
     s.with_settings(boot.settings, boot.settings_path);
     if let Some(restart) = boot.restart {
         restart.restore(&mut s);
@@ -88,6 +94,8 @@ fn setup(s: &mut State, waker: Waker) {
     if s.headless {
         return;
     }
+    // Jobs first: they need no usage backend.
+    s.jobs.start(waker.clone());
     let Some(api) = s.api.clone() else { return };
     let Some((hook, events)) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
@@ -163,7 +171,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('q') => tx.quit(),
         Key::Command('r') => s.sync_now(),
         Key::Command(',') => s.set_view(View::Settings),
-        Key::Command(c @ '1'..='8') => {
+        Key::Command(c @ '1'..='9') => {
             s.set_view(View::ALL[(*c as u8 - b'1') as usize]);
         }
         Key::Escape => {
@@ -173,12 +181,16 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.explore.filter_menu = false;
             } else if s.alloc.is_some() {
                 s.alloc = None;
+            } else if s.view == View::Jobs && s.jobs.confirm.is_some() {
+                s.jobs.confirm = None;
+            } else if s.view == View::Jobs && s.jobs.selected.is_some() {
+                s.jobs.deselect();
             } else {
                 return false;
             }
         }
         Key::Text(t) => match t.as_str() {
-            d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") => {
+            d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
                 s.set_view(View::ALL[(d.as_bytes()[0] - b'1') as usize]);
             }
             "r" => s.set_range(s.range.next()),
@@ -215,6 +227,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             match s.view {
                 View::Sessions if s.flat => s.move_session(by),
                 View::Sessions => s.move_tree(by),
+                View::Jobs => {
+                    s.jobs.move_by(by);
+                    s.take_jobs_messages();
+                }
                 View::Efficiency => {
                     let n = s.efficiency.as_ref().map_or(0, |e| e.table.rows.len());
                     if n > 0 {
@@ -256,6 +272,10 @@ fn scene(view: View, flat: bool, dark: Option<bool>) -> impl Fn(&mut State) {
         s.view = view;
         s.flat = flat;
         s.refresh(false);
+        if view == View::Jobs {
+            s.jobs.refresh();
+            s.take_jobs_messages();
+        }
         if view == View::Sessions && !flat {
             // Show the allocation panel's content for the first account.
             s.tree.selected = Some(0);
@@ -292,6 +312,60 @@ fn scene_efficiency(s: &mut State) {
 }
 fn scene_compute(s: &mut State) {
     scene(View::Compute, false, None)(s)
+}
+/// The Jobs view over the synthetic orchestrator (`SampleJobs`).
+fn scene_jobs_with(s: &mut State, sample: tracti_view::jobs::sample::SampleJobs) {
+    let api = sample.clone();
+    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs
+        .use_link(tracti_view::jobs::Link::new(Box::new(move || {
+            Ok(Box::new(api.clone()) as Box<dyn tracti_model::jobs::JobsApi>)
+        })));
+    scene(View::Jobs, false, None)(s);
+}
+fn scene_jobs(s: &mut State) {
+    scene_jobs_with(
+        s,
+        tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now()),
+    );
+}
+fn scene_jobs_detail(s: &mut State) {
+    let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
+    let running = sample.running_job();
+    scene_jobs_with(s, sample);
+    s.select_job(running);
+}
+fn scene_jobs_cancel(s: &mut State) {
+    scene_jobs_detail(s);
+    s.jobs.ask_cancel();
+}
+fn scene_jobs_empty(s: &mut State) {
+    scene_jobs_with(s, tracti_view::jobs::sample::SampleJobs::empty());
+}
+/// The orchestrator stopped answering after a first load: the last data
+/// stays, marked stale, under the error.
+fn scene_jobs_error(s: &mut State) {
+    let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
+    scene_jobs_with(s, sample.clone());
+    sample.fail(Some(tracti_model::ApiError::unavailable(
+        "connection refused (desk:7878)",
+    )));
+    s.jobs.refresh();
+}
+fn scene_jobs_unconfigured(s: &mut State) {
+    s.jobs.configure(None, "");
+    s.jobs
+        .use_link(tracti_view::jobs::Link::new(backend::jobs_opener(None)));
+    scene(View::Jobs, false, None)(s);
+}
+fn scene_jobs_credential(s: &mut State) {
+    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.use_link(tracti_view::jobs::Link::new(Box::new(|| {
+        Err(tracti_view::jobs::Problem::NoCredential {
+            url: "http://desk:7878".into(),
+        })
+    })));
+    scene(View::Jobs, false, None)(s);
 }
 fn scene_settings(s: &mut State) {
     scene(View::Settings, false, None)(s)
@@ -398,6 +472,13 @@ const SCENES: &[Scene] = &[
     ("explore", scene_explore),
     ("efficiency", scene_efficiency),
     ("compute", scene_compute),
+    ("jobs", scene_jobs),
+    ("jobs-detail", scene_jobs_detail),
+    ("jobs-cancel", scene_jobs_cancel),
+    ("jobs-empty", scene_jobs_empty),
+    ("jobs-error", scene_jobs_error),
+    ("jobs-unconfigured", scene_jobs_unconfigured),
+    ("jobs-credential", scene_jobs_credential),
     ("settings", scene_settings),
     ("peers", scene_peers),
     ("update", scene_update),
@@ -407,6 +488,11 @@ const SCENES: &[Scene] = &[
 fn main() {
     use tracti_release::install::{APP_ID, development_build, install_desktop};
     let first = std::env::args_os().nth(1);
+    // Never a jobs command, and never a worker agent.
+    if backend::refuses(first.as_deref()) {
+        eprintln!("tracti-desktop: `jobs` is a tracti command; run `tracti jobs …`");
+        std::process::exit(2);
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!("tracti-desktop {}", tracti_release::VERSION);
         return;
@@ -470,6 +556,7 @@ fn main() {
         backend,
         headless: args.headless,
         no_poll: args.no_poll,
+        jobs: args.jobs.clone(),
         restart,
         settings: settings.clone(),
         settings_path,

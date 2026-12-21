@@ -20,6 +20,9 @@ pub struct Args {
     pub no_scan: bool,
     pub no_pull: bool,
     pub no_poll: bool,
+    /// The jobs orchestrator for this run (`--jobs URL`), over the
+    /// Settings choice. `--remote` never selects it.
+    pub jobs: Option<String>,
     /// A headless run (`--snap`, `--tree`, `--script`, …): no background
     /// threads; scenes load data synchronously.
     pub headless: bool,
@@ -39,6 +42,7 @@ impl Args {
                 "--remote" => a.remote = value(&mut it),
                 "--db" => a.db = value(&mut it).map(PathBuf::from),
                 "--config" => a.config = value(&mut it).map(PathBuf::from),
+                "--jobs" => a.jobs = value(&mut it),
                 "--no-scan" => a.no_scan = true,
                 "--no-pull" => a.no_pull = true,
                 "--no-poll" => a.no_poll = true,
@@ -134,6 +138,81 @@ impl Backend {
     }
 }
 
+/// `tracti-desktop jobs …` is never a jobs command (in particular never a
+/// worker agent): `main` refuses it before anything else.
+pub fn refuses(first: Option<&std::ffi::OsStr>) -> bool {
+    first == Some(std::ffi::OsStr::new("jobs"))
+}
+
+/// `$TRACTI_JOBS_CONFIG`, else `jobs.toml` beside the default config: the
+/// file the CLI's job credentials are keyed beside.
+// Copied from the CLI (`crates/tracti/src/jobs.rs`, `paths`): to move
+// into a shared library both use.
+pub fn jobs_config() -> Option<PathBuf> {
+    std::env::var_os("TRACTI_JOBS_CONFIG")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            tracti_engine::config::default_config_path().map(|p| p.with_file_name("jobs.toml"))
+        })
+}
+
+/// How the Jobs view reaches its orchestrator: always over HTTP through
+/// `tracti_client::JobsClient`, built on the jobs worker thread. The app
+/// never opens the jobs database, runs a scheduler or starts an agent.
+/// The credential is the one `tracti jobs remote add URL` saved; the app
+/// never reads it except through the client.
+pub fn jobs_opener(url: Option<String>) -> tracti_view::jobs::Opener {
+    use tracti_view::jobs::Problem;
+    Box::new(move || {
+        let Some(url) = url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+            return Err(Problem::NotConfigured);
+        };
+        open_jobs(url)
+    })
+}
+
+#[cfg(unix)]
+fn open_jobs(
+    url: &str,
+) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_view::jobs::Problem> {
+    use tracti_view::jobs::Problem;
+    let config = jobs_config()
+        .ok_or_else(|| Problem::Failed("cannot determine the jobs settings directory".into()))?;
+    open_jobs_at(url, &config)
+}
+
+/// The client for `url`, with credentials keyed beside `config`.
+#[cfg(unix)]
+fn open_jobs_at(
+    url: &str,
+    config: &std::path::Path,
+) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_view::jobs::Problem> {
+    use tracti_client::JobsClient;
+    use tracti_view::jobs::{Problem, clean};
+    let token = JobsClient::token_path(url, config).map_err(|e| Problem::failed(&e))?;
+    if let Err(e) = std::fs::symlink_metadata(&token)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(Problem::NoCredential { url: clean(url) });
+    }
+    let client = JobsClient::configured(
+        url,
+        config,
+        &[],
+        tracti_engine::tailnet::tailscale_bin().as_deref(),
+    )
+    .map_err(|e| Problem::failed(&e))?;
+    Ok(Box::new(client))
+}
+
+#[cfg(not(unix))]
+fn open_jobs(_: &str) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_view::jobs::Problem> {
+    Err(tracti_view::jobs::Problem::Failed(
+        "the jobs client needs macOS or Linux".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +230,40 @@ mod tests {
         assert_eq!(a.remote.as_deref(), Some("box2"));
         assert_eq!(a.db, Some(PathBuf::from("/tmp/x.db")));
         assert!(a.no_pull && a.headless && !a.no_poll);
+        assert_eq!(a.jobs, None, "--remote never selects the orchestrator");
+        let a = parse("--remote box2 --jobs=http://q:7878");
+        assert_eq!(a.jobs.as_deref(), Some("http://q:7878"));
+    }
+
+    #[test]
+    fn a_jobs_argument_is_refused_before_anything_else() {
+        use std::ffi::OsStr;
+        assert!(refuses(Some(OsStr::new("jobs"))));
+        assert!(!refuses(Some(OsStr::new("--jobs"))));
+        assert!(!refuses(None));
+    }
+
+    #[test]
+    fn the_opener_reports_no_orchestrator_and_a_missing_credential() {
+        use tracti_view::jobs::Problem;
+        assert!(matches!(jobs_opener(None)(), Err(Problem::NotConfigured)));
+        assert!(matches!(
+            jobs_opener(Some("  ".into()))(),
+            Err(Problem::NotConfigured)
+        ));
+        // No credential saved beside this config: the view shows the
+        // command that saves one, for the URL as typed.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("jobs.toml");
+        match open_jobs_at("http://127.0.0.1:7878", &config) {
+            Err(Problem::NoCredential { url }) => assert_eq!(url, "http://127.0.0.1:7878"),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("opened without a credential"),
+        }
+        // An invalid address is an error line, not a missing credential.
+        assert!(matches!(
+            open_jobs_at("http://q:7878/path", &config),
+            Err(Problem::Failed(_))
+        ));
     }
 }
