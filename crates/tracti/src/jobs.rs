@@ -37,6 +37,9 @@ pub enum Action {
         id: u64,
         #[arg(long, short)]
         follow: bool,
+        /// Emit exact bytes even when stdout is a terminal.
+        #[arg(long, conflicts_with = "json")]
+        raw: bool,
     },
     /// Request cancellation and stop a running container.
     Cancel { id: u64 },
@@ -86,6 +89,11 @@ pub enum Action {
         #[command(subcommand)]
         action: Option<WorkerAction>,
     },
+    /// Save credentials for a specific orchestrator.
+    Remote {
+        #[command(subcommand)]
+        action: RemoteAction,
+    },
     /// Create or print this orchestrator's HTTP credential.
     Token {
         #[arg(long)]
@@ -106,7 +114,15 @@ pub enum WorkerAction {
 }
 
 #[derive(clap::Subcommand, Debug)]
+pub enum RemoteAction {
+    /// Read one token from redirected stdin and save it for this exact endpoint.
+    Add { url: String },
+}
+
+#[derive(clap::Subcommand, Debug)]
 pub enum NodeAction {
+    /// Actively probe the workers (requires fresh authorization).
+    Probe,
     /// Enroll a local worker or a remote worker over SSH.
     Add {
         #[arg(default_value = "local")]
@@ -261,6 +277,14 @@ pub fn run(
         )?);
     }
     let (root, config) = paths()?;
+    if let Action::Remote {
+        action: RemoteAction::Add { url },
+    } = action
+    {
+        credentials::save_remote(url, &config)?;
+        print(json, &(), |_| println!("Saved orchestrator credential"))?;
+        return Ok(0);
+    }
     if matches!(action, Action::Token { .. } | Action::Key) {
         let dir = LocalJobs::load(root, &config)?.private_directory()?;
         return match action {
@@ -273,8 +297,12 @@ pub fn run(
         if !matches!(action, Action::Run { .. })
             && let Some(url) = remote.or(local.remote())
         {
-            let api =
-                tracti_client::JobsClient::new(url, &config.with_file_name(credentials::TOKEN))?;
+            let api = tracti_client::JobsClient::configured(
+                url,
+                &config,
+                local.allow_unverified(),
+                tracti_engine::tailnet::tailscale_bin().as_deref(),
+            )?;
             if !json {
                 eprintln!("tracti jobs: orchestrator {}", api.base_url());
             }
@@ -449,7 +477,8 @@ fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
                 .unwrap_or(&j.context.project)
                 .escape_default()
                 .to_string(),
-            a.map(|a| a.node.clone()).unwrap_or_default(),
+            a.map(|a| a.node.escape_default().to_string())
+                .unwrap_or_default(),
             a.and_then(|a| a.exit.as_ref())
                 .map(|e| e.code.to_string())
                 .unwrap_or_default(),
@@ -487,11 +516,11 @@ fn summary(resolved: &ResolvedJob) {
             a.git_commit.escape_default(),
             yes(Some(a.dirty))
         );
-        println!("Snapshot    {}", a.sha256);
+        println!("Snapshot    {}", a.sha256.escape_default());
     } else {
         println!("Source      image only");
     }
-    println!("Job digest  {}", resolved.digest);
+    println!("Job digest  {}", resolved.digest.escape_default());
 }
 fn show(detail: &JobDetail) {
     rows(std::iter::once((&detail.job, detail.attempts.last())));
@@ -509,7 +538,10 @@ fn show(detail: &JobDetail) {
     for a in &detail.attempts {
         println!(
             "Attempt {}.{}  {}  {:?}",
-            a.id.job.0, a.id.number, a.node, a.state
+            a.id.job.0,
+            a.id.number,
+            a.node.escape_default(),
+            a.state
         );
         println!("  Dispatched  {}", time(a.dispatched_at));
         if let Some(t) = a.started_at {
@@ -558,7 +590,7 @@ fn nodes(items: &[JobNode]) {
     for n in items {
         let p = n.probe.as_ref();
         table.add_row([
-            n.name.clone(),
+            n.name.escape_default().to_string(),
             n.worker_id.escape_default().to_string(),
             yes(p.map(|p| p.reachable)).to_string(),
             yes(p.and_then(|p| p.enabled)).to_string(),
@@ -581,7 +613,7 @@ fn nodes(items: &[JobNode]) {
 fn confirm(a: AttemptId, force: bool) -> Result<()> {
     if force {
         eprintln!(
-            "Forced loss gives up proof that the worker stopped this attempt. It may still execute or write outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
+            "Forced loss requires a fresh failed probe (connection failure, timeout or host-key failure). It gives up proof that the worker stopped this attempt. The container may still be running or writing outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
         );
     } else {
         eprintln!("Stop and fence this attempt, then mark the job lost without retry.");
@@ -612,10 +644,10 @@ fn client(
             print(json, &plan, |p| {
                 summary(&p.resolved);
                 for n in &p.candidates {
-                    println!("{n}  eligible");
+                    println!("{}  eligible", n.escape_default());
                 }
                 for (n, r) in &p.excluded {
-                    println!("{n}  excluded, {}", reason(*r));
+                    println!("{}  excluded, {}", n.escape_default(), reason(*r));
                 }
                 if let Some(r) = p.pending {
                     println!("Pending  {}", reason(r));
@@ -653,7 +685,7 @@ fn client(
         Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
         Action::Cancel { id } => job(api.cancel(JobId(*id))?)?,
         Action::Wait { id } => return follow::wait(api, JobId(*id), json),
-        Action::Logs { id, follow } => follow::logs(api, JobId(*id), json, *follow)?,
+        Action::Logs { id, follow, raw } => follow::logs(api, JobId(*id), json, *follow, *raw)?,
         Action::Fetch {
             id,
             to,
@@ -676,6 +708,7 @@ fn client(
         Action::Resume { node: name } => node(api.resume(name)?)?,
         Action::Nodes { action } => match action {
             None => print(json, &api.nodes()?, |items| nodes(items))?,
+            Some(NodeAction::Probe) => print(json, &api.probe_nodes()?, |items| nodes(items))?,
             Some(NodeAction::Add { name, ssh, .. }) => {
                 node(api.add_node(&JobNodeInput {
                     name: name.clone(),
@@ -704,7 +737,11 @@ fn client(
                 api.resolve_lost(*attempt)?
             })?;
         }
-        Action::Agent { .. } | Action::Worker { .. } | Action::Key | Action::Token { .. } => {
+        Action::Agent { .. }
+        | Action::Worker { .. }
+        | Action::Remote { .. }
+        | Action::Key
+        | Action::Token { .. } => {
             unreachable!()
         }
     }

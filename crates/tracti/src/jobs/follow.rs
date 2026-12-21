@@ -3,7 +3,7 @@
 use super::{jobs, print};
 use anyhow::{Result, ensure};
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
@@ -47,6 +47,8 @@ struct Cursor {
     attempt: u32,
     offset: u64,
     emitted: bool,
+    raw: bool,
+    carry: Vec<u8>,
 }
 
 impl Cursor {
@@ -67,6 +69,7 @@ impl Cursor {
         if self.attempt != a.id.number {
             *self = Self {
                 attempt: a.id.number,
+                raw: self.raw,
                 ..Self::default()
             };
         }
@@ -90,8 +93,11 @@ impl Cursor {
             if !chunk.bytes.is_empty() || !self.emitted {
                 if json {
                     writeln!(writer, "{}", serde_json::to_string(&chunk)?)?;
-                } else {
+                } else if self.raw {
                     writer.write_all(&chunk.bytes)?;
+                } else {
+                    self.carry.extend_from_slice(&chunk.bytes);
+                    render_terminal(&mut writer, &mut self.carry, chunk.eof)?;
                 }
                 writer.flush()?;
                 self.emitted = true;
@@ -105,8 +111,17 @@ impl Cursor {
     }
 }
 
-pub(super) fn logs(api: &dyn JobsApi, id: JobId, json: bool, follow: bool) -> Result<()> {
-    let mut cursor = Cursor::default();
+pub(super) fn logs(
+    api: &dyn JobsApi,
+    id: JobId,
+    json: bool,
+    follow: bool,
+    raw: bool,
+) -> Result<()> {
+    let mut cursor = Cursor {
+        raw: raw || !io::stdout().is_terminal(),
+        ..Default::default()
+    };
     loop {
         let detail = api.get(id)?;
         cursor.drain(api, &detail, json, io::stdout().lock(), None)?;
@@ -125,7 +140,14 @@ pub(super) fn run(
     interrupt: &AtomicBool,
     mut host: tracti_jobs::ForegroundHost,
 ) -> Result<i32> {
-    let mut cursor = Cursor::default();
+    let mut cursor = Cursor {
+        raw: if json {
+            !io::stderr().is_terminal()
+        } else {
+            !io::stdout().is_terminal()
+        },
+        ..Default::default()
+    };
     let mut warned = false;
     let mut cancelling = false;
     let mut retrying = false;
@@ -184,4 +206,41 @@ pub(super) fn run(
         }
         thread::sleep(POLL);
     }
+}
+
+// A UTF-8 character can straddle two log chunks. Never write invalid bytes
+// (including lone 8-bit C1 controls) directly to a terminal.
+fn render_terminal(out: &mut impl Write, data: &mut Vec<u8>, eof: bool) -> io::Result<()> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let (text, error) = match std::str::from_utf8(&data[pos..]) {
+            Ok(s) => (s, None),
+            Err(e) => (
+                std::str::from_utf8(&data[pos..pos + e.valid_up_to()]).unwrap(),
+                Some(e),
+            ),
+        };
+        for ch in text.chars() {
+            if (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            {
+                write!(out, "{}", ch.escape_default())?;
+            } else {
+                write!(out, "{ch}")?;
+            }
+        }
+        pos += text.len();
+        if let Some(e) = error {
+            if e.error_len().is_none() && !eof {
+                break;
+            }
+            let len = e.error_len().unwrap_or(data.len() - pos);
+            for byte in &data[pos..pos + len] {
+                write!(out, "\\x{byte:02x}")?;
+            }
+            pos += len;
+        }
+    }
+    data.drain(..pos);
+    Ok(())
 }

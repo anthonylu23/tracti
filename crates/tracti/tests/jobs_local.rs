@@ -870,7 +870,7 @@ esac
         "{worker}"
     );
     let added = human(&["nodes", "add"]);
-    assert_eq!(added, human(&["nodes"]));
+    assert_eq!(added, human(&["nodes", "probe"]));
     let plan = human(&["plan", "-f", "job.yaml"]);
     assert!(
         plan.contains("eligible")

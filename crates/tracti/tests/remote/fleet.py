@@ -1,5 +1,9 @@
 """CLI -> ephemeral loopback HTTP -> scheduler -> fake ssh -> locked agent."""
 import errno
+import base64
+import hashlib
+import pty
+import tty
 import http.client
 import http.server
 import json
@@ -86,13 +90,19 @@ def environment(host):
                 TRACTI_DOCKER='/usr/bin/false', TOKIO_WORKER_THREADS='2')
 
 
-def call(*args, host=client, status=0, trace=False):
+def call(*args, host=client, status=0, trace=False, stdin=None):
     env = environment(host)
     if trace:
         env['TRACTI_LOG'] = 'trace'
-    proc = subprocess.run([exe, 'jobs', *args], cwd=code, env=env, capture_output=True)
+    proc = subprocess.run([exe, 'jobs', *args], cwd=code, env=env, input=stdin, capture_output=True)
     if token and args[0] != 'token':
         assert token not in proc.stderr and token not in proc.stdout
+    if trace:
+        compact = re.sub(rb'\s', b'', proc.stderr.lower())
+        for i in range(len(token) - 7):
+            part = token[i:i+8]
+            assert part not in proc.stderr
+            assert part.hex().encode() not in compact
     assert proc.returncode == status, (args, proc.returncode, proc.stderr[-500:])
     return proc
 
@@ -123,6 +133,24 @@ def marker(file):
     while not file.exists():
         assert serving.poll() is None
         time.sleep(.02)
+
+
+def terminal_logs(raw):
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    args=[exe,'jobs','logs','1'] + (['--raw'] if raw else [])
+    proc=subprocess.Popen(args,cwd=code,env=environment(client),stdout=slave,stderr=subprocess.PIPE)
+    os.close(slave)
+    output=bytearray()
+    try:
+        while part := os.read(master, 4096):
+            output.extend(part)
+    except OSError as e:
+        assert e.errno == errno.EIO
+    finally:
+        os.close(master)
+    assert proc.wait() == 0
+    return bytes(output)
 
 
 def setup():
@@ -173,6 +201,9 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         self.send_response(response.status)
+        for key in ('x-tracti-job', 'x-tracti-attempt'):
+            if value := response.getheader(key):
+                self.send_header(key, value)
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -199,8 +230,10 @@ def lifecycle():
         thread.start()
         via = ['--remote', f'http://127.0.0.1:{proxy.server_port}']
         try:
+            call('list', *via, status=1)
+            call('remote', 'add', via[-1], stdin=token)
             job = api('submit', '-f', 'job.yaml', *via)
-            assert job['id'] == 1 and job['context']['submitter'] == 'loopback'
+            assert job['id'] == 1 and job['context']['submitter'] == 'owner' and job['context']['transport'] == 'loopback'
             assert len(set(LoseReplies.keys)) == 1 and len(LoseReplies.keys) == 2
             assert len(api('list')) == 1
             assert api('wait', '1')['job']['state'] == 'succeeded'
@@ -229,6 +262,14 @@ def lifecycle():
             assert [offset for _, offset in chunks[:3]] == ['0', '65536', '65536'], chunks
             assert chunks[0][0] == chunks[1][0] != chunks[2][0]
             assert len(set(pid for pid, _ in chunks)) == 2
+        unsafe = b'ok\t\n\x1b[2J\x07\x80\r' + 'é'.encode()
+        (state / (cid + '.log')).write_bytes(unsafe)
+        assert call('logs','1').stdout == unsafe
+        assert terminal_logs(True) == unsafe
+        safe = terminal_logs(False)
+        assert safe.startswith(b'ok\t\n') and safe.endswith('é'.encode())
+        assert not any(x in safe for x in [b'\x1b', b'\x07', b'\x80', b'\r'])
+        assert base64.b64decode(api('logs', '1')['bytes']) == unsafe
         (one / 'corrupt').touch()
         assert b'SHA-256' in call('fetch', '1', '--to', 'corrupt', status=1).stderr
         assert not (code / 'corrupt/result').exists()
@@ -252,7 +293,7 @@ def faults():
     api('nodes', 'add', 'down', '--ssh', 'user@two')
     for flag in ('refuse', 'bad-key', 'skew'):
         (two / flag).touch()
-        probe = api('nodes')[0]
+        probe = api('nodes','probe')[0]
         if flag == 'skew':
             assert probe['probe']['protocol'] == 42 and probe['blocked'] == 'protocol_mismatch'
         else:
@@ -341,6 +382,11 @@ try:
             break
         assert reply.status == 404, reply.status
         time.sleep(.02)
+    # Even the legacy token next to jobs.toml cannot authorize a new URL.
+    call('list', status=1)
+    call('remote', 'add', url, stdin=token + b'\n')
+    credential = client / ('jobs-' + hashlib.sha256(url.encode()).hexdigest() + '.token')
+    assert credential.stat().st_mode & 0o777 == 0o600
     assert url.encode() in call('list', trace=True).stderr
     # Even with a remote selected, foreground runs look up the local
     # queue. This client has no local controller and must never enqueue.
@@ -352,13 +398,26 @@ try:
     token = call('token', '--rotate', host=server).stdout.strip()
     assert token != old
     call('list', status=1)
-    credential.write_bytes(token)
+    call('remote', 'add', url, stdin=token)
+    if scenario == 'fake':
+        archive = b'x' * (65536 - 15) + token + b'after'
+        digest = hashlib.sha256(archive).hexdigest()
+        for start in (0,65536):
+            data = json.dumps(dict(sha256=digest,offset=start,bytes=base64.b64encode(archive[start:start+65536]).decode(),last=bool(start)))
+            conn = http.client.HTTPConnection('127.0.0.1', port)
+            conn.request('PUT','/v1/jobs/artifact',data,{'Authorization':'Bearer ' + token.decode(),'Content-Type':'application/json'})
+            reply = conn.getresponse()
+            assert reply.status == (400 if start else 200)
+            assert token not in reply.read()
+            conn.close()
+        assert not list((server / 'state/orchestrator/snapshots').glob(digest+'*'))
     for bad in ['-bad', 'user@bad\tname', 'user@bad\x01', 'user@' + 'z'*400]:
         call('nodes', 'add', 'box', '--ssh=' + bad, status=1)
     if scenario == 'prewrite':
         (one / 'hold').touch()
     api('nodes', 'add', 'main', '--ssh', 'user@one')
-    probe = api('nodes')[0]['probe']
+    assert 'probe' not in api('nodes')[0]
+    probe = api('nodes', 'probe')[0]['probe']
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
     assert not (root / 'untrusted').exists()
     if scenario == 'faults':
