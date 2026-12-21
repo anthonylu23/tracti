@@ -42,6 +42,7 @@ state = one / 'state'
 credential = client / 'jobs.token'
 ssh = root / 'fake-ssh'
 (root / 'exe').write_text(exe)
+(root / 'bad-env').write_text('exit 97\n')
 shutil.copy(here / 'ssh.py', ssh)
 ssh.chmod(0o700)
 for host in [server, client, one, two]:
@@ -94,6 +95,7 @@ formats = '\u061c\u200e\u200f\u200b\u200d\ufeff\U000e007f'
 def environment(host):
     return dict(HOME=str(host), TRACTI_DB=str(host / 'usage.db'),
                 TRACTI_CONFIG=str(host/'config.toml'), XDG_CONFIG_HOME=str(host/'config'), XDG_DATA_HOME=str(host/'data'),
+                LC_ALL='en_US.UTF-8', LANG='en_US.UTF-8',
                 SHELL='/bin/false', ENV=str(root/'bad-env'), BASH_ENV=str(root/'bad-env'),
                 PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE='/usr/bin/false',
                 GIT_CEILING_DIRECTORIES=str(client), TMPDIR=str(root),
@@ -252,6 +254,7 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             data = json.dumps(dict(kind='internal', message='agent\x1b[2J\r\x07' + formats)).encode()
         elif fault == 'node' and self.path.endswith('/nodes'):
             nodes = json.loads(data)
+            nodes[0]['worker_id'] = 'worker\x1b[3J\r\x07' + formats
             nodes[0]['name'] = 'main\x1b[2J\r\x07' + formats
             data = json.dumps(nodes).encode()
         elif fault in ('job', 'attempt', 'digest') and self.path == '/v1/jobs/1':
@@ -343,6 +346,8 @@ def lifecycle():
                     text = result.stderr + result.stdout
                     assert b'[2J' in text and not any(x in text for x in [b'\x1b', b'\x07', b'\r'])
                     assert all(c.encode() not in text for c in formats)
+                    if fault == 'node':
+                        assert rb'worker\u{1b}[3J' in result.stdout
                 for fault in ('interrupt', 'length', 'syntax', 'identity'):
                     LoseReplies.fault = fault
                     msg = call('drain', 'main', *via, status=1).stderr
@@ -907,8 +912,7 @@ try:
     assert hello() == before
     probe = api('nodes', 'probe')[0]['probe']
     assert hello() == before + 1
-    if scenario=='deadline':
-        assert not (root/'bad-ssh-environment').exists()
+    assert not (root / 'bad-ssh-environment').exists()
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
     assert not (root / 'untrusted').exists()
     if scenario == 'restart':

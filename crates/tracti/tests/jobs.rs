@@ -2169,14 +2169,14 @@ fn worker_terminal_escapes_identifier() {
     let a = Agent::enrolled();
     let p = a.path("state/journal.json");
     let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
-    journal["worker_id"] = "id\u{202e}é".into();
+    journal["worker_id"] = "id\x1b[2J\r\x07\n\t\u{202e}é".into();
     fs::write(p, serde_json::to_vec(&journal).unwrap()).unwrap();
     let out = a.cmd().arg("worker").output().unwrap();
     assert!(out.status.success());
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .contains("id\\u{202e}é")
+            .contains(r"id\u{1b}[2J\r\u{7}\n\t\u{202e}é")
     );
 }
 

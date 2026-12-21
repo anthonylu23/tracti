@@ -16,10 +16,10 @@ options = ('-F /dev/null -T -a -x -o BatchMode=yes -o ClearAllForwardings=yes '
            '-o IdentityAgent=none -o PreferredAuthentications=publickey '
            '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -i').split()
 probe = sys.argv[2]=='PermitLocalCommand=yes'
-if os.environ.get('SHELL')!='/bin/sh' or 'BASH_ENV' in os.environ or 'ENV' in os.environ:
-    (root/'bad-ssh-environment').touch()
+if (os.environ.get('LC_ALL') != 'C' or os.environ.get('SHELL') != '/bin/sh'
+        or 'BASH_ENV' in os.environ or 'ENV' in os.environ):
+    (root / 'bad-ssh-environment').touch()
 if probe:
-    assert os.environ['LC_ALL']=='C'
     options = ['-o','PermitLocalCommand=yes','-o','LocalCommand=echo tracti-probe-authenticated'] + options
 assert dest in ('user@one', 'user@two')
 assert sys.argv[1:] == options + [str(key), '--', dest, 'tracti jobs agent --forced']
