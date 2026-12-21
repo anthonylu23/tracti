@@ -98,6 +98,7 @@ fn volume_path(path: &Path, root: &Path) -> Result<PathBuf> {
 }
 
 pub(super) struct Create {
+    pub store: Option<files::StoreVersion>,
     cmd: Command,
     mounts: Vec<Mount>,
 }
@@ -229,12 +230,13 @@ impl Cli<'_> {
         for (name, value) in spec.env.values() {
             cmd.arg("-e").arg(format!("{name}={value}"));
         }
-        for (name, value) in files::secrets(self.root, &spec.secrets)? {
+        let (secrets, store) = files::secrets(self.root, &spec.secrets)?;
+        for (name, value) in secrets {
             cmd.arg("-e").arg(&name).env(name, value);
         }
         cmd.arg("--").arg(&spec.image).args(&spec.command);
         fs::create_dir_all(outputs)?;
-        Ok(Create { cmd, mounts })
+        Ok(Create { cmd, mounts, store })
     }
 
     pub fn create_start(&self, mut create: Create, attempt: AttemptId) -> Result<Container> {

@@ -21,11 +21,15 @@ pub(super) struct Journal {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Record {
-    Fenced,
+    Fenced {
+        accepted: Option<String>,
+    },
     Accepted {
         digest: String,
         reservation: Reservation,
         secrets: Vec<SecretName>,
+        store: Option<super::files::StoreVersion>,
+        stopped: bool,
     },
     Collecting {
         digest: String,
@@ -39,7 +43,7 @@ pub(super) enum Record {
 impl Record {
     pub fn digest(&self) -> Option<&str> {
         match self {
-            Self::Fenced => None,
+            Self::Fenced { accepted } => accepted.as_deref(),
             Self::Accepted { digest, .. }
             | Self::Collecting { digest, .. }
             | Self::Collected { digest } => Some(digest),

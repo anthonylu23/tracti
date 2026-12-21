@@ -270,12 +270,15 @@ impl Session<'_> {
                 let Some(owned) = self.cli().find(attempt)? else {
                     return Ok(AgentReply::NotFound);
                 };
-                let Some(Record::Accepted { secrets, .. }) =
+                let Some(Record::Accepted { secrets, store, .. }) =
                     self.journal.attempts.get(&attempt.container_name())
                 else {
                     return Ok(AgentReply::NotFound);
                 };
-                let secrets = files::secrets(&self.root, secrets)?;
+                let (secrets, version) = files::secrets(&self.root, secrets)?;
+                if version != *store {
+                    return Ok(AgentReply::Refused(PendingReason::Policy));
+                }
                 let path = self.outputs(attempt);
                 match command {
                     Logs { offset, limit, .. } => Ok(AgentReply::Logs(
@@ -317,7 +320,7 @@ impl Session<'_> {
         }
         // Any subsequent refusal, even one followed by a lost response,
         // must already have fenced delayed delivery of the same envelope.
-        self.record(attempt, Record::Fenced)?;
+        self.record(attempt, Record::Fenced { accepted: None })?;
         if !self.policy.enabled {
             return Ok(AgentReply::Refused(PendingReason::Disabled));
         }
@@ -360,6 +363,8 @@ impl Session<'_> {
                 digest: resolved.digest.clone(),
                 reservation: launch.reservation,
                 secrets: spec.secrets.clone(),
+                store: create.store,
+                stopped: false,
             },
         )?;
         let container = self.cli().create_start(create, attempt)?;
@@ -378,12 +383,17 @@ impl Session<'_> {
             .attempts
             .iter()
             .filter_map(|(name, record)| {
-                let Record::Accepted { reservation, .. } = record else {
+                let Record::Accepted {
+                    reservation,
+                    stopped,
+                    ..
+                } = record
+                else {
                     return None;
                 };
                 let observed = by_name.get(name.as_str());
                 // An accepted but missing container still holds its full limit.
-                if observed.is_some_and(|c| c.exit.is_some()) {
+                if observed.map_or(*stopped, |c| c.exit.is_some()) {
                     return None;
                 }
                 Some(Held {
@@ -409,7 +419,9 @@ impl Session<'_> {
         if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
             return Ok(CONFLICT);
         }
-        let exit = match self.cli().find(attempt)? {
+        let owned = self.cli().find(attempt)?;
+        let missing = owned.is_none();
+        let exit = match owned {
             Some(owned) if owned.container.digest != digest => return Ok(CONFLICT),
             Some(owned) if owned.container.started_at.is_none() => {
                 self.cli().remove(&owned)?;
@@ -422,10 +434,24 @@ impl Session<'_> {
             None if known.is_some() && !fence => return Ok(CONFLICT),
             None => None,
         };
-        // A retained accepted container is itself durably fenced against
-        // another create. Keep its reservation and digest for inspection.
-        if exit.is_none() {
-            self.record(attempt, Record::Fenced)?;
+        // Retain the digest after explicit loss resolution. A repeated
+        // Stop still cannot infer an exit if an accepted container vanished.
+        let record = self.journal.attempts.get_mut(&attempt.container_name());
+        if exit.is_some() {
+            if let Some(Record::Accepted { stopped, .. }) = record {
+                *stopped = true;
+                self.journal.save(&self.root)?;
+            }
+        } else if !matches!(
+            record,
+            Some(Record::Collecting { .. } | Record::Collected { .. })
+        ) {
+            let accepted = if missing {
+                record.and_then(|r| r.digest().map(str::to_owned))
+            } else {
+                None
+            };
+            self.record(attempt, Record::Fenced { accepted })?;
         }
         Ok(if fence {
             AgentReply::Fenced {

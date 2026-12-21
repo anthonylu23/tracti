@@ -17,10 +17,34 @@ use tracti_model::jobs::*;
 
 pub(super) type Secrets = BTreeMap<String, String>;
 
-pub(super) fn secrets(root: &Path, names: &[SecretName]) -> Result<Secrets> {
+// A changed store cannot screen old logs. Bind reads to the file
+// incarnation used at create, without retaining any secret-derived data.
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq)]
+pub(super) struct StoreVersion {
+    device: u64,
+    inode: u64,
+    seconds: i64,
+    nanos: i64,
+}
+
+impl From<std::fs::Metadata> for StoreVersion {
+    fn from(meta: std::fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            seconds: meta.ctime(),
+            nanos: meta.ctime_nsec(),
+        }
+    }
+}
+
+pub(super) fn secrets(
+    root: &Path,
+    names: &[SecretName],
+) -> Result<(Secrets, Option<StoreVersion>)> {
     let mut selected = Secrets::new();
     if names.is_empty() {
-        return Ok(selected);
+        return Ok((selected, None));
     }
     let file = File::options()
         .read(true)
@@ -29,7 +53,8 @@ pub(super) fn secrets(root: &Path, names: &[SecretName]) -> Result<Secrets> {
     let meta = file.metadata()?;
     ensure!(meta.is_file() && meta.uid() == geteuid().as_raw() && meta.mode() & 0o7777 == 0o600);
     ensure!(meta.len() <= MAX_FRAME_BYTES as u64);
-    let mut store: Secrets = toml::from_str(&io::read_to_string(file)?)
+    let version = StoreVersion::from(meta);
+    let mut store: Secrets = toml::from_str(&io::read_to_string(&file)?)
         .map_err(|_| anyhow::anyhow!("invalid secret store"))?;
     for name in names {
         let key = name.as_str();
@@ -51,7 +76,8 @@ pub(super) fn secrets(root: &Path, names: &[SecretName]) -> Result<Secrets> {
         );
         selected.insert(key.into(), value);
     }
-    Ok(selected)
+    ensure!(StoreVersion::from(file.metadata()?) == version);
+    Ok((selected, Some(version)))
 }
 
 fn open(root: &File, path: &OutputPath) -> io::Result<File> {

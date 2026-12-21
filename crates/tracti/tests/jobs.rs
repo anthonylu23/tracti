@@ -262,8 +262,7 @@ test "$(ls /sys/class/net)" = lo
 test "$(cat /work/data)" = hello
 if touch /work/new 2>/dev/null; then exit 8; fi
 cp /work/data /outputs/result
-printf abc
-printf def >&2"#,
+printf abcdef >&2"#,
         meta.uid(),
         meta.gid()
     );
@@ -296,6 +295,11 @@ printf def >&2"#,
         assert_eq!(inv.containers.len(), 1);
         assert_eq!(inv.containers[0].attempt, attempt);
         if i == 3 {
+            assert!(inv.evidence.free_memory > 0);
+            assert!(
+                inv.containers[0].resident.is_some(),
+                "expected cgroup memory evidence"
+            );
             let ready = agent.path(&format!("state/outputs/{}/ready", attempt.job.0));
             for _ in 0..50 {
                 if ready.exists() {
@@ -610,6 +614,22 @@ fn exact_create_argv_private_store_and_contained_outputs() {
         a.call(OutputManifest { attempt }),
         AgentReply::Refused(_)
     ));
+    // An old log must not become readable with a replacement store.
+    fs::remove_file(store).unwrap();
+    a.write("state/secrets.toml", "HF_TOKEN = 'rotated'");
+    fs::set_permissions(
+        a.path("state/secrets.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert_eq!(
+        a.call(Logs {
+            attempt,
+            offset: 0,
+            limit: 64
+        }),
+        AgentReply::Refused(PendingReason::Policy)
+    );
 }
 
 #[test]
