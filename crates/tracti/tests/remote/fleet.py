@@ -332,7 +332,9 @@ def lifecycle():
     job = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner')
     if not real:
         local = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner', host=server)
-        assert local == job
+        # The scheduler can update the pending reason between these two reads.
+        assert local['id'] == job['id'] and local['context'] == job['context']
+        assert len(api('list')) == 1
         assert b'queue limit' in call('submit', '-f', 'sleep.yaml', host=server, status=1).stderr
     assert api('cancel', str(job['id']))['state'] == 'cancelled'
     assert not api('resume', 'main')['draining']
