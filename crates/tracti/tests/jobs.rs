@@ -268,9 +268,10 @@ printf abcdef >&2"#,
     );
     for (i, script) in [
         ok.as_str(),
-        "exit 17",
+        "set -e; mkdir /outputs/d; touch /outputs/d/f; chmod 0500 /outputs/d; exit 17",
         r#"exec awk 'BEGIN { s="0123456789"; for (i=0;i<24;i++) s=s s; print length(s) }'"#,
         "trap 'exit 23' TERM; touch /outputs/ready; sleep 3 & wait",
+        "trap '' TERM; touch /outputs/ready; exec sleep 5",
     ]
     .into_iter()
     .enumerate()
@@ -294,7 +295,7 @@ printf abcdef >&2"#,
         };
         assert_eq!(inv.containers.len(), 1);
         assert_eq!(inv.containers[0].attempt, attempt);
-        if i == 3 {
+        if i >= 3 {
             assert!(inv.evidence.free_memory > 0);
             assert!(
                 inv.containers[0].resident.is_some(),
@@ -308,19 +309,42 @@ printf abcdef >&2"#,
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             assert!(ready.exists());
-            let stopped = agent.call(Stop {
-                attempt,
-                digest: digest.clone(),
-                grace_period: 2,
-            });
-            assert!(
-                matches!(
-                    stopped,
-                    AgentReply::Stopped {
-                        exit: Some(ExitStatus { code: 23, .. }),
-                        ..
+            let stop = || {
+                agent.call(Stop {
+                    attempt,
+                    digest: digest.clone(),
+                    grace_period: 2,
+                })
+            };
+            let stopped = if i == 3 {
+                stop()
+            } else {
+                std::thread::scope(|scope| {
+                    let pending = scope.spawn(stop);
+                    let journal = agent.path("state/journal.json");
+                    let stopping = || {
+                        fs::read_to_string(&journal)
+                            .unwrap()
+                            .contains(r#""stopping":true"#)
+                    };
+                    for _ in 0..100 {
+                        if stopping() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                ),
+                    assert!(stopping());
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let observed = agent.call(Inspect);
+                    assert!(!pending.is_finished());
+                    assert!(matches!(observed, AgentReply::Inventory(i)
+                        if i.containers.len() == 1 && i.containers[0].attempt == attempt
+                            && i.containers[0].exit.is_none()));
+                    pending.join().unwrap()
+                })
+            };
+            assert!(
+                matches!(stopped, AgentReply::Stopped { exit: Some(_), .. }),
                 "{stopped:?}"
             );
         }
@@ -332,7 +356,12 @@ printf abcdef >&2"#,
         };
         let exit = c.exit.unwrap();
         assert_eq!(exit.oom, i == 2, "case {i}: {exit:?}");
-        assert_eq!(exit.code, [0, 17, 137, 23][i]);
+        assert_eq!(exit.code, [0, 17, 137, 23, 137][i]);
+        if i == 1 {
+            let d = agent.path(&format!("state/outputs/{}/d", attempt.job.0));
+            assert_eq!(d.metadata().unwrap().mode() & 0o777, 0o500);
+            assert!(d.join("f").is_file());
+        }
         if i == 0 {
             assert_eq!(
                 agent.call(Logs {
@@ -636,10 +665,13 @@ fn exact_create_argv_private_store_and_contained_outputs() {
 #[test]
 fn denied_mount_sources_and_csv_fields_never_reach_docker() {
     let a = Agent::enrolled();
-    for dir in [".ssh", ".config", "safe"] {
+    for dir in [".ssh", ".ssh/sub", ".config", "safe"] {
         fs::create_dir(a.path(dir)).unwrap();
     }
-    for (i, dir) in [".ssh", ".config", "state", ""].into_iter().enumerate() {
+    for (i, dir) in [".ssh", ".ssh/sub", ".config", "state", ""]
+        .into_iter()
+        .enumerate()
+    {
         let link = a.path(&format!("link{i}"));
         symlink(a.path(dir), &link).unwrap();
         a.write(
@@ -826,6 +858,17 @@ fn cli_errors_keep_ambiguous_attempts_fenced_and_recover_collection() {
             }
         }
         assert_eq!(a.calls().iter().filter(|v| v[2] == "create").count(), 1);
+        assert_eq!(
+            a.calls().iter().filter(|v| v[2] == "start").count(),
+            usize::from(matches!(fault, "lost-start" | "start-error"))
+        );
+        assert_eq!(
+            fs::read_to_string(a.path("starts"))
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            usize::from(fault == "lost-start")
+        );
     }
 }
 
@@ -862,6 +905,10 @@ fn rejected_archives_never_enter_the_cache() {
         ("fifo", b'6', 0),
         ("sparse", b'S', 0),
         ("pax", b'x', 0),
+        ("long", b'L', 0),
+        ("long-link", b'K', 0),
+        ("global", b'g', 0),
+        ("short", b'0', 4096),
         ("huge", b'0', MAX_ARTIFACT_BYTES + 1),
     ] {
         let mut h = tar::Header::new_ustar();
@@ -875,6 +922,17 @@ fn rejected_archives_never_enter_the_cache() {
         h.set_cksum();
         let mut bytes = h.as_bytes().to_vec();
         bytes.resize(1536, 0);
+        put(bytes, 0);
+    }
+    for name in ["data", "data/nested", &["d"; 65].join("/")] {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(0);
+        h.set_mode(0o600);
+        h.set_path(name).unwrap();
+        h.set_cksum();
+        let mut bytes = archive()[..1024].to_vec();
+        bytes.extend_from_slice(h.as_bytes());
+        bytes.resize(2560, 0);
         put(bytes, 0);
     }
     assert!(!agent.path("state/artifacts/escape").exists());
@@ -915,7 +973,7 @@ fn synthetic_nvidia_findings_are_separate_from_placement() {
         r#"#!/bin/sh
 case "$1" in
     --query-gpu=uuid,memory.total,memory.free) printf 'GPU-A, 4096, 3072\nGPU-B, 2048, [N/A]\n' ;;
-    --query-compute-apps=gpu_uuid) echo GPU-A ;;
+    --query-compute-apps=gpu_uuid) printf ' \nGPU-A\n\n' ;;
     *) exit 1 ;;
 esac
 "#,
@@ -951,15 +1009,22 @@ fn manifest_caps_hashes_and_reports_truncation_without_fd_fanout() {
     let l = job(1, "");
     run_job(&a, &l);
     let root = a.path("state/outputs/1");
-    for i in 0..6 {
+    let list = || {
+        let result = a.call(AgentCommand::OutputManifest { attempt: l.attempt });
+        serde_json::to_value(result).unwrap()["output_manifest"].clone()
+    };
+    // Exercise the per-file limit while the entire call budget is available.
+    fs::File::create(root.join("file5"))
+        .unwrap()
+        .set_len(9 << 20)
+        .unwrap();
+    assert!(list()["files"][0].get("sha256").is_none());
+    for i in 0..5 {
         fs::File::create(root.join(format!("file{i}")))
             .unwrap()
-            .set_len(if i == 5 { 9 << 20 } else { 8 << 20 })
+            .set_len(8 << 20)
             .unwrap();
     }
-    let list = || {
-        serde_json::to_value(a.call(AgentCommand::OutputManifest{attempt:l.attempt})).unwrap()["output_manifest"].clone()
-    };
     let m = list();
     let entries = m["files"].as_array().unwrap();
     assert_eq!(entries.len(), 6);
@@ -1125,16 +1190,27 @@ fn output_io_failure_is_not_a_terminal_policy_decision() {
 
 #[test]
 fn observed_natural_exit_releases_capacity_even_if_removed_externally() {
-    let a = Agent::enrolled();
-    a.write("fault", "exit:0");
-    let l = job(1, "");
-    run_job(&a, &l);
-    assert!(
-        matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i) if i.containers[0].exit.is_some())
-    );
-    fs::remove_file(a.path(&format!("{:056x}00000001.container", 1))).unwrap();
-    assert_eq!(a.call(collect(&l)), AgentReply::NotFound);
-    assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
+    for fast in [false, true] {
+        let a = Agent::enrolled();
+        if fast {
+            a.write("fault", "exit:0");
+        }
+        let l = job(1, "");
+        run_job(&a, &l);
+        let path = a.path(&format!("{:056x}00000001.container", 1));
+        if !fast {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value[3]["Status"] = "exited".into();
+            value[3]["FinishedAt"] = "2026-12-20T00:00:01Z".into();
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(matches!(a.call(AgentCommand::Inspect),
+                AgentReply::Inventory(i) if i.containers[0].exit.is_some()));
+        }
+        fs::remove_file(path).unwrap();
+        assert_eq!(a.call(collect(&l)), AgentReply::NotFound);
+        assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
+    }
 }
 
 #[test]
@@ -1298,4 +1374,127 @@ fn blocked_artifact_digest_leaves_other_uploads_and_inspection_free() {
         assert!(matches!(reply, AgentReply::Inventory(_)));
         assert_eq!(first.join().unwrap(), digest);
     });
+}
+
+#[test]
+fn secret_windows_touch_only_requested_bytes_and_cover_names() {
+    let a = Agent::enrolled();
+    store(&a, "SHORT='abc'\nLONG='01234567890123456789'");
+    let l = job(1, "secrets: [SHORT,LONG]");
+    run_job(&a, &l);
+    a.write("state/outputs/1/result", "xxabcyy");
+    a.write(&format!("{:056x}00000001.log", 1), "xxabcyy");
+    for (offset, n) in [(0, 2), (5, 2), (7, 1)] {
+        assert!(matches!(
+            a.call(read(&l, "result", offset, n)),
+            AgentReply::OutputChunk(_)
+        ));
+        assert!(matches!(
+            a.call(AgentCommand::Logs {
+                attempt: l.attempt,
+                offset,
+                limit: n
+            }),
+            AgentReply::Logs(_)
+        ));
+    }
+    for offset in 2..5 {
+        assert!(matches!(
+            a.call(read(&l, "result", offset, 1)),
+            AgentReply::Refused(_)
+        ));
+    }
+    a.write("state/outputs/1/abc", "x");
+    assert!(matches!(
+        a.call(AgentCommand::OutputManifest { attempt: l.attempt }),
+        AgentReply::Refused(_)
+    ));
+}
+
+#[test]
+fn dangerous_secret_names_never_enter_create() {
+    let a = Agent::enrolled();
+    for (i, key) in [
+        "PATH",
+        "HOME",
+        "DOCKER_HOST",
+        "LD_PRELOAD",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "MALLOC_TRACE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store(&a, &format!("{key}='private-test-value'"));
+        assert_eq!(
+            a.launch(1 + i as u64, &format!("secrets: [{key}]")),
+            AgentReply::Refused(PendingReason::Policy),
+            "{key}"
+        );
+    }
+    assert!(a.calls().iter().all(|v| v[2] != "create"));
+}
+
+#[test]
+fn fifo_and_hard_link_are_not_output_files() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    let dest = a.path("state/outputs/1/x");
+    a.write("outside", "private");
+    fs::hard_link(a.path("outside"), &dest).unwrap();
+    for i in 0..2 {
+        if i == 1 {
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&dest)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_eq!(a.call(read(&l, "x", 0, 8)), AgentReply::NotFound);
+        assert!(matches!(
+            a.call(AgentCommand::OutputManifest { attempt: l.attempt }),
+            AgentReply::Refused(_)
+        ));
+        fs::remove_file(&dest).unwrap();
+    }
+}
+
+#[test]
+fn canonical_home_is_protected_before_ssh_exists() {
+    let a = Agent::enrolled();
+    let home = a.path("real");
+    fs::create_dir(&home).unwrap();
+    symlink(&home, a.path("alias")).unwrap();
+    a.write(
+        "jobs.toml",
+        &format!("{POLICY}[worker.volumes.v]\npath='{}'", home.display()),
+    );
+    let req = a.request(AgentCommand::Launch(Box::new(job(
+        1,
+        "volumes: [{name: v, target: /v}]",
+    ))));
+    let mut child = a
+        .cmd()
+        .env("HOME", a.path("alias"))
+        .arg("agent")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &req).unwrap();
+    let reply: AgentResponse =
+        serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(reply.reply, AgentReply::Refused(PendingReason::Policy));
 }

@@ -67,3 +67,28 @@ impl Listing {
         AgentReply::OutputManifest(self.manifest)
     }
 }
+
+#[test]
+fn escaped_paths_leave_room_for_the_response_envelope() {
+    let attempt = AttemptId {
+        job: JobId(u64::MAX),
+        number: u32::MAX,
+    };
+    let mut list = Listing::new(attempt);
+    for i in 0..MAX_VISITS {
+        let path = OutputPath::try_from(format!("{i}{}", "\"".repeat(240))).unwrap();
+        assert!(list.visit());
+        if !list.add(path, 0, || Ok("a".repeat(64))).unwrap() {
+            break;
+        }
+    }
+    let reply = list.finish();
+    assert!(matches!(&reply, AgentReply::OutputManifest(m)
+        if m.truncated && !m.files.is_empty() && m.files.len() < MAX_VISITS));
+    crate::worker::check_frame(&AgentResponse {
+        protocol: JOBS_AGENT_PROTOCOL,
+        request_id: u64::MAX,
+        reply,
+    })
+    .unwrap();
+}
