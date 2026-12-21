@@ -21,6 +21,11 @@ serde_yaml_ng = "0.10.0"
 sha2 = "0.10.9"
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+tar = { version = "0.4.46", default-features = false }
+toml = "1.2.3"
+
 [lints]
 workspace = true
 

@@ -1,0 +1,484 @@
+//! Linux, CPU-only worker. Each request reopens the state under a process
+//! lock and rereads policy. No controller-provided local paths or flags.
+mod artifacts;
+mod cli;
+mod evidence;
+mod files;
+mod journal;
+
+use crate::{
+    Held, TransportError, Worker,
+    admission::validate_reservation,
+    input::{digest, valid_digest},
+    worker::check_frame,
+};
+use anyhow::{Result, ensure};
+use cli::Cli;
+use journal::{Journal, Record};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{self, File},
+    io::ErrorKind,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tracti_model::jobs::*;
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    worker: WorkerPolicy,
+}
+
+pub struct DockerWorker {
+    root: PathBuf,
+    config: PathBuf,
+    docker: OsString,
+    sample: fn(Option<bool>) -> AdmissionEvidence,
+}
+
+impl DockerWorker {
+    pub fn new(root: PathBuf, config: PathBuf) -> Self {
+        Self {
+            root,
+            config,
+            docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
+            sample: evidence::sample,
+        }
+    }
+
+    fn lock(&self) -> Result<Session<'_>> {
+        let (lock, journal) = Journal::lock(&self.root)?;
+        let settings: Settings = match fs::read_to_string(&self.config) {
+            Ok(text) => toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid jobs.toml"))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Session {
+            worker: self,
+            root: self.root.canonicalize()?,
+            policy: settings.worker,
+            lock,
+            journal,
+        })
+    }
+
+    pub fn status(&self) -> Result<WorkerStatus> {
+        Ok(self.lock()?.status())
+    }
+
+    fn exchange(&self, request: AgentRequest) -> Result<AgentReply> {
+        let mut session = self.lock()?;
+        let correct_target = match &request.worker_id {
+            Some(id) => id == &session.journal.worker_id,
+            None => matches!(request.command, AgentCommand::Hello),
+        };
+        if request.protocol != JOBS_AGENT_PROTOCOL || !correct_target {
+            return Ok(AgentReply::Refused(PendingReason::ProtocolMismatch));
+        }
+        let controller = request.controller_id;
+        if controller.trim().is_empty()
+            || controller.contains('\0')
+            || session
+                .journal
+                .controller
+                .as_ref()
+                .is_some_and(|id| id != &controller)
+        {
+            return Ok(AgentReply::Refused(PendingReason::ControllerMismatch));
+        }
+        match request.command {
+            AgentCommand::Hello => Ok(AgentReply::Hello(session.status().capabilities)),
+            AgentCommand::Enroll if !session.policy.enabled => {
+                Ok(AgentReply::Refused(PendingReason::Disabled))
+            }
+            AgentCommand::Enroll => {
+                if controller.len() > 1024 {
+                    return Ok(AgentReply::Invalid);
+                }
+                session.journal.controller = Some(controller);
+                session.journal.save(&session.root)?;
+                Ok(AgentReply::Enrolled)
+            }
+            _ if session.journal.controller.is_none() => {
+                Ok(AgentReply::Refused(PendingReason::ControllerMismatch))
+            }
+            AgentCommand::Wait {
+                attempt,
+                timeout_ms,
+            } if timeout_ms <= MAX_WAIT_MS => {
+                let until = Instant::now() + Duration::from_millis(timeout_ms.into());
+                loop {
+                    let Some(owned) = session.cli().find(attempt)? else {
+                        return Ok(AgentReply::NotFound);
+                    };
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || owned.container.exit.is_some() {
+                        return Ok(AgentReply::Observed(owned.container));
+                    }
+                    // A stop or collect must be able to run during Wait.
+                    drop(session);
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                    session = self.lock()?;
+                    ensure!(
+                        session.journal.controller.as_ref() == Some(&controller)
+                            && Some(&session.journal.worker_id) == request.worker_id.as_ref()
+                    );
+                }
+            }
+            command => session.execute(command),
+        }
+    }
+}
+
+impl Worker for DockerWorker {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        check_frame(&request)?;
+        let response = AgentResponse {
+            protocol: JOBS_AGENT_PROTOCOL,
+            request_id: request.request_id,
+            // Never propagate process diagnostics or mistake a lost Docker
+            // result for a definitive pre-launch refusal.
+            reply: self.exchange(request).map_err(|_| TransportError::Lost)?,
+        };
+        check_frame(&response)?;
+        Ok(response)
+    }
+}
+
+struct Session<'a> {
+    worker: &'a DockerWorker,
+    root: PathBuf,
+    policy: WorkerPolicy,
+    lock: File,
+    journal: Journal,
+}
+
+const CONFLICT: AgentReply = AgentReply::Refused(PendingReason::InventoryConflict);
+
+impl Session<'_> {
+    fn cli(&self) -> Cli<'_> {
+        Cli {
+            program: &self.worker.docker,
+            root: &self.root,
+            lock: &self.lock,
+            journal: &self.journal,
+        }
+    }
+
+    fn status(&self) -> WorkerStatus {
+        let info = self.cli().info();
+        let cpu_count = info.as_ref().map(|i| i.cpus);
+        let registered = info.as_ref().map(|i| i.runtimes.contains_key("nvidia"));
+        // Missing runtime is a definite no. Registration alone proves
+        // nothing about device access. GPU qualification is a later phase.
+        let runtime = (registered == Some(false)).then_some(false);
+        let mut pool = self.policy.pool.clone();
+        if let Some(n) = cpu_count {
+            pool.cpus = pool.cpus.min(n);
+        }
+        WorkerStatus {
+            capabilities: Capabilities {
+                worker_id: self.journal.worker_id.clone(),
+                enabled: self.policy.enabled,
+                docker: info.as_ref().is_some_and(evidence::Info::usable),
+                pool,
+                reserve: self.policy.reserve,
+                allowed_images: self.policy.allowed_images.clone(),
+                volumes: self
+                    .policy
+                    .volumes
+                    .iter()
+                    .map(|(name, v)| (name.clone(), v.read_only))
+                    .collect(),
+                gpu_devices: Default::default(),
+            },
+            controller_id: self.journal.controller.clone(),
+            cpu_count,
+            nvidia_runtime_registered: registered,
+            nvidia_runtime: runtime,
+            evidence: (self.worker.sample)(runtime),
+        }
+    }
+
+    fn record(&mut self, attempt: AttemptId, record: Record) -> Result<()> {
+        self.journal
+            .attempts
+            .insert(attempt.container_name(), record);
+        self.journal.save(&self.root)
+    }
+
+    fn execute(&mut self, command: AgentCommand) -> Result<AgentReply> {
+        use AgentCommand::*;
+        match command {
+            Inspect => {
+                let containers = self
+                    .cli()
+                    .inventory()?
+                    .into_values()
+                    .map(|o| o.container)
+                    .collect();
+                let WorkerStatus {
+                    capabilities,
+                    evidence,
+                    ..
+                } = self.status();
+                Ok(AgentReply::Inventory(Inventory {
+                    capabilities,
+                    evidence,
+                    containers,
+                }))
+            }
+            Launch(launch) => self.launch(*launch),
+            Stop {
+                attempt,
+                digest,
+                grace_period,
+            } if grace_period <= MAX_GRACE_SECONDS => {
+                self.stop(attempt, digest, grace_period, false)
+            }
+            Fence {
+                attempt,
+                digest,
+                grace_period,
+            } if grace_period <= MAX_GRACE_SECONDS => {
+                self.stop(attempt, digest, grace_period, true)
+            }
+            Collect { attempt, digest } => self.collect(attempt, digest),
+            HasArtifact { sha256 } if valid_digest(&sha256) => Ok(AgentReply::Artifact {
+                present: self.root.join("artifacts").join(sha256).is_dir(),
+            }),
+            PutArtifact {
+                sha256,
+                offset,
+                bytes,
+                last,
+            } if valid_digest(&sha256)
+                && bytes.len() <= MAX_CHUNK_BYTES as usize
+                && offset.saturating_add(bytes.len() as u64) <= MAX_ARTIFACT_BYTES =>
+            {
+                artifacts::upload(&self.root, &sha256, offset, &bytes, last)
+            }
+            Logs { limit, .. } | ReadOutput { limit, .. }
+                if !(1..=MAX_CHUNK_BYTES).contains(&limit) =>
+            {
+                Ok(AgentReply::Invalid)
+            }
+            Logs { attempt, .. } | ReadOutput { attempt, .. } | OutputManifest { attempt } => {
+                let Some(owned) = self.cli().find(attempt)? else {
+                    return Ok(AgentReply::NotFound);
+                };
+                let Some(Record::Accepted { secrets, .. }) =
+                    self.journal.attempts.get(&attempt.container_name())
+                else {
+                    return Ok(AgentReply::NotFound);
+                };
+                let secrets = files::secrets(&self.root, secrets)?;
+                let path = self.outputs(attempt);
+                match command {
+                    Logs { offset, limit, .. } => Ok(AgentReply::Logs(
+                        self.cli().logs(&owned, offset, limit, &secrets)?,
+                    )),
+                    ReadOutput {
+                        path: relative,
+                        offset,
+                        limit,
+                        ..
+                    } => files::read_output(&path, relative, offset, limit, &secrets),
+                    _ => files::manifest(&path, attempt, &secrets),
+                }
+            }
+            _ => Ok(AgentReply::Invalid),
+        }
+    }
+
+    fn outputs(&self, attempt: AttemptId) -> PathBuf {
+        self.root.join("outputs").join(attempt.job.0.to_string())
+    }
+
+    fn launch(&mut self, launch: Launch) -> Result<AgentReply> {
+        let attempt = launch.attempt;
+        let resolved = &launch.resolved;
+        let spec = &resolved.spec;
+        if let Some(previous) = self.journal.attempts.get(&attempt.container_name()) {
+            if matches!(previous, Record::Accepted { .. })
+                && let Some(owned) = self.cli().find(attempt)?
+                && owned.container.digest == resolved.digest
+                && owned.container.reservation == launch.reservation
+            {
+                return Ok(AgentReply::Launched {
+                    container: owned.container,
+                    evidence: self.status().evidence,
+                });
+            }
+            return Ok(CONFLICT);
+        }
+        // Any subsequent refusal, even one followed by a lost response,
+        // must already have fenced delayed delivery of the same envelope.
+        self.record(attempt, Record::Fenced)?;
+        if !self.policy.enabled {
+            return Ok(AgentReply::Refused(PendingReason::Disabled));
+        }
+        if spec.validate().is_err()
+            || digest(spec, &resolved.artifact).as_ref() != Ok(&resolved.digest)
+            || (spec.source.mode == SourceMode::None) != resolved.artifact.is_none()
+            || resolved.artifact.as_ref().is_some_and(|a| {
+                !valid_digest(&a.sha256)
+                    || a.git_commit.trim().is_empty()
+                    || (spec.source.mode == SourceMode::Head && a.dirty)
+            })
+        {
+            return Ok(AgentReply::Invalid);
+        }
+        if resolved
+            .artifact
+            .as_ref()
+            .is_some_and(|a| !self.root.join("artifacts").join(&a.sha256).is_dir())
+        {
+            return Ok(AgentReply::Refused(PendingReason::ArtifactMissing));
+        }
+        let all = self.cli().inventory()?;
+        let status = self.status();
+        let held = self.held(&all);
+        if let Err(reason) = validate_reservation(
+            spec,
+            &launch.reservation,
+            &status.capabilities,
+            &status.evidence,
+            &held,
+        ) {
+            return Ok(AgentReply::Refused(reason));
+        }
+        let Ok(create) = self.cli().prepare(&launch, &self.policy) else {
+            return Ok(AgentReply::Refused(PendingReason::Policy));
+        };
+        self.record(
+            attempt,
+            Record::Accepted {
+                digest: resolved.digest.clone(),
+                reservation: launch.reservation,
+                secrets: spec.secrets.clone(),
+            },
+        )?;
+        let container = self.cli().create_start(create, attempt)?;
+        Ok(AgentReply::Launched {
+            container,
+            evidence: status.evidence,
+        })
+    }
+
+    fn held<'a>(&'a self, all: &BTreeMap<AttemptId, cli::Owned>) -> Vec<Held<'a>> {
+        let by_name: BTreeMap<_, _> = all
+            .values()
+            .map(|o| (o.container.name.as_str(), &o.container))
+            .collect();
+        self.journal
+            .attempts
+            .iter()
+            .filter_map(|(name, record)| {
+                let Record::Accepted { reservation, .. } = record else {
+                    return None;
+                };
+                let observed = by_name.get(name.as_str());
+                // An accepted but missing container still holds its full limit.
+                if observed.is_some_and(|c| c.exit.is_some()) {
+                    return None;
+                }
+                Some(Held {
+                    reservation,
+                    resident: observed.and_then(|c| c.resident),
+                })
+            })
+            .collect()
+    }
+
+    fn stop(
+        &mut self,
+        attempt: AttemptId,
+        digest: String,
+        grace: u32,
+        fence: bool,
+    ) -> Result<AgentReply> {
+        let known = self
+            .journal
+            .attempts
+            .get(&attempt.container_name())
+            .and_then(Record::digest);
+        if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
+            return Ok(CONFLICT);
+        }
+        let exit = match self.cli().find(attempt)? {
+            Some(owned) if owned.container.digest != digest => return Ok(CONFLICT),
+            Some(owned) if owned.container.started_at.is_none() => {
+                self.cli().remove(&owned)?;
+                None
+            }
+            Some(owned) => Some(match owned.container.exit {
+                Some(exit) => exit,
+                None => self.cli().stop(&owned, grace)?,
+            }),
+            None if known.is_some() && !fence => return Ok(CONFLICT),
+            None => None,
+        };
+        // A retained accepted container is itself durably fenced against
+        // another create. Keep its reservation and digest for inspection.
+        if exit.is_none() {
+            self.record(attempt, Record::Fenced)?;
+        }
+        Ok(if fence {
+            AgentReply::Fenced {
+                attempt,
+                digest,
+                exit,
+            }
+        } else {
+            AgentReply::Stopped { attempt, exit }
+        })
+    }
+
+    fn collect(&mut self, attempt: AttemptId, digest: String) -> Result<AgentReply> {
+        let name = attempt.container_name();
+        let owned = self.cli().find(attempt)?;
+        match self.journal.attempts.get(&name) {
+            Some(Record::Collecting {
+                digest: expected, ..
+            }) if *expected == digest => {}
+            Some(Record::Collecting { .. }) => return Ok(AgentReply::Invalid),
+            _ => {
+                let Some(item) = &owned else {
+                    return Ok(AgentReply::NotFound);
+                };
+                if item.container.digest != digest || item.container.exit.is_none() {
+                    return Ok(AgentReply::Invalid);
+                }
+                self.record(
+                    attempt,
+                    Record::Collecting {
+                        digest: digest.clone(),
+                        reservation: item.container.reservation.clone(),
+                    },
+                )?;
+            }
+        }
+        if let Some(item) = owned {
+            ensure!(item.container.exit.is_some());
+            self.cli().remove(&item)?;
+        }
+        // Outputs belong to the job and can span attempts.
+        let prefix = format!("tracti-{}-a", attempt.job.0);
+        if !self.journal.attempts.iter().any(|(k, v)| {
+            k != &name
+                && k.starts_with(&prefix)
+                && matches!(v, Record::Accepted { .. } | Record::Collecting { .. })
+        }) {
+            match fs::remove_dir_all(self.outputs(attempt)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        self.record(attempt, Record::Collected { digest })?;
+        Ok(AgentReply::Collected)
+    }
+}

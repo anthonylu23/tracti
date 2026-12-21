@@ -1,4 +1,8 @@
-//! In-process compute queue. No command, transport or container driver.
+//! Compute queue, scheduler and local workers.
+#[cfg(target_os = "linux")]
+mod docker;
+#[cfg(target_os = "linux")]
+pub use docker::DockerWorker;
 mod admission;
 mod input;
 mod orchestrator;

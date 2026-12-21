@@ -1,0 +1,410 @@
+//! The only Docker command builder. A container operand is a verified full
+//! id, never a name, a user string, or an unchecked create response.
+use super::{
+    evidence::{self, Info},
+    files::{self, Secrets},
+    journal::{Journal, Record},
+};
+use crate::input::valid_digest;
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Datelike, Utc};
+use rustix::process::{getegid, geteuid};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tracti_model::jobs::*;
+
+const PS: &str =
+    r#"[{{json .ID}},{{json (.Label "tracti.worker")}},{{json (.Label "tracti.controller")}}]"#;
+const INSPECT: &str =
+    r#"[{{json .Id}},{{json .Name}},{{json .Config.Labels}},{{json .State}},{{json .Mounts}}]"#;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct State {
+    status: String,
+    pid: u32,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    exit_code: i32,
+    #[serde(rename = "OOMKilled")]
+    oom_killed: bool,
+}
+
+#[derive(Deserialize, Debug, Eq, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+struct Mount {
+    #[serde(rename = "Type")]
+    kind: String,
+    source: String,
+    destination: String,
+    #[serde(rename = "RW")]
+    writable: bool,
+}
+
+impl Mount {
+    fn bind(source: &Path, destination: &str, writable: bool) -> Result<Self> {
+        let source = source
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid source"))?;
+        // Docker parses --mount as CSV. Neither half may inject fields.
+        for text in [source, destination] {
+            ensure!(text.starts_with('/') && !text.contains([',', '"', '\n', '\r', '\0']));
+        }
+        Ok(Self {
+            kind: "bind".into(),
+            source: source.into(),
+            destination: destination.into(),
+            writable,
+        })
+    }
+
+    fn arg(&self) -> String {
+        let mode = if self.writable { "" } else { ",readonly" };
+        format!(
+            "--mount=type=bind,src={},dst={},bind-recursive=disabled{mode}",
+            self.source, self.destination
+        )
+    }
+}
+
+fn volume_path(path: &Path, root: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute());
+    let resolved = path.canonicalize()?;
+    let home = std::env::home_dir().ok_or_else(|| anyhow::anyhow!("no home"))?;
+    for denied in [
+        home.join(".ssh"),
+        home.join(".config"),
+        root.to_owned(),
+        "/var/run/docker.sock".into(),
+        "/run/docker.sock".into(),
+    ] {
+        let real = denied.canonicalize().unwrap_or_else(|_| denied.clone());
+        for blocked in [&denied, &real] {
+            for candidate in [path, resolved.as_path()] {
+                ensure!(!candidate.starts_with(blocked) && !blocked.starts_with(candidate));
+            }
+        }
+    }
+    let meta = resolved.metadata()?;
+    ensure!(meta.is_dir() || meta.is_file());
+    Ok(resolved)
+}
+
+pub(super) struct Create {
+    cmd: Command,
+    mounts: Vec<Mount>,
+}
+
+pub(super) struct Owned {
+    id: String,
+    mounts: Vec<Mount>,
+    pub container: Container,
+}
+
+pub(super) struct Cli<'a> {
+    pub program: &'a OsStr,
+    pub root: &'a Path,
+    pub lock: &'a File,
+    pub journal: &'a Journal,
+}
+
+impl Cli<'_> {
+    fn command(&self, operation: &str) -> Result<Command> {
+        let mut cmd = Command::new(self.program);
+        // Keep the launch lock alive in a surviving child if the agent
+        // dies while Docker is still processing create/start/stop/rm.
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--host=unix:///var/run/docker.sock")
+            .arg(format!("--config={}", self.root.join("docker").display()))
+            .arg(operation)
+            .stdin(self.lock.try_clone()?)
+            .stderr(Stdio::null());
+        Ok(cmd)
+    }
+
+    pub fn info(&self) -> Option<Info> {
+        let out = self
+            .command("info")
+            .ok()?
+            .args(["--format", "{{json .}}"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&out.stdout).ok()
+    }
+
+    fn controller(&self) -> &str {
+        self.journal
+            .controller
+            .as_deref()
+            .expect("enrollment checked")
+    }
+
+    fn labels(&self, attempt: AttemptId, digest: &str) -> [(&'static str, String); 5] {
+        [
+            ("tracti.worker", self.journal.worker_id.clone()),
+            ("tracti.controller", self.controller().into()),
+            ("tracti.job", attempt.job.0.to_string()),
+            ("tracti.attempt", attempt.number.to_string()),
+            ("tracti.digest", digest.into()),
+        ]
+    }
+
+    pub fn prepare(&self, launch: &Launch, policy: &WorkerPolicy) -> Result<Create> {
+        let spec = &launch.resolved.spec;
+        let r = &spec.resources;
+        let uid = geteuid().as_raw();
+        let gid = getegid().as_raw();
+        let mut cmd = self.command("create")?;
+        cmd.args([
+            "--pull=never",
+            "--runtime=runc",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--init",
+            "--pids-limit=256",
+            "--ipc=private",
+            "--cgroupns=private",
+            "--restart=no",
+            "--rm=false",
+            "--log-driver=json-file",
+            "--log-opt=max-size=50m",
+            "--log-opt=max-file=3",
+        ])
+        .arg(format!("--name={}", launch.attempt.container_name()))
+        .arg(format!("--user={uid}:{gid}"))
+        .arg(format!("--memory={}", r.memory))
+        .arg(format!("--memory-swap={}", r.memory))
+        .arg(format!("--shm-size={}", r.shm_bytes()))
+        .arg(if r.burst {
+            format!(
+                "--cpu-shares={}",
+                u64::from(r.cpus).saturating_mul(1024).min(262144)
+            )
+        } else {
+            format!("--cpus={}", r.cpus)
+        })
+        .arg(match spec.network {
+            Network::None => "--network=none",
+            Network::On => "--network=bridge",
+        });
+        for (key, value) in self.labels(launch.attempt, &launch.resolved.digest) {
+            cmd.arg(format!("--label={key}={value}"));
+        }
+        let mut mounts = vec![];
+        if let Some(source) = &launch.resolved.artifact {
+            let tree = self.root.join("artifacts").join(&source.sha256);
+            mounts.push(Mount::bind(&tree, "/work", false)?);
+            cmd.arg("--workdir=/work");
+        }
+        let outputs = self
+            .root
+            .join("outputs")
+            .join(launch.attempt.job.0.to_string());
+        mounts.push(Mount::bind(&outputs, &spec.outputs, true)?);
+        for v in &spec.volumes {
+            let local = policy
+                .volumes
+                .get(&v.name)
+                .ok_or_else(|| anyhow::anyhow!("unknown volume"))?;
+            let path = volume_path(Path::new(&local.path), self.root)?;
+            mounts.push(Mount::bind(
+                &path,
+                &v.target,
+                !local.read_only && !v.read_only,
+            )?);
+        }
+        mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
+        cmd.args(mounts.iter().map(Mount::arg));
+        for (name, value) in spec.env.values() {
+            cmd.arg("-e").arg(format!("{name}={value}"));
+        }
+        for (name, value) in files::secrets(self.root, &spec.secrets)? {
+            cmd.arg("-e").arg(&name).env(name, value);
+        }
+        cmd.arg("--").arg(&spec.image).args(&spec.command);
+        fs::create_dir_all(outputs)?;
+        Ok(Create { cmd, mounts })
+    }
+
+    pub fn create_start(&self, mut create: Create, attempt: AttemptId) -> Result<Container> {
+        let output = create.cmd.output()?;
+        ensure!(output.status.success());
+        let id = std::str::from_utf8(&output.stdout)?.trim();
+        ensure!(valid_digest(id));
+        let owned = self
+            .find(attempt)?
+            .ok_or_else(|| anyhow::anyhow!("missing create"))?;
+        // Image-declared extra volumes or a changed mount layout are unsafe.
+        ensure!(
+            owned.id == id && owned.mounts == create.mounts && owned.container.started_at.is_none()
+        );
+        let start = self.command("start")?.arg(id).output()?;
+        ensure!(start.status.success() && std::str::from_utf8(&start.stdout)?.trim() == id);
+        Ok(self.inspect(id)?.container)
+    }
+
+    fn ids(&self) -> Result<Vec<String>> {
+        let out = self
+            .command("ps")?
+            .args(["--all", "--no-trunc"])
+            .arg(format!(
+                "--filter=label=tracti.worker={}",
+                self.journal.worker_id
+            ))
+            .arg(format!(
+                "--filter=label=tracti.controller={}",
+                self.controller()
+            ))
+            .args(["--format", PS])
+            .output()?;
+        ensure!(out.status.success());
+        let mut ids = Vec::new();
+        for line in std::str::from_utf8(&out.stdout)?.lines() {
+            let (id, worker, controller): (String, String, String) = serde_json::from_str(line)?;
+            ensure!(
+                valid_digest(&id)
+                    && worker == self.journal.worker_id
+                    && controller == self.controller()
+            );
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    fn inspect(&self, id: &str) -> Result<Owned> {
+        let out = self
+            .command("container")?
+            .args(["inspect", "--format", INSPECT, id])
+            .output()?;
+        ensure!(out.status.success());
+        type Inspection = (String, String, BTreeMap<String, String>, State, Vec<Mount>);
+        let (actual, name, labels, state, mut mounts): Inspection =
+            serde_json::from_slice(&out.stdout)?;
+        ensure!(actual == id);
+        let label = |key: &str| {
+            labels
+                .get(key)
+                .ok_or_else(|| anyhow::anyhow!("missing label"))
+        };
+        let attempt = AttemptId {
+            job: JobId(label("tracti.job")?.parse()?),
+            number: label("tracti.attempt")?.parse()?,
+        };
+        let name = name.strip_prefix('/').unwrap_or(&name).to_owned();
+        ensure!(attempt.container_name() == name);
+        let Some(
+            Record::Accepted {
+                digest,
+                reservation,
+                ..
+            }
+            | Record::Collecting {
+                digest,
+                reservation,
+            },
+        ) = self.journal.attempts.get(&name)
+        else {
+            anyhow::bail!("unrecognized attempt")
+        };
+        for (key, value) in self.labels(attempt, digest) {
+            ensure!(label(key)? == &value);
+        }
+        let started_at = (state.started_at.year() > 1).then_some(state.started_at);
+        let exit = match state.status.as_str() {
+            "created" if started_at.is_none() => None,
+            "running" | "paused" if started_at.is_some() => None,
+            "exited" if started_at.is_some() && state.finished_at.year() > 1 => Some(ExitStatus {
+                code: state.exit_code,
+                oom: state.oom_killed,
+                finished_at: state.finished_at,
+            }),
+            _ => anyhow::bail!("unconfirmed container state"),
+        };
+        let resident = if state.pid != 0 && started_at.is_some() && exit.is_none() {
+            evidence::resident(state.pid, id)
+        } else {
+            None
+        };
+        mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
+        Ok(Owned {
+            id: id.into(),
+            mounts,
+            container: Container {
+                attempt,
+                name,
+                digest: digest.clone(),
+                reservation: reservation.clone(),
+                resident,
+                started_at,
+                exit,
+            },
+        })
+    }
+
+    pub fn inventory(&self) -> Result<BTreeMap<AttemptId, Owned>> {
+        let mut all = BTreeMap::new();
+        for id in self.ids()? {
+            let item = self.inspect(&id)?;
+            ensure!(all.insert(item.container.attempt, item).is_none());
+        }
+        Ok(all)
+    }
+
+    pub fn find(&self, attempt: AttemptId) -> Result<Option<Owned>> {
+        Ok(self.inventory()?.remove(&attempt))
+    }
+
+    pub fn stop(&self, owned: &Owned, grace: u32) -> Result<ExitStatus> {
+        let out = self
+            .command("stop")?
+            .arg(format!("--timeout={grace}"))
+            .arg(&owned.id)
+            .output()?;
+        ensure!(out.status.success());
+        self.inspect(&owned.id)?
+            .container
+            .exit
+            .ok_or_else(|| anyhow::anyhow!("stop not confirmed"))
+    }
+
+    pub fn remove(&self, owned: &Owned) -> Result<()> {
+        let out = self
+            .command("rm")?
+            .args(["--volumes", &owned.id])
+            .output()?;
+        ensure!(out.status.success() && std::str::from_utf8(&out.stdout)?.trim() == owned.id);
+        Ok(())
+    }
+
+    pub fn logs(
+        &self,
+        owned: &Owned,
+        offset: u64,
+        limit: u32,
+        secrets: &Secrets,
+    ) -> Result<LogChunk> {
+        // Merge Docker's two payload streams in write order. Drain with
+        // bounded memory and discard even the partial result on CLI error.
+        let (reader, writer) = io::pipe()?;
+        let mut child = self
+            .command("logs")?
+            .arg(&owned.id)
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .spawn()?;
+        let result = files::logs(reader, offset, limit, secrets);
+        ensure!(child.wait()?.success());
+        result
+    }
+}
