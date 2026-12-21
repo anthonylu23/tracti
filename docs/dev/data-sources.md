@@ -463,6 +463,14 @@ on 2026-12-20. These observations stay on the jobs side of the API.
   timestamp. Create, start and rm print the full id. Stop is confirmed by
   inspecting the retained exit. Non-following `docker logs` returns the
   retained payload on stdout and stderr.
+- The 64 MiB BusyBox memory-limit test exited 137. A prior run on
+  this host lacked the inspect flag for this case. The repeat on
+  2026-12-20 had both a positive flag and an `oom` event in Docker history.
+  The test queried `docker events` with container type, exact full container
+  id, event and time filters. Formatting `{{.Action}} {{.Actor.ID}}` returned
+  `oom` and the same full id. A separate intentional SIGKILL also exited
+  137 and supplied no positive OOM evidence. Keep the result unknown
+  without a positive flag or matching event.
 - `/proc/meminfo` supplies `MemAvailable` in KiB. `/proc/pressure/memory`
   supplies `full avg10` as a percent. The pid's `0::` entry in
   `/proc/<pid>/cgroup` locates cgroup v2 under `/sys/fs/cgroup`. Credit
