@@ -185,7 +185,7 @@ impl JobsClient {
         let unavailable =
             || ApiError::unavailable("incomplete reply, outcome unknown. Check job state");
         self.check_payload(&bytes)?;
-        if !(200..300).contains(&status) {
+        if status != 200 {
             let mut error: ApiError = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| ApiError::internal(format!("job server answered {status}")));
             self.check_payload(error.message.as_bytes())?;

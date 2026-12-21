@@ -172,6 +172,7 @@ def setup():
 # Forward real HTTP requests, but lose replies after the server commits.
 # A fresh client retry must reuse exactly the same key or chunk offset.
 class LoseReplies(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
     dropped = set()
     offsets = []
     keys = []

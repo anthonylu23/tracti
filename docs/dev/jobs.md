@@ -190,13 +190,19 @@ status and verify the chosen IP with WhoIs. Pin that address for this
 client. Only an exact `[client] allow_unverified` entry bypasses peer
 verification and permits ordinary DNS (two seconds). This exception
 trusts the endpoint with both jobs and credentials. No queue fallback,
-proxy, redirect or second resolution. HTTPS uses rustls with public
-WebPKI roots and verifies the original host.
+proxy, redirect or second resolution. HTTPS uses rustls with the
+`webpki-roots` public trust anchors. Verify the original URL host, using
+SNI for DNS names and IP certificate matching for literal addresses.
 
-Write HTTP/1.1 directly to the pinned socket, keeping authorization
-outside wire-tracing serializers even at trace level. Require fixed
-length JSON and a single Content-Length. Cap headers at 16 KiB, errors
-at 64 KiB, unit results at 64 bytes, log and output chunks at 128 KiB,
+Write HTTP/1.1 directly to a fresh pinned connection per request, keeping
+authorization outside wire-tracing serializers even at trace level.
+Require HTTP/1.1 and CRLF framing. Only 200 supplies a successful JSON
+result. Handle 4xx and 5xx as errors. Reject interim responses, upgrades,
+redirects, other success codes, trailers and any transfer or content
+coding. Require exactly one decimal Content-Length. Never reuse the
+connection. Cap the status line and headers together at 16 KiB and allow
+at most 64 fields. Cap errors at 64 KiB, unit results at 64 bytes, log
+and output chunks at 128 KiB,
 node listings at 4 MiB, job detail at 8 MiB, job lists at 32 MiB and
 other results at 2 MiB. Successful job-specific calls include
 `x-tracti-job` and attempt-specific calls also include `x-tracti-attempt`,

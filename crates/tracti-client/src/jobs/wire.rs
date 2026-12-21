@@ -119,7 +119,6 @@ impl JobsClient {
                 ApiError::unavailable("job server unreachable or reply interrupted")
             }
         };
-        let invalid = || ApiError::internal("invalid job response framing");
         if path.bytes().any(|b| b <= 32 || b >= 127) {
             return Err(ApiError::invalid("invalid job path"));
         }
@@ -138,6 +137,16 @@ impl JobsClient {
             .and_then(|_| socket.write_all(body))
             .and_then(|_| socket.flush())
             .map_err(interrupted)?;
+        Self::read_response(socket, method, path, interrupted)
+    }
+
+    fn read_response(
+        mut socket: impl Read,
+        method: &Method,
+        path: &str,
+        interrupted: impl Fn(io::Error) -> ApiError + Copy,
+    ) -> ApiResult<(u16, Vec<u8>)> {
+        let invalid = || ApiError::internal("invalid job response framing");
         let mut buf = [0u8; 16384];
         let mut n = 0;
         let mut fields = [httparse::EMPTY_HEADER; 64];
@@ -149,18 +158,36 @@ impl JobsClient {
             if got == 0 {
                 return Err(interrupted(io::ErrorKind::UnexpectedEof.into()));
             }
+            // Search only the new bytes plus a possible partial terminator.
+            let start = n.saturating_sub(3);
             n += got;
-            if buf[..n].windows(4).any(|v| v == b"\r\n\r\n") {
-                let mut header = httparse::Response::new(&mut fields);
-                let httparse::Status::Complete(used) =
-                    header.parse(&buf[..n]).map_err(|_| invalid())?
-                else {
+            if let Some(offset) = buf[start..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                let head = &buf[..start + offset + 4];
+                // httparse also tolerates leading empty lines and bare LF.
+                // Require the exact HTTP/1.1 framing produced by tracti.
+                if !head.starts_with(b"HTTP/1.1 ")
+                    || head.get(12) != Some(&b' ')
+                    || !head
+                        .split_inclusive(|b| *b == b'\n')
+                        .all(|line| line.ends_with(b"\r\n"))
+                {
                     return Err(invalid());
-                };
-                break (header, used);
+                }
+                let mut header = httparse::Response::new(&mut fields);
+                if header.parse(head).map_err(|_| invalid())?
+                    != httparse::Status::Complete(head.len())
+                {
+                    return Err(invalid());
+                }
+                break (header, head.len());
             }
         };
+        // There are no interim responses, redirects or partial successes
+        // in the jobs protocol. Errors have the usual bounded API body.
         let status = header.code.ok_or_else(invalid)?;
+        if !matches!(status, 200 | 400..=599) {
+            return Err(invalid());
+        }
         let value = |key: &str| -> ApiResult<&str> {
             let mut iter = header
                 .headers
@@ -172,17 +199,24 @@ impl JobsClient {
             }
             std::str::from_utf8(h.value).map_err(|_| invalid())
         };
-        if header
-            .headers
+        if header.headers.iter().any(|h| {
+            [
+                "transfer-encoding",
+                "content-encoding",
+                "trailer",
+                "upgrade",
+            ]
             .iter()
-            .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
-        {
+            .any(|name| h.name.eq_ignore_ascii_case(name))
+        }) {
             return Err(invalid());
         }
-        let len = value("content-length")?
-            .parse::<usize>()
-            .map_err(|_| invalid())?;
-        let max = if (200..300).contains(&status) {
+        let length = value("content-length")?;
+        if !length.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let len = length.parse::<usize>().map_err(|_| invalid())?;
+        let max = if status == 200 {
             if let Some(job) = path.split('/').nth(3).filter(|s| s.parse::<u64>().is_ok()) {
                 if value("x-tracti-job")? != job {
                     return Err(invalid());
@@ -221,6 +255,84 @@ impl JobsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response(raw: &str) -> ApiResult<(u16, Vec<u8>)> {
+        JobsClient::read_response(raw.as_bytes(), &Method::GET, routes::JOBS, |_| {
+            ApiError::unavailable("incomplete response")
+        })
+    }
+
+    #[test]
+    fn one_final_json_response_per_connection() {
+        let reply = |status: &str| format!("{status}\r\nContent-Length: 2\r\n\r\n[]");
+        for status in [200, 400, 403, 404, 500, 503] {
+            assert_eq!(
+                response(&reply(&format!("HTTP/1.1 {status} Reason"))).unwrap(),
+                (status, b"[]".to_vec())
+            );
+        }
+        for line in [
+            "HTTP/1.0 200 OK",
+            "HTTP/1.1 200",
+            "\r\nHTTP/1.1 200 OK",
+            "HTTP/1.1 200 OK\nX-Extra: value",
+            "HTTP/1.1 100 Continue",
+            "HTTP/1.1 101 Switching Protocols",
+            "HTTP/1.1 103 Early Hints",
+            "HTTP/1.1 204 No Content",
+            "HTTP/1.1 206 Partial Content",
+            "HTTP/1.1 302 Found",
+            "HTTP/1.1 600 Invalid",
+        ] {
+            assert!(response(&reply(line)).is_err(), "{line:?}");
+        }
+        let ok = reply("HTTP/1.1 200 OK");
+        // A valid header terminator or body can straddle two reads.
+        for split in 1..ok.len() {
+            let (left, right) = ok.as_bytes().split_at(split);
+            let actual =
+                JobsClient::read_response(left.chain(right), &Method::GET, routes::JOBS, |_| {
+                    ApiError::unavailable("incomplete response")
+                });
+            assert_eq!(actual.unwrap(), (200, b"[]".to_vec()));
+        }
+        assert!(response(&format!("HTTP/1.1 100 Continue\r\n\r\n{ok}")).is_err());
+        assert!(response(&format!("{ok}{ok}")).is_err());
+        assert!(response(&ok[..ok.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn require_one_decimal_content_length_and_no_codings() {
+        let reply = |fields: &str| format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n[]");
+        assert!(response(&reply("content-length: 002")).is_ok());
+        for fields in [
+            "X-Other: 2",
+            "Content-Length: +2",
+            "Content-Length: 2, 2",
+            "Content-Length: 2\r\ncontent-length: 2",
+            "Content-Length: 2\r\nContent-Length: 3",
+            "Content-Length: 18446744073709551616",
+            "Transfer-Encoding: chunked",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked",
+            "Content-Length: 2\r\nTransfer-Encoding: identity",
+            "Content-Length: 2\r\nContent-Encoding: gzip",
+            "Content-Length: 2\r\nTrailer: Content-Length",
+            "Content-Length: 2\r\nUpgrade: other",
+        ] {
+            assert!(response(&reply(fields)).is_err(), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn bound_response_header_bytes_and_field_count() {
+        let reply = |extra: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{extra}\r\n[]");
+        assert!(response(&reply(&"X: a\r\n".repeat(63))).is_ok());
+        assert!(response(&reply(&"X: a\r\n".repeat(64))).is_err());
+        let pad = 16384 - (reply("X: \r\n").len() - 2);
+        assert!(response(&reply(&format!("X: {}\r\n", "a".repeat(pad)))).is_ok());
+        assert!(response(&reply(&format!("X: {}\r\n", "a".repeat(pad + 1)))).is_err());
+    }
+
     #[test]
     fn mutation_budgets_include_agent_and_authentication() {
         for path in [
