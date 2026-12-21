@@ -44,6 +44,7 @@ const CALLS: &[(&str, &str)] = &[
 
 #[derive(Default)]
 struct Stub {
+    empty: bool,
     list_query: Mutex<Option<JobListQuery>>,
     pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
@@ -98,7 +99,11 @@ impl JobsApi for Stub {
             tx.send(()).unwrap();
             rx.recv().unwrap();
         }
-        received("list")
+        if self.empty {
+            Ok(vec![])
+        } else {
+            received("list")
+        }
     }
     fn get(&self, _: JobId) -> ApiResult<JobDetail> {
         received("get")
@@ -433,8 +438,9 @@ fn admission_precedes_method_fallback_and_slow_bodies_need_authentication() {
     slow.read_to_string(&mut result).unwrap();
     assert!(result.starts_with("HTTP/1.1 403"));
     assert_eq!(f.jobs.0.permits.available_permits(), 32);
+    let _first = f.jobs.0.permits.try_acquire().unwrap();
     let mut occupied = Vec::new();
-    for _ in 0..32 {
+    for _ in 1..32 {
         let mut socket = TcpStream::connect(f.addr).unwrap();
         write!(socket,"POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nX-Test-Ip: {local}\r\n{}Content-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n",auth()).unwrap();
         let mut ready = [0u8; 25];
@@ -519,7 +525,7 @@ async fn incomplete_headers_expire_and_excess_denials_close() {
     let _full = routes.0.delayed.try_acquire_many(DELAYS as u32).unwrap();
     let now = tokio::time::Instant::now();
     assert_eq!(
-        denial(&routes.0, ip).await.headers()[header::CONNECTION],
+        close_denials(denial(&routes.0, ip).await).await.headers()[header::CONNECTION],
         "close"
     );
     assert_eq!(now, tokio::time::Instant::now());
@@ -570,6 +576,7 @@ async fn listener_rejects_over_capacity_before_parsing_headers() {
         Router::new(),
         std::future::pending(),
         slots.clone(),
+        |ip| ip,
     ));
     let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
     let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0]))
@@ -739,4 +746,311 @@ async fn shutdown_bounds_every_listener_state() {
         tokio::time::resume();
         drop(conn);
     }
+}
+
+fn handoff() -> (tempfile::TempDir, ServerState, JobRoutes) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let engine = Engine::open(EngineOptions {
+        db: Some(home.join("usage.db")),
+        config: Some(home.join("usage.toml")),
+        roots: Some(Roots::under(home)),
+        machine: Some("fixture".into()),
+    })
+    .unwrap();
+    let jobs = JobRoutes::production(&[], "server".into());
+    let state = ServerState::new(
+        SharedEngine::new(engine),
+        Gate::new(Arc::new(|_| None), vec![]),
+    )
+    .with_hosts(vec!["queue".into(), "queue.ours.ts.net".into()])
+    .with_jobs(jobs.clone());
+    (dir, state, jobs)
+}
+
+async fn request(addr: SocketAddr, request: &str) -> (tokio::net::TcpStream, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut h = Vec::new();
+    while !h.ends_with(b"\r\n\r\n") {
+        h.push(socket.read_u8().await.unwrap());
+    }
+    (socket, String::from_utf8(h).unwrap())
+}
+
+#[tokio::test]
+async fn handoff_idle_keepalive_expires_and_client_reconnects() {
+    use tokio::io::AsyncReadExt;
+    let (dir, state, jobs) = handoff();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(crate::serve_on(listener, state.clone()));
+    let (_, h) = request(addr, "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(h.starts_with("HTTP/1.1 404"));
+    assert!(jobs.enable(
+        Arc::new(Stub {
+            empty: true,
+            ..Default::default()
+        }),
+        || Some(TOKEN),
+        false
+    ));
+    let url = format!("http://{addr}");
+    let cfg = dir.path().join("jobs.toml");
+    tracti_client::jobs_config::save_remote(&cfg, &url, &TOKEN[..]).unwrap();
+    let client = tracti_client::JobsClient::new(&url, &cfg).unwrap();
+    let client = tokio::task::spawn_blocking(move || {
+        assert!(client.list().unwrap().is_empty());
+        client
+    })
+    .await
+    .unwrap();
+    let (mut socket, h) = request(
+        addr,
+        &format!(
+            "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+            auth()
+        ),
+    )
+    .await;
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    assert!(!h.to_lowercase().contains("connection: close"));
+    let start = Instant::now();
+    let mut tail = Vec::new();
+    tokio::time::timeout(
+        HEADERS + Duration::from_secs(2),
+        socket.read_to_end(&mut tail),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    eprintln!("idle keep-alive closed after {:?}", start.elapsed());
+    assert!(tail.is_empty());
+    tokio::task::spawn_blocking(move || assert!(client.list().unwrap().is_empty()))
+        .await
+        .unwrap();
+    state.shutdown();
+}
+
+#[tokio::test]
+async fn handoff_caps_idle_sockets_and_expires_stalled_usage_upload() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, state, jobs) = handoff();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(crate::serve_on(listener, state.clone()));
+    let (_, h) = request(addr, "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(h.starts_with("HTTP/1.1 404"));
+    assert!(jobs.enable(Arc::new(Stub::default()), || Some(TOKEN), false));
+    let (_, h) = request(
+        addr,
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+    )
+    .await;
+    assert!(h.starts_with("HTTP/1.1 400") && h.to_lowercase().contains("connection: close"));
+    let (mut body,h)=request(addr,"PUT /v1/allocations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n").await;
+    assert!(h.starts_with("HTTP/1.1 100"));
+    let mut idle = Vec::new();
+    for _ in 1..32 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /v1/jobs HTTP/1.1\r\n").await.unwrap();
+        idle.push(s);
+    }
+    let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let dropped = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut [0])).await;
+    tokio::time::pause();
+    tokio::time::advance(HEADERS + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    for socket in [&mut body, &mut idle[0]] {
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut Vec::new()))
+            .await
+            .expect("stalled request stayed open")
+            .unwrap();
+    }
+    assert_eq!(dropped.unwrap().unwrap(), 0);
+    state.shutdown();
+}
+
+#[tokio::test]
+async fn job_host_is_unique_and_exact_and_denials_close() {
+    let (_dir, state, jobs) = handoff();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert!(jobs.enable(
+        Arc::new(Stub {
+            empty: true,
+            ..Default::default()
+        }),
+        || Some(TOKEN),
+        false
+    ));
+    tokio::spawn(crate::serve_on(listener, state.clone()));
+    assert!(job_host(
+        "queue.ours.ts.net:7878",
+        &[],
+        Some("Queue.Ours.TS.NET")
+    ));
+    assert!(!job_host(
+        "queue.other.ts.net",
+        &[],
+        Some("queue.ours.ts.net")
+    ));
+    let mut failures = vec![];
+    for (host, ok) in [
+        ("localhost", true),
+        ("[::1]:12", true),
+        ("Queue", true),
+        ("Queue.Ours.TS.NET:123", true),
+        ("localhost\r\nHost: localhost", false),
+        ("[::1].evil", false),
+        ("queue.other.ts.net", false),
+        ("[::1]:bad", false),
+        ("queue:123:123", false),
+    ] {
+        let (_, h) = request(
+            addr,
+            &format!("HEAD /v1/jobs HTTP/1.1\r\nHost: {host}\r\n{}\r\n", auth()),
+        )
+        .await;
+        if !h.starts_with(if ok { "HTTP/1.1 200" } else { "HTTP/1.1 403" })
+            || (!ok && !h.to_lowercase().contains("connection: close"))
+        {
+            failures.push((host, h));
+        }
+    }
+    state.shutdown();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_peer_cannot_fill_the_listener() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpSocket,
+    };
+    assert_eq!(
+        peer_key("127.0.0.2".parse().unwrap()),
+        peer_key("::1".parse().unwrap())
+    );
+    for (path, count) in [("events", 64), ("jobs", 256)] {
+        let (_dir, state, jobs) = handoff();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(jobs.enable(
+            Arc::new(Stub {
+                empty: true,
+                ..Default::default()
+            }),
+            || Some(TOKEN),
+            false
+        ));
+        // Model two distinct peer addresses using only local sockets.
+        tokio::spawn(serve_limited(
+            listener,
+            router(state),
+            std::future::pending(),
+            Arc::new(Semaphore::new(CONNECTIONS)),
+            |ip| ip,
+        ));
+        let mut held = vec![];
+        for _ in 0..count {
+            let s = TcpSocket::new_v4().unwrap();
+            s.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+            let mut s = s.connect(addr).await.unwrap();
+            let _ = s
+                .write_all(format!("GET /v1/{path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await;
+            held.push(s);
+        }
+        let (_, h) = request(
+            addr,
+            &format!(
+                "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+                auth()
+            ),
+        )
+        .await;
+        assert!(h.starts_with("HTTP/1.1 200"));
+        let mut accepted = 0;
+        for mut s in held {
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                match s.read_u8().await {
+                    Ok(b) => headers.push(b),
+                    Err(_) => break,
+                }
+            }
+            if headers.is_empty() {
+                continue;
+            }
+            accepted += 1;
+            if path == "events" {
+                assert!(headers.starts_with(b"HTTP/1.1 200"));
+            } else {
+                assert!(headers.starts_with(b"HTTP/1.1 403"));
+                assert!(
+                    String::from_utf8(headers)
+                        .unwrap()
+                        .to_lowercase()
+                        .contains("connection: close")
+                );
+            }
+        }
+        if path == "events" {
+            assert_eq!(accepted, 32);
+        } else {
+            assert!(accepted > 0);
+        }
+    }
+}
+
+#[test]
+fn stalled_refresher_expires_and_rotation_during_upload_denies() {
+    let f = Fixture::new();
+    let (notify, entered) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let first = AtomicUsize::new(0);
+    assert!(f.jobs.enable(
+        f.stub.clone(),
+        move || {
+            if first.fetch_add(1, Ordering::SeqCst) == 1 {
+                notify.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+            }
+            Some(TOKEN)
+        },
+        false
+    ));
+    assert_eq!(f.raw("GET", "jobs", OWNER, &auth(), "").0, 404);
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    std::thread::sleep(MAX_AGE);
+    assert_eq!(f.raw("GET", "jobs", OWNER, &auth(), "").0, 403);
+    resume.send(()).unwrap();
+
+    let f = Fixture::new();
+    let next = Arc::new(Mutex::new(TOKEN));
+    let read = next.clone();
+    assert!(
+        f.jobs
+            .enable(f.stub.clone(), move || Some(*read.lock().unwrap()), false)
+    );
+    let mut s = TcpStream::connect(f.addr).unwrap();
+    write!(s,"POST /v1/jobs/probe-nodes HTTP/1.1\r\nHost: localhost\r\nX-Test-Ip: {OWNER}\r\n{}Content-Type: application/json\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",auth()).unwrap();
+    let mut ready = [0; 25];
+    s.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+    *next.lock().unwrap() = [b'b'; 64];
+    let new_auth = auth().replace(&"a".repeat(64), &"b".repeat(64));
+    let start = Instant::now();
+    while f.raw("GET", "jobs", OWNER, &new_auth, "").0 != 404 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.write_all(b"null").unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
 }

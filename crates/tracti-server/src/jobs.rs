@@ -1,9 +1,6 @@
 //! Owner-only jobs surface. Deliberately independent of the usage Gate:
 //! neither allow_logins nor cached usage identities confer authority here.
-use crate::{
-    Failure, Identify,
-    http::{host_allowed, is_proxied},
-};
+use crate::{Failure, Identify, http::is_proxied};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -30,10 +27,13 @@ const MAX_AGE: Duration = Duration::from_secs(1);
 const WORKERS: usize = 16;
 const DELAYS: usize = 32;
 const CONNECTIONS: usize = 256;
+const PER_PEER: usize = 32;
+const BODY: Duration = Duration::from_secs(10);
 const HEADERS: Duration = Duration::from_secs(10);
 type Api = dyn JobsApi + Send + Sync;
 struct Service {
     api: Arc<Api>,
+    dns_name: Option<String>,
     token: Mutex<(Instant, Option<[u8; 64]>)>,
 }
 #[derive(Clone)]
@@ -85,6 +85,18 @@ impl JobRoutes {
         if (self.0.unspecified && !allow_unspecified) || self.0.service.get().is_some() {
             return false;
         }
+        // The usage engine supplies just the short label. Capture the exact
+        // local DNS name once on the publishing thread, never on requests.
+        let dns_name = tracti_tailnet::tailscale_bin().and_then(|bin| {
+            let status =
+                tracti_tailnet::read(&bin, &["status", "--json"], tracti_tailnet::deadline())?;
+            Some(
+                status["Self"]["DNSName"]
+                    .as_str()?
+                    .trim_end_matches('.')
+                    .to_owned(),
+            )
+        });
         let first = (Instant::now(), token());
         let weak = Arc::downgrade(&self.0);
         if std::thread::Builder::new()
@@ -107,6 +119,7 @@ impl JobRoutes {
                 .service
                 .set(Service {
                     api,
+                    dns_name,
                     token: Mutex::new(first),
                 })
                 .is_err()
@@ -146,6 +159,7 @@ impl JobRoutes {
             .route(NODE, any(handle))
             .route(DRAIN, any(handle))
             .route(RESUME, any(handle))
+            .route_layer(axum::middleware::map_response(close_denials))
             .with_state((self.clone(), hosts))
             .fallback_service(usage.clone());
         // Do not even match the verbs while disabled. Unknown paths go
@@ -249,19 +263,45 @@ fn forbidden() -> Failure {
 }
 type Params = HashMap<String, String>;
 
-async fn denial(inner: &Inner, ip: IpAddr) -> Response {
-    let mut reply = forbidden().into_response();
-    if inner.throttled(ip) {
-        if let Ok(_slot) = inner.delayed.try_acquire() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        } else {
-            reply.headers_mut().insert(
-                header::CONNECTION,
-                header::HeaderValue::from_static("close"),
-            );
-        }
+async fn close_denials(mut reply: Response) -> Response {
+    if reply.status().is_client_error() {
+        reply.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
     }
     reply
+}
+
+async fn denial(inner: &Inner, ip: IpAddr) -> Response {
+    if inner.throttled(ip)
+        && let Ok(_slot) = inner.delayed.try_acquire()
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    forbidden().into_response()
+}
+
+fn job_host(host: &str, hosts: &[String], dns: Option<&str>) -> bool {
+    let port = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
+    };
+    if let Some(v6) = host.strip_prefix('[') {
+        return v6.split_once(']').is_some_and(|(ip, suffix)| {
+            ip.parse::<std::net::Ipv6Addr>().is_ok()
+                && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(port))
+        });
+    }
+    let name = match host.split_once(':') {
+        Some((name, p)) if port(p) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    !name.is_empty()
+        && (name.parse::<std::net::Ipv4Addr>().is_ok()
+            || name.eq_ignore_ascii_case("localhost")
+            || hosts.iter().any(|h| name.eq_ignore_ascii_case(h))
+            || dns.is_some_and(|h| name.eq_ignore_ascii_case(h)))
 }
 
 fn worker_call(path: &str, method: &Method) -> bool {
@@ -311,16 +351,18 @@ async fn authorize_and_dispatch(
         .0
         .ip()
         .to_canonical();
+    let service = jobs.0.service.get().ok_or_else(forbidden)?;
     let headers = req.headers();
     if headers.contains_key(header::ORIGIN)
         || is_proxied(&req)
         || headers.keys().any(|k| {
             k.as_str().starts_with("x-forwarded-") || k.as_str().starts_with("tailscale-user-")
         })
+        || headers.get_all(header::HOST).iter().count() != 1
         || !headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| host_allowed(&s.to_lowercase(), &hosts))
+            .is_some_and(|s| job_host(s, &hosts, service.dns_name.as_deref()))
     {
         return Err(forbidden());
     }
@@ -336,7 +378,6 @@ async fn authorize_and_dispatch(
     let Some(credential) = provided else {
         return Ok(denial(&inner, ip).await);
     };
-    let service = inner.service.get().ok_or_else(forbidden)?;
     let (at, current) = *service.token.lock().unwrap();
     if at.elapsed() >= MAX_AGE
         || !current.is_some_and(|v| bool::from(v.ct_eq(&credential)))
@@ -387,13 +428,10 @@ async fn authorize_and_dispatch(
     let Path(params) = params.map_err(|_| ApiError::invalid("invalid path"))?;
     let query = req.uri().query().unwrap_or_default().to_owned();
     let invalid = || ApiError::invalid("invalid or oversized job frame");
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(10),
-        to_bytes(req.into_body(), MAX_FRAME_BYTES),
-    )
-    .await
-    .map_err(|_| invalid())?
-    .map_err(|_| invalid())?;
+    let bytes = tokio::time::timeout(BODY, to_bytes(req.into_body(), MAX_FRAME_BYTES))
+        .await
+        .map_err(|_| invalid())?
+        .map_err(|_| invalid())?;
     // Recheck rotation after identity and a potentially slow upload.
     let (at, current) = *service.token.lock().unwrap();
     if at.elapsed() >= MAX_AGE || !current.is_some_and(|v| bool::from(v.ct_eq(&credential))) {
@@ -590,8 +628,46 @@ pub(crate) async fn serve(
         app,
         stopped,
         Arc::new(Semaphore::new(CONNECTIONS)),
+        peer_key,
     )
     .await
+}
+
+fn peer_key(ip: IpAddr) -> IpAddr {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        ip
+    }
+}
+
+// Keep the existing extractors and size limits. Do not buffer a body
+// before authentication or impose an execution deadline on the handler.
+async fn limit_body(req: Request, next: axum::middleware::Next) -> Response {
+    use axum::body::HttpBody;
+    use futures_util::{StreamExt, stream};
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    // An event stream never polls a request body or finishes its response.
+    // Do not start one with an outstanding upload.
+    if req.uri().path() == tracti_model::api::routes::EVENTS {
+        return close_denials(axum::http::StatusCode::BAD_REQUEST.into_response()).await;
+    }
+    let deadline = tokio::time::Instant::now() + BODY;
+    let req = req.map(|body| {
+        axum::body::Body::from_stream(stream::try_unfold(
+            body.into_data_stream(),
+            move |mut stream| async move {
+                let part = tokio::time::timeout_at(deadline, stream.next())
+                    .await
+                    .map_err(axum::Error::new)?;
+                Ok::<_, axum::Error>(part.transpose()?.map(|bytes| (bytes, stream)))
+            },
+        ))
+    });
+    close_denials(next.run(req).await).await
 }
 
 async fn serve_limited(
@@ -599,12 +675,15 @@ async fn serve_limited(
     app: Router,
     stopped: impl Future<Output = ()>,
     slots: Arc<Semaphore>,
+    key: fn(IpAddr) -> IpAddr,
 ) -> std::io::Result<()> {
     use hyper_util::{
         rt::{TokioIo, TokioTimer},
         server::graceful::GracefulShutdown,
         service::TowerToHyperService,
     };
+    let app = app.layer(axum::middleware::from_fn(limit_body));
+    let mut peers = HashMap::<IpAddr, Arc<Semaphore>>::new();
     let drain = GracefulShutdown::new();
     tokio::pin!(stopped);
     loop {
@@ -619,6 +698,19 @@ async fn serve_limited(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
+        // Only this accept loop inserts entries. Retire inactive peers
+        // before the table could grow past the global connection limit.
+        if peers.len() >= CONNECTIONS {
+            peers.retain(|_, s| s.available_permits() < PER_PEER);
+        }
+        let Ok(peer_slot) = peers
+            .entry(key(addr.ip()))
+            .or_insert_with(|| Arc::new(Semaphore::new(PER_PEER)))
+            .clone()
+            .try_acquire_owned()
+        else {
+            continue;
+        };
         let service =
             TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(addr))));
         let conn = hyper::server::conn::http1::Builder::new()
@@ -627,7 +719,7 @@ async fn serve_limited(
             .serve_connection(TokioIo::new(socket), service);
         let connection = drain.watch(conn);
         tokio::spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, peer_slot);
             let _ = connection.await;
         });
     }
