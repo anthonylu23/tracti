@@ -1,3 +1,5 @@
+mod artifacts;
+mod outputs;
 use crate::{
     Clock, Worker,
     admission::{valid_capabilities, valid_evidence},
@@ -28,6 +30,9 @@ pub struct Orchestrator {
     next_request: AtomicU64,
     tick_guard: Mutex<bool>,
     scheduler: File,
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) retention_secs: Option<u32>,
+    pub(crate) local: Option<Arc<dyn Worker>>,
 }
 
 impl Drop for Orchestrator {
@@ -80,8 +85,22 @@ impl Orchestrator {
             clock,
             tick_guard: Mutex::new(false),
             scheduler,
+            directory: directory.canonicalize().map_err(ApiError::internal)?,
+            retention_secs: None,
+            local: None,
             next_request: AtomicU64::new(u64::from(generation) << 32),
         })
+    }
+
+    /// Enable collection after the terminal observation has been retained
+    /// for at least this many seconds. The queue alone never expires jobs.
+    pub fn with_retention(mut self, seconds: u32) -> Self {
+        self.retention_secs = Some(seconds);
+        self
+    }
+
+    fn worker(&self, node: &str) -> Option<&Arc<dyn Worker>> {
+        self.local.as_ref().or_else(|| self.workers.get(node))
     }
 
     fn call(
@@ -90,7 +109,7 @@ impl Orchestrator {
         worker_id: Option<&str>,
         command: AgentCommand,
     ) -> Result<AgentReply, PendingReason> {
-        let worker = self.workers.get(node).ok_or(PendingReason::Unreachable)?;
+        let worker = self.worker(node).ok_or(PendingReason::Unreachable)?;
         Self::exchange(worker.as_ref(), self.prepare(worker_id, command)?)
     }
 
@@ -154,6 +173,7 @@ impl Orchestrator {
             sequence,
             inventory,
             blocked: None,
+            artifacts: BTreeMap::new(),
         })
     }
 
@@ -168,9 +188,7 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Retry durable stop intents, reconcile a complete inventory, reserve in
-    /// scheduling order, then send each new attempt *once*. No implicit retry.
-    pub fn tick(&self) -> ApiResult<()> {
+    pub(crate) fn acquire(&self) -> ApiResult<std::sync::MutexGuard<'_, bool>> {
         // Only tick takes this guard. API operations can make progress while
         // the scheduler waits for a worker.
         let mut owns_schedule = self.tick_guard.try_lock().map_err(|error| match error {
@@ -188,6 +206,13 @@ impl Orchestrator {
             })?;
             *owns_schedule = true;
         }
+        Ok(owns_schedule)
+    }
+
+    /// Retry durable stop intents, reconcile a complete inventory, reserve in
+    /// scheduling order, then send each new attempt *once*. No implicit retry.
+    pub fn tick(&self) -> ApiResult<()> {
+        let _guard = self.acquire()?;
         let cancellations = self.store.read(|db| {
             let cancellations = db
                 .records()?
@@ -199,8 +224,10 @@ impl Orchestrator {
         for record in cancellations {
             self.stop(record)?;
         }
+        self.expire()?;
         let mut fleet = self.inspect()?;
         self.recover_forced(&mut fleet)?;
+        self.stage_queued(&mut fleet)?;
         let now = (self.clock)();
         let launches = self.store.tx(|db| {
             let mut nodes = db.nodes()?;
@@ -264,10 +291,7 @@ impl Orchestrator {
                     Some(&node.worker_id),
                     AgentCommand::Launch(Box::new(launch)),
                 );
-                let worker = self
-                    .workers
-                    .get(&node.name)
-                    .ok_or(PendingReason::Unreachable);
+                let worker = self.worker(&node.name).ok_or(PendingReason::Unreachable);
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
                         prepared.push((node.worker_id.clone(), attempt, worker.as_ref(), request))
@@ -320,7 +344,8 @@ impl Orchestrator {
                 // state transition and its Stop has not yet returned.
                 let result = match &reply {
                     Ok(AgentReply::Launched { container, .. })
-                        if container.started_at.is_some()
+                        if container.unconfirmed_status.is_none()
+                            && container.started_at.is_some()
                             && record
                                 .attempts
                                 .last()
@@ -459,8 +484,7 @@ impl Orchestrator {
             // Only a transport report of unreachability counts. A lost
             // reply, invalid frame, unknown route or refusal proves nothing.
             let worker = self
-                .workers
-                .get(&attempt.node)
+                .worker(&attempt.node)
                 .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
             let hello = self
                 .prepare(Some(&attempt.worker_id), AgentCommand::Hello)
@@ -627,7 +651,7 @@ fn observe(
     observation: Result<&Container, PendingReason>,
 ) -> ApiResult<Option<Option<PendingReason>>> {
     let observation = observation.and_then(|c| {
-        if c.started_at.is_some() {
+        if c.unconfirmed_status.is_none() && c.started_at.is_some() {
             Ok(c)
         } else {
             Err(PendingReason::InventoryConflict)
@@ -656,6 +680,20 @@ fn observe(
 }
 
 impl JobsApi for Orchestrator {
+    fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
+        self.upload(chunk)
+    }
+    fn output_manifest(&self, attempt: AttemptId) -> ApiResult<OutputManifest> {
+        self.manifest(attempt)
+    }
+    fn read_output(&self, attempt: AttemptId, query: &OutputQuery) -> ApiResult<OutputChunk> {
+        self.output(attempt, query)
+    }
+    fn remove(&self, id: JobId) -> ApiResult<()> {
+        self.collect_job(id)?;
+        self.store.tx(|db| db.remove(id))
+    }
+
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job> {
         if request.idempotency_key.trim().is_empty() {
             return Err(ApiError::invalid("idempotency_key required"));
@@ -689,9 +727,11 @@ impl JobsApi for Orchestrator {
                                 && a.state != AttemptState::CancelRequested
                         })
                         .any(|a| {
-                            !inv.containers
-                                .iter()
-                                .any(|c| matches(a, c) && c.started_at.is_some())
+                            !inv.containers.iter().any(|c| {
+                                matches(a, c)
+                                    && c.unconfirmed_status.is_none()
+                                    && c.started_at.is_some()
+                            })
                         });
                     if missing
                         || schedule::blocked_by_attempt(&inv.capabilities.worker_id, &records)
@@ -704,7 +744,17 @@ impl JobsApi for Orchestrator {
             Ok((nodes, records))
         })?;
         let options = schedule::options(&resolved.spec, &nodes, &fleet, &records);
+        let excluded = nodes
+            .iter()
+            .filter_map(|node| {
+                let reason =
+                    schedule::options(&resolved.spec, std::slice::from_ref(node), &fleet, &records)
+                        .pending()?;
+                Some((node.name.clone(), reason))
+            })
+            .collect();
         Ok(JobPlan {
+            excluded,
             resolved,
             pending: options.pending(),
             candidates: options
@@ -806,6 +856,9 @@ impl JobsApi for Orchestrator {
     }
 
     fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode> {
+        if self.local.is_some() && (input.ssh != "local" || input.command.is_some()) {
+            return Err(ApiError::invalid("remote nodes arrive in phase 3"));
+        }
         let name = input.name.as_str();
         if input.ssh.is_empty()
             || input.ssh.starts_with('-')

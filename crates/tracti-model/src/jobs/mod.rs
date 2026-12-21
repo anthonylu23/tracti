@@ -72,6 +72,8 @@ pub struct ResolvedJob {
 pub struct JobPlan {
     pub resolved: ResolvedJob,
     pub candidates: Vec<String>,
+    #[serde(default)]
+    pub excluded: std::collections::BTreeMap<String, PendingReason>,
     pub pending: Option<PendingReason>,
 }
 
@@ -168,6 +170,19 @@ pub struct JobDetail {
     pub job: Job,
     pub attempts: Vec<Attempt>,
     pub events: Vec<JobEvent>,
+    #[serde(default)]
+    pub collection: Collection,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Collection {
+    #[default]
+    Retained,
+    OutputCleanupFailed {
+        errno: Option<i32>,
+    },
+    Collected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,7 +222,30 @@ pub struct LogChunk {
     pub eof: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactChunk {
+    pub sha256: String,
+    pub offset: u64,
+    #[serde(with = "payload")]
+    #[schemars(with = "String", extend("contentEncoding" = "base64"))]
+    pub bytes: Vec<u8>,
+    pub last: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutputQuery {
+    pub path: OutputPath,
+    pub offset: u64,
+    pub limit: u32,
+}
+
 pub trait JobsApi {
+    fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()>;
+    fn output_manifest(&self, attempt: AttemptId) -> ApiResult<OutputManifest>;
+    fn read_output(&self, attempt: AttemptId, query: &OutputQuery) -> ApiResult<OutputChunk>;
+    fn remove(&self, id: JobId) -> ApiResult<()>;
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job>;
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan>;
     fn list(&self) -> ApiResult<Vec<Job>>;

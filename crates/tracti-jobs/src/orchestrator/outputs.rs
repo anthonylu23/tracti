@@ -1,0 +1,124 @@
+//! Route by durable worker identity, even after removal and re-enrollment.
+use super::*;
+use crate::input::valid_digest;
+
+impl Orchestrator {
+    pub(super) fn retained_call(
+        &self,
+        id: AttemptId,
+        command: AgentCommand,
+    ) -> ApiResult<AgentReply> {
+        let node = self.store.read(|db| {
+            let record = db.get(id.job)?;
+            let a = record
+                .attempts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
+            db.nodes()?
+                .into_iter()
+                .find(|n| n.worker_id == a.worker_id)
+                .ok_or_else(|| ApiError::unavailable("worker is no longer enrolled").into())
+        })?;
+        self.call(&node.name, Some(&node.worker_id), command)
+            .map_err(|_| ApiError::unavailable("worker request failed"))
+    }
+
+    pub(super) fn manifest(&self, attempt: AttemptId) -> ApiResult<OutputManifest> {
+        match self.retained_call(attempt, AgentCommand::OutputManifest { attempt })? {
+            AgentReply::OutputManifest(m)
+                if m.attempt == attempt
+                    && m.files.len() <= 4096
+                    && m.files
+                        .iter()
+                        .all(|f| f.sha256.as_deref().is_none_or(valid_digest)) =>
+            {
+                Ok(m)
+            }
+            AgentReply::NotFound => Err(ApiError::not_found("no retained outputs")),
+            _ => Err(ApiError::unavailable("invalid worker manifest")),
+        }
+    }
+
+    pub(super) fn output(&self, attempt: AttemptId, query: &OutputQuery) -> ApiResult<OutputChunk> {
+        if !(1..=MAX_CHUNK_BYTES).contains(&query.limit)
+            || query.path.as_str().len() > MAX_FRAME_BYTES / 2
+        {
+            return Err(ApiError::invalid("output request out of range"));
+        }
+        let cmd = AgentCommand::ReadOutput {
+            attempt,
+            path: query.path.clone(),
+            offset: query.offset,
+            limit: query.limit,
+        };
+        match self.retained_call(attempt, cmd)? {
+            AgentReply::OutputChunk(c)
+                if c.bytes.len() <= query.limit as usize
+                    && (!c.bytes.is_empty() || c.eof)
+                    && query.offset.checked_add(c.bytes.len() as u64) == Some(c.next_offset) =>
+            {
+                Ok(c)
+            }
+            AgentReply::NotFound => Err(ApiError::not_found("no such retained output")),
+            _ => Err(ApiError::unavailable("invalid worker output chunk")),
+        }
+    }
+
+    // Only the last attempt can have created a container. Its predecessors
+    // were never sent or fenced before launch. Collect also retires outputs.
+    pub(super) fn collect_job(&self, id: JobId) -> ApiResult<()> {
+        let (record, state) = self
+            .store
+            .read(|db| Ok((db.get(id)?, db.collection(id)?)))?;
+        if !terminal(record.job.state) || record.attempts.iter().any(|a| a.fence_pending) {
+            return Err(ApiError::invalid(
+                "job has not finished or has a pending fence",
+            ));
+        }
+        if state == Collection::Collected {
+            return Ok(());
+        }
+        let mut result = Collection::Collected;
+        if let Some(a) = record.attempts.last()
+            && a.refusal.is_none()
+            && a.state != AttemptState::NotSent
+        {
+            let cmd = AgentCommand::Collect {
+                attempt: a.id,
+                digest: a.digest.clone(),
+            };
+            match self.retained_call(a.id, cmd)? {
+                AgentReply::Collected | AgentReply::NotFound => (),
+                AgentReply::OutputCleanupFailed { attempt, errno } if attempt == a.id => {
+                    result = Collection::OutputCleanupFailed { errno }
+                }
+                _ => return Err(ApiError::unavailable("collection unconfirmed")),
+            }
+        }
+        self.store.tx(|db| db.set_collection(id, result))?;
+        if result != Collection::Collected {
+            return Err(ApiError::unavailable(
+                "worker output cleanup failed, will retry",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn expire(&self) -> ApiResult<()> {
+        let Some(retention) = self.retention_secs else {
+            return Ok(());
+        };
+        let cutoff = (self.clock)()
+            .timestamp_millis()
+            .saturating_sub(i64::from(retention) * 1000);
+        for id in self.store.read(|db| db.expired(cutoff))? {
+            // A disconnected worker or an ongoing cleanup cannot prevent
+            // reconciliation and dispatch of other jobs.
+            if self.collect_job(id).is_err() {
+                eprintln!("tracti jobs: collection pending for job {}", id.0);
+            }
+        }
+        Ok(())
+    }
+}

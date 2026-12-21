@@ -13,6 +13,7 @@ pub(crate) struct Sample {
     pub inventory: Result<Inventory, PendingReason>,
     // Retain the static resource facts even when placement is blocked.
     pub blocked: Option<PendingReason>,
+    pub artifacts: BTreeMap<String, Result<(), PendingReason>>,
 }
 
 impl Sample {
@@ -51,7 +52,7 @@ pub(crate) fn check_inventory(
             || !matches(a, c)
             // Only a matching stop acknowledged after the snapshot
             // boundary can explain an otherwise-live terminal container.
-            || (record.active().is_none() && c.exit.is_none()
+            || (record.active().is_none() && (c.exit.is_none() || c.unconfirmed_status.is_some())
                 && !stopped_since_inspection.contains(&c.attempt))
         {
             return Err(PendingReason::InventoryConflict);
@@ -278,6 +279,20 @@ pub(crate) fn schedule<'a>(
             }
             continue;
         };
+        if let Some(artifact) = &job.resolved.artifact {
+            // A concurrent submission (or newly freed capacity) may have
+            // missed staging. Leave it queued until the next inspection.
+            let staged = fleet[&node.name].artifacts.get(&artifact.sha256);
+            if !matches!(staged, Some(Ok(()))) {
+                records[i].job.pending = Some(
+                    staged
+                        .copied()
+                        .and_then(Result::err)
+                        .unwrap_or(PendingReason::AwaitingTick),
+                );
+                continue;
+            }
+        }
         for &j in waiting.get(&node.name).into_iter().flatten() {
             records[j].job.bypasses = records[j].job.bypasses.saturating_add(1);
         }

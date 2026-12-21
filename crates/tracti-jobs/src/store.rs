@@ -35,7 +35,12 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     CREATE INDEX history ON events(job, seq);
     CREATE TABLE nodes (
         name TEXT PRIMARY KEY, worker_id TEXT NOT NULL UNIQUE, ssh TEXT NOT NULL, command TEXT, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
-    );"];
+    );",
+    // Keep the job id and submitter/key after removal. SQLite must never
+    // reuse an id that a worker may still have fenced in its journal.
+    r#"ALTER TABLE jobs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE jobs ADD COLUMN collection TEXT NOT NULL DEFAULT '"retained"';"#,
+];
 
 pub(crate) struct Store(Mutex<Connection>);
 pub(crate) struct Db<'a>(&'a Connection);
@@ -191,7 +196,7 @@ impl Db<'_> {
 
     pub fn records(&self) -> Result<Vec<Record>> {
         let mut stmt = self.0.prepare(
-            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs ORDER BY id",
+            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE removed=0 ORDER BY id",
         )?;
         let mut rows = stmt.query([])?;
         let mut records = Vec::new();
@@ -203,7 +208,7 @@ impl Db<'_> {
 
     pub fn get(&self, id: JobId) -> Result<Record> {
         let mut stmt = self.0.prepare(
-            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE id=?",
+            "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE id=? AND removed=0",
         )?;
         let mut rows = stmt.query([i64::try_from(id.0)?])?;
         self.record(
@@ -275,7 +280,68 @@ impl Db<'_> {
             job: record.job,
             attempts: record.attempts,
             events,
+            collection: self.collection(id)?,
         })
+    }
+
+    pub fn collection(&self, id: JobId) -> Result<Collection> {
+        let text: String = self.0.query_one(
+            "SELECT collection FROM jobs WHERE id=?",
+            [i64::try_from(id.0)?],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn set_collection(&self, id: JobId, state: Collection) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET collection=? WHERE id=? AND removed=0 AND collection<>?",
+            params![
+                json(&state)?,
+                i64::try_from(id.0)?,
+                json(&Collection::Collected)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn expired(&self, cutoff: i64) -> Result<Vec<JobId>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id FROM jobs WHERE removed=0 AND collection<>?
+             AND state IN (?,?,?,?,?) AND
+             (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                json(&Collection::Collected)?,
+                json(&JobState::Succeeded)?,
+                json(&JobState::Failed)?,
+                json(&JobState::Cancelled)?,
+                json(&JobState::ManuallyLost)?,
+                json(&JobState::ForcedLost)?,
+                cutoff
+            ],
+            |r| r.get::<_, i64>(0),
+        )?;
+        rows.map(|row| Ok(JobId(row?.try_into()?))).collect()
+    }
+
+    pub fn remove(&self, id: JobId) -> Result<()> {
+        let record = self.get(id)?;
+        ensure!(
+            terminal(record.job.state)
+                && self.collection(id)? == Collection::Collected
+                && !record.attempts.iter().any(|a| a.fence_pending),
+            "job still outstanding"
+        );
+        let key = i64::try_from(id.0)?;
+        // Retain the event sequence for inspections already in flight.
+        self.0.execute("DELETE FROM attempts WHERE job=?", [key])?;
+        self.0.execute(
+            "UPDATE jobs SET removed=1,resolved='',context='' WHERE id=?",
+            [key],
+        )?;
+        Ok(())
     }
 
     pub fn save(
