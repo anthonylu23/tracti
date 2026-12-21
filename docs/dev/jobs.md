@@ -138,9 +138,10 @@ owner id, login, peer address and DNS name. Reject shared and tagged
 identities. Missing evidence denies access. A successful identity is
 reusable for GET and HEAD for ten seconds. Check each POST, PUT and
 DELETE afresh, including `probe_nodes`. `nodes` uses stored data alone.
-`tracti-tailnet` limits CLI stdout to 4 MiB per command, discards stderr
-and bounds each lookup to three seconds. The two jobs queries share this
+For jobs only, `tracti-tailnet` limits CLI stdout to 4 MiB per command,
+discards stderr and gives status and WhoIs a shared three-second
 deadline. On Unix terminate the owned process group on failure or timeout.
+Usage and peer discovery keep the engine's original Tailscale calls.
 
 Access failures share a generic 403. A wrong bearer skips WhoIs, so a
 correct bearer from an ineligible peer can have a longer response time.

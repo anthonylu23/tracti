@@ -12,7 +12,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-tracti-tailnet = { version = "0.1.0", path = "../tracti-tailnet" }
 anyhow = "1.0.105"
 chrono = "0.4.45"
 dirs = "7.0.0"

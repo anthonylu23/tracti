@@ -4493,7 +4493,6 @@ dependencies = [
  "tracti-model",
  "tracti-release",
  "tracti-store",
- "tracti-tailnet",
  "ureq",
 ]
 
