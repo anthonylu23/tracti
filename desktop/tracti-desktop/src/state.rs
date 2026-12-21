@@ -815,10 +815,15 @@ impl State {
 
     pub fn set_view(&mut self, v: View) {
         if self.view != v {
+            if self.view == View::Settings {
+                // Never keep a typed credential once Settings closes.
+                self.jobs.credential.clear();
+            }
             self.view = v;
             self.alloc = None;
             if v == View::Settings {
                 self.check_login_item();
+                self.jobs.check_credential();
             }
             if v == View::Jobs {
                 self.jobs.refresh();
@@ -1522,23 +1527,33 @@ impl State {
     }
 
     /// Settings › Jobs: save the orchestrator typed in and use it (unless
-    /// `--jobs` chose one for this run).
+    /// `--jobs` chose one for this run). The one `jobs.toml` names is not
+    /// copied into `desktop.toml`: it stays the default.
     pub fn save_jobs_orchestrator(&mut self) {
-        let url = self.jobs.field.text.trim().to_string();
-        self.settings.jobs_orchestrator = url.clone();
+        let typed = self.jobs.field.text.clone();
+        self.settings.jobs_orchestrator = self.jobs.choose(&typed);
         self.save_settings();
-        if self.jobs.flag.is_none() {
-            self.jobs.set_url(Some(url).filter(|u| !u.is_empty()));
-            if self.view == View::Jobs {
-                self.jobs.refresh();
-            }
+        if self.view == View::Jobs {
+            self.jobs.refresh();
+        }
+        if self.view == View::Settings {
+            self.jobs.check_credential();
         }
         self.take_jobs_messages();
-        self.info(if self.settings.jobs_orchestrator.is_empty() {
-            "Jobs orchestrator cleared"
-        } else {
-            "Jobs orchestrator saved"
+        use crate::jobs::Source;
+        self.info(match self.jobs.source() {
+            Source::Shared => "Jobs orchestrator: as jobs.toml says",
+            _ if self.settings.jobs_orchestrator.is_empty() => "Jobs orchestrator cleared",
+            _ => "Jobs orchestrator saved",
         });
+    }
+
+    /// Settings › Jobs › Credential: save what was typed for the
+    /// orchestrator in use, through the shared library; the field is
+    /// wiped either way.
+    pub fn save_jobs_credential(&mut self) {
+        self.jobs.save_credential(&crate::backend::save_credential);
+        self.take_jobs_messages();
     }
 
     // --------------------------------------------------------------- labels

@@ -990,7 +990,7 @@ fn no_orchestrator_points_to_settings() {
 }
 
 #[test]
-fn a_missing_credential_shows_only_the_command_that_saves_one() {
+fn a_missing_credential_points_to_settings_and_the_command() {
     let (_d, mut s) = state();
     s.jobs.configure(Some("http://desk:7878".into()), "");
     s.jobs.use_link(Link::new(Box::new(|| {
@@ -1008,6 +1008,16 @@ fn a_missing_credential_shows_only_the_command_that_saves_one() {
             .any(|x| x == "tracti jobs token | tracti jobs remote add http://desk:7878")
     );
     assert!(rt.find("jobs-table").is_none() && rt.find("jobs-error").is_none());
+    assert_eq!(
+        rt.state.jobs.credential_state,
+        crate::jobs::Credential::Missing
+    );
+    click(&mut rt, "jobs-credential-settings");
+    assert_eq!(rt.state.view, View::Settings);
+    assert!(
+        rt.find("jobs-credential-input").is_some(),
+        "the control it names"
+    );
 }
 
 #[test]
@@ -1128,4 +1138,217 @@ fn a_blocked_jobs_backend_does_not_hold_up_usage() {
         t += 0.01;
         s.poll(t);
     }
+}
+
+#[test]
+fn a_board_is_one_listing_and_an_older_orchestrator_a_bounded_get_per_row() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    assert_eq!((sample.lists(), sample.gets()), (1, 0));
+    assert!(
+        texts(&rt).iter().any(|x| x == "exit 137 · OOM"),
+        "from summaries"
+    );
+    click(&mut rt, "refresh");
+    assert_eq!(
+        (sample.lists(), sample.gets()),
+        (2, 0),
+        "one listing per board"
+    );
+    // The open detail is the one `get`.
+    click(&mut rt, "job-4");
+    assert_eq!(sample.gets(), 1);
+
+    // No summaries: the rows a board shows are read one by one, but the
+    // finished ones only once.
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, mut rt) = jobs_runtime(&old);
+    // Running 4 and 5, finished 1, 2 and 3.
+    assert_eq!((old.lists(), old.gets()), (1, 5));
+    assert!(texts(&rt).iter().any(|x| x == "exit 137 · OOM"));
+    let ids: Vec<u64> = rt.state.jobs.order().iter().map(|j| j.0).collect();
+    assert_eq!(ids, [4, 5, 6, 7, 8, 2, 3, 1], "the same queue");
+    click(&mut rt, "refresh");
+    assert_eq!((old.lists(), old.gets()), (2, 7), "finished ones cached");
+}
+
+#[test]
+fn nodes_show_reserved_against_capacity_or_plain_figures() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    for want in [
+        "6/16",
+        "16/64 GiB",
+        "0/1",
+        "2/8",
+        "4/32 GiB",
+        "fence pending",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    // gpu-box (no reported capacity) and the fence keep their rows.
+    assert!(rt.find("jobs-node-2").is_some() && rt.find("jobs-node-3").is_some());
+
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, rt) = jobs_runtime(&old);
+    let t = texts(&rt);
+    assert!(!t.iter().any(|x| x == "6/16" || x == "16/64 GiB"));
+    assert!(t.iter().any(|x| x == "16 GiB"), "plain reserved figures");
+}
+
+#[test]
+fn a_long_log_opens_at_its_tail() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    sample.lengthen_log(running, 20_000);
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    let log = rt.state.jobs.log.as_ref().unwrap();
+    assert!(log.trimmed && log.eof);
+    assert!(
+        sample.log_bytes() <= tracti_view::jobs::LOG_KEEP + (64 << 10),
+        "read the tail, not the whole log: {}",
+        sample.log_bytes()
+    );
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x.contains("last 256 KiB")));
+    assert!(t.iter().any(|x| x.contains(r"\xff done")), "its last line");
+}
+
+#[test]
+fn settings_show_where_the_orchestrator_comes_from() {
+    use crate::jobs::Source;
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    s.jobs.set_shared(Some("http://desk:7878".into()));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.source(), Source::Shared);
+    assert_eq!(rt.state.jobs.field.text, "http://desk:7878");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|x| x == "From jobs.toml, as the CLI uses.")
+    );
+    // Saving it unchanged keeps following jobs.toml.
+    rt.update(|s, _| s.save_jobs_orchestrator());
+    assert_eq!(rt.state.settings.jobs_orchestrator, "");
+    assert_eq!(rt.state.jobs.source(), Source::Shared);
+    // Another address is the app's own.
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new("http://antpc:7878".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "http://antpc:7878");
+    assert_eq!(rt.state.jobs.source(), Source::Setting);
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://antpc:7878"));
+    // Cleared: jobs.toml's again.
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new(String::new());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://desk:7878"));
+    assert_eq!(rt.state.jobs.field.text, "http://desk:7878");
+}
+
+#[test]
+fn a_credential_is_saved_privately_and_never_kept_or_shown() {
+    use crate::jobs::Credential;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let save = |u: &str, t: &str| crate::backend::save_credential_at(&config, u, t);
+    let url = "http://127.0.0.1:7878";
+    let token = "fedcba9876543210".repeat(4);
+
+    let (_d, mut s) = state();
+    s.jobs.configure(Some(url.into()), "");
+    let sample = SampleJobs::new(Utc::now());
+    // Opens only once the credential exists, as the real opener does.
+    let (cfg, api) = (config.clone(), sample.clone());
+    s.jobs.use_link(Link::new(Box::new(move || {
+        if tracti_client::JobsClient::token_path("http://127.0.0.1:7878", &cfg)
+            .unwrap()
+            .exists()
+        {
+            Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
+        } else {
+            Err(Problem::NoCredential {
+                url: "http://127.0.0.1:7878".into(),
+            })
+        }
+    })));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.credential_state, Credential::Missing);
+    assert!(rt.find("jobs-credential-input").is_some());
+
+    // A bad paste: the library refuses it, the error is escaped, the field
+    // is wiped, and nothing is written.
+    rt.update(|s, _| {
+        s.jobs.credential.0.replace_text("\u{202e}not-a-token");
+        s.jobs.save_credential(&save);
+        s.take_jobs_messages();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.jobs.credential.0.text.is_empty());
+    assert!(rt.find("jobs-credential-error").is_some());
+    let t = texts(&rt);
+    assert!(
+        !t.iter()
+            .any(|x| x.contains('\u{202e}') || x.contains("not-a-token"))
+    );
+    assert!(!dir.path().read_dir().unwrap().any(|_| true));
+
+    // Typed, then Settings closed: the field is wiped.
+    rt.update(|s, _| {
+        s.jobs.credential.0.replace_text(token.clone());
+        s.set_view(View::Overview);
+    });
+    assert!(rt.state.jobs.credential.0.text.is_empty());
+
+    // Saved: a private file, the field wiped, and the state says only
+    // that one is saved.
+    rt.update(|s, _| {
+        s.set_view(View::Settings);
+        s.jobs.credential.0.replace_text(token.clone());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !texts(&rt).iter().any(|x| x.contains(&token)),
+        "masked while typed"
+    );
+    rt.update(|s, _| {
+        s.jobs.save_credential(&save);
+        s.take_jobs_messages();
+    });
+    rt.frame(1.0 / 60.0);
+    let path = tracti_client::JobsClient::token_path(url, &config).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let st = &rt.state;
+    assert!(st.jobs.credential.0.text.is_empty());
+    assert_eq!(st.jobs.credential_state, Credential::Saved);
+    assert!(st.jobs.credential_error.is_none());
+    let message = st.message.as_ref().map(|m| m.text.clone()).unwrap();
+    assert_eq!(message, format!("Credential saved for {url}"));
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x == &format!("Saved for {url}.")));
+    // No trace of it anywhere the app keeps or shows things.
+    let settings = toml::to_string(&st.settings).unwrap();
+    let debug = format!("{:?}", st.jobs.credential.0);
+    for place in [settings.as_str(), debug.as_str(), message.as_str()] {
+        assert!(!place.contains(&token), "{place}");
+    }
+    assert!(!t.iter().any(|x| x.contains(&token)));
+    assert!(
+        !rt.state
+            .jobs
+            .messages
+            .iter()
+            .any(|(m, _)| m.contains(&token))
+    );
 }

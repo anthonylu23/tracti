@@ -331,6 +331,8 @@ fn scene_jobs(s: &mut State) {
 }
 fn scene_jobs_detail(s: &mut State) {
     let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
+    // Longer than the app keeps: it opens at its tail.
+    sample.lengthen_log(sample.running_job(), 12_000);
     let running = sample.running_job();
     scene_jobs_with(s, sample);
     s.select_job(running);
@@ -338,6 +340,14 @@ fn scene_jobs_detail(s: &mut State) {
 fn scene_jobs_cancel(s: &mut State) {
     scene_jobs_detail(s);
     s.jobs.ask_cancel();
+}
+/// An orchestrator from before summaries and node capacity: one `get` per
+/// active or recent row, plain reserved figures.
+fn scene_jobs_legacy(s: &mut State) {
+    scene_jobs_with(
+        s,
+        tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now()).legacy(),
+    );
 }
 fn scene_jobs_empty(s: &mut State) {
     scene_jobs_with(s, tracti_view::jobs::sample::SampleJobs::empty());
@@ -369,6 +379,19 @@ fn scene_jobs_credential(s: &mut State) {
 }
 fn scene_settings(s: &mut State) {
     scene(View::Settings, false, None)(s)
+}
+/// Settings › Jobs: the orchestrator from jobs.toml (synthetic here), and
+/// no credential saved for it yet.
+fn scene_settings_jobs(s: &mut State) {
+    s.jobs.configure(None, "");
+    s.jobs.set_shared(Some("http://desk:7878".into()));
+    s.jobs.use_link(tracti_view::jobs::Link::new(Box::new(|| {
+        Err(tracti_view::jobs::Problem::NoCredential {
+            url: "http://desk:7878".into(),
+        })
+    })));
+    scene(View::Settings, false, None)(s);
+    s.jobs.check_credential();
 }
 fn scene_update(s: &mut State) {
     scene_overview(s);
@@ -479,7 +502,9 @@ const SCENES: &[Scene] = &[
     ("jobs-error", scene_jobs_error),
     ("jobs-unconfigured", scene_jobs_unconfigured),
     ("jobs-credential", scene_jobs_credential),
+    ("jobs-legacy", scene_jobs_legacy),
     ("settings", scene_settings),
+    ("settings-jobs", scene_settings_jobs),
     ("peers", scene_peers),
     ("update", scene_update),
     ("syncing", scene_syncing),
