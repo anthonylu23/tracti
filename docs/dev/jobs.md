@@ -582,17 +582,11 @@ and staging through launch. No aggregate storage cap is enforced.
 
 `Orchestrator::open` uses `jobs.db` in the supplied directory. The queue
 has its own migrations, SQLite `user_version`, foreign keys, WAL and
-`synchronous=FULL`. Migration 1 is frozen. Migration 2 appends collection
-state and a removal marker to `jobs`. Migration 3 appends OOM evidence
-to attempts, defaulting to unknown. Migration 4 adds `unsent`, keyed by
-job and storing the reserved attempt number. Migration 5 seeds enrollment
-generations from existing node rowids, adds the monotonic queue counter
-and indexes keys across principals. Migration 6 adds removal intent and
-the requested resolution attempt number to jobs. Migration 7 adds optional
-forced-loss evidence to events. Migration 8 adds nullable inventory
-capacity to nodes. Migration 9 adds the accounting history described
-below. Migration 10 adds `worker_times` and bounds timestamps on retained
-attempts. Writes use immediate transactions. Read-only operations use
+`synchronous=FULL`. The initial schema is frozen. Append subsequent
+migrations to `MIGRATIONS` in `store.rs`. The SQLite `application_id`
+is `TJOB` in big-endian byte order. Reject unmarked draft databases
+before opening them for writes, including drafts with version 1.
+Writes use immediate transactions. Read-only operations use
 deferred transactions on the same connection. The queue never syncs.
 
 The queue row binds the controller and stores project cursors and a request
@@ -777,21 +771,17 @@ An item can appear in both adjacent windows. Only its time splits.
 
 `job_accounting` contains an immutable projection of each queue event,
 keyed by event sequence. The same transaction saves the attempt, appends
-the event and fires the insert trigger. A view supplies the same projection
-for backfill on upgrade. It preserves project, priority class, original
-node, numeric job and attempt IDs, reservation quantities, timestamps and
+the event and fires the insert trigger. The accounting view preserves project,
+priority class, original node, numeric job and attempt IDs, reservation quantities, timestamps and
 outcomes. It omits job names, commands, environment, logs, device IDs,
-submission keys and worker credentials. Previously removed jobs have no
-remaining spec or attempts to backfill and are skipped. Subsequent output
-collection and removal leave this history intact.
+submission keys and worker credentials. Output collection and removal
+leave this history intact.
 
 On a state change, fence acknowledgement or changed raw start while
 running, the same transaction appends the worker's raw readings, sample
 and queue receipt to `worker_times` under the event sequence. This
 evidence survives removal. Contradictory readings never replace a
-confirmed endpoint. Migration 11 normalizes the unreleased accounting
-drafts once, using the first observation when available and dispatch
-when a copied endpoint has no known observation.
+confirmed endpoint.
 
 Launch, Inspect, Wait, Stop and Fence replies carry an optional
 `AgentResponse.worker_now` sampled after the operation. Capture receipt

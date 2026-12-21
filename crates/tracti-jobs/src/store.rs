@@ -13,53 +13,25 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
 mod stats;
 
-const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
-        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-        controller TEXT NOT NULL, cursors TEXT NOT NULL DEFAULT '{}',
-        generation INTEGER NOT NULL DEFAULT 0
+// Drafts used user_version 1..=11 without an application id.
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TJOB");
+const MIGRATIONS: &[&str] = &[include_str!("store/initial.sql")];
+
+fn schema_version(db: &Connection) -> Result<usize> {
+    let version = db.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
+    let app = db.query_one("PRAGMA application_id", [], |r| r.get::<_, u32>(0))?;
+    let empty = app == 0
+        && version == 0
+        && !db.query_one("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
+    ensure!(
+        empty || (app == APPLICATION_ID && version > 0),
+        "unsupported draft or foreign jobs.db (version {version}), use fresh jobs state"
     );
-    CREATE TABLE jobs (
-        id INTEGER PRIMARY KEY, submitter TEXT NOT NULL, idem TEXT NOT NULL,
-        resolved TEXT NOT NULL, context TEXT NOT NULL, submitted INTEGER NOT NULL,
-        state TEXT NOT NULL, pending TEXT NOT NULL, bypasses INTEGER NOT NULL,
-        UNIQUE(submitter, idem)
-    );
-    CREATE TABLE attempts (
-        job INTEGER NOT NULL REFERENCES jobs(id), number INTEGER NOT NULL, node TEXT NOT NULL, worker_id TEXT NOT NULL,
-        reservation TEXT NOT NULL, state TEXT NOT NULL, dispatched INTEGER NOT NULL,
-        started INTEGER, code INTEGER, oom INTEGER, finished INTEGER, refusal TEXT NOT NULL, fence_pending INTEGER NOT NULL,
-        PRIMARY KEY(job,number)
-    );
-    CREATE TABLE events (
-        seq INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
-        at INTEGER NOT NULL, state TEXT NOT NULL, attempt INTEGER, reason TEXT NOT NULL
-    );
-    CREATE INDEX history ON events(job, seq);
-    CREATE TABLE nodes (
-        name TEXT PRIMARY KEY, worker_id TEXT NOT NULL UNIQUE, ssh TEXT NOT NULL, command TEXT, draining INTEGER NOT NULL, contact INTEGER, blocked TEXT NOT NULL
-    );",
-    // Keep the job id and submitter/key after removal. SQLite must never
-    // reuse an id that a worker may still have fenced in its journal.
-    r#"ALTER TABLE jobs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
-     ALTER TABLE jobs ADD COLUMN collection TEXT NOT NULL DEFAULT '"retained"';"#,
-    r#"ALTER TABLE attempts ADD COLUMN oom_evidence TEXT NOT NULL DEFAULT '"unknown"';"#,
-    // A reservation remains here until the scheduler commits intent to
-    // deliver this particular attempt. Only the scheduler owner consumes it.
-    "CREATE TABLE unsent (job INTEGER PRIMARY KEY REFERENCES jobs(id), number INTEGER NOT NULL);",
-    // A monotonically increasing enrollment id survives delete and re-add.
-    "CREATE INDEX job_keys ON jobs(idem);
-     ALTER TABLE nodes ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
-     UPDATE nodes SET generation=rowid;
-     ALTER TABLE queue ADD COLUMN enrollment INTEGER NOT NULL DEFAULT 0;
-     UPDATE queue SET enrollment=coalesce((SELECT max(generation) FROM nodes),0);",
-    "ALTER TABLE jobs ADD COLUMN remove_requested INTEGER NOT NULL DEFAULT 0;
-     ALTER TABLE jobs ADD COLUMN resolve_number INTEGER;",
-    "ALTER TABLE events ADD COLUMN loss_evidence TEXT;",
-    "ALTER TABLE nodes ADD COLUMN capacity TEXT;",
-    include_str!("store/accounting.sql"),
-    include_str!("store/worker_times.sql"),
-    include_str!("store/intervals.sql"),
-];
+    ensure!(version <= MIGRATIONS.len(), "newer jobs database");
+    Ok(version)
+}
 
 #[derive(Clone)]
 pub(crate) struct Store(std::sync::Arc<Mutex<Connection>>, pub(crate) bool);
@@ -78,14 +50,25 @@ fn time(ms: i64) -> Result<DateTime<Utc>> {
 
 impl Store {
     pub fn open(directory: &Path, controller: &str) -> Result<Self> {
-        let mut db = Connection::open(directory.join("jobs.db"))?;
+        let path = directory.join("jobs.db");
+        // Reject draft databases before opening for write or changing journal mode.
+        // Read the marker and version in one snapshot even during first creation.
+        if path.try_exists()? {
+            let mut check =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let snapshot = check.transaction()?;
+            schema_version(&snapshot)?;
+        }
+        let mut db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
         db.busy_timeout(std::time::Duration::from_secs(1))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = tx.query_one("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
-        ensure!(version <= MIGRATIONS.len(), "newer jobs database");
+        let version = schema_version(&tx)?;
+        if version == 0 {
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
         for sql in &MIGRATIONS[version..] {
             tx.execute_batch(sql)?;
         }
@@ -869,4 +852,20 @@ fn busy_connection_is_bounded() {
     let _held = store.0.lock().unwrap();
     let err = store.read(|db| db.nodes()).unwrap_err();
     assert_eq!(err.kind, tracti_model::ApiErrorKind::Unavailable);
+}
+
+#[test]
+fn draft_databases_are_refused_before_making_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.db");
+    for version in 1..=11 {
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let err = Store::open(dir.path(), "test").err().unwrap();
+        assert!(err.to_string().contains("unsupported draft"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

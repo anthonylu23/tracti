@@ -261,9 +261,8 @@ full interval between its lower bound and receipt if the worker clock
 steps before the reply or an older worker omits its clock sample.
 
 The queue keeps accounting history across output expiry and `jobs rm`.
-An upgrade includes jobs still present at migration time. Jobs removed
-before that upgrade have already lost the data needed for accounting.
 The report stays separate from usage, plan meters and sync.
+Pre-release draft databases are incompatible and require fresh jobs state.
 
 ## Retrieve and clean up
 

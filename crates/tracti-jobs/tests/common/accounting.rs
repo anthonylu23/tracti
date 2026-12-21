@@ -566,7 +566,7 @@ fn delayed_launch_prompt_exit_and_queue_rollback() {
 }
 
 #[test]
-fn repeated_running_and_cancel_intent_keep_first_start_after_upgrade() {
+fn repeated_running_and_cancel_intent_keep_first_start_after_restart() {
     let dir = tempdir().unwrap();
     let time = Time::default();
     let worker = time.worker();
@@ -575,11 +575,11 @@ fn repeated_running_and_cancel_intent_keep_first_start_after_upgrade() {
         Arc::new(LaunchReply {
             worker: worker.clone(),
             local: time.clone(),
-            sample: 150,
+            sample: 100,
             receipt: 150,
         }),
     );
-    let id = q.submit(&request("upgrade")).unwrap().id;
+    let id = q.submit(&request("restart")).unwrap().id;
     time.set(100);
     q.tick().unwrap();
     worker.set_online(false);
@@ -589,17 +589,6 @@ fn repeated_running_and_cancel_intent_keep_first_start_after_upgrade() {
     time.set(300);
     q.tick().unwrap();
     drop(q);
-    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    db.execute_batch("DROP TABLE worker_times; PRAGMA user_version=9;")
-        .unwrap();
-    for table in ["attempts", "job_accounting"] {
-        db.execute(
-            &format!("UPDATE {table} SET started=? WHERE started IS NOT NULL"),
-            [at(1000).timestamp_millis()],
-        )
-        .unwrap();
-    }
-    drop(db);
     time.set(400);
     let q = time.open(&dir, worker.clone()).serving();
     check_interval(&dir, &q, id, 150, None, 250);

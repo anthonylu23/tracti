@@ -731,25 +731,15 @@ fn stats_count_uncertain_and_lost_without_estimated_compute() {
 }
 
 #[test]
-fn stats_migrate_retained_history_and_count_each_retry_once() {
+fn stats_count_each_retry_once_across_reopen() {
     let dir = tempdir().unwrap();
     let w = worker();
     let q = open(&dir, Arc::new(Pressure(w.clone())), settings());
     q.add_node(&node("node")).unwrap();
-    let gone = q.submit(&request("removed")).unwrap().id;
-    q.cancel(gone).unwrap();
-    q.remove(gone).unwrap();
     let a = q.submit(&request("again")).unwrap().id;
     q.tick().unwrap();
     assert_eq!(q.get(a).unwrap().job.state, JobState::Queued);
     drop(q);
-    let conn = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    conn.execute_batch(
-        "DROP TRIGGER append_accounting; DROP VIEW accounting_event;
-        DROP TABLE worker_times; DROP TABLE job_accounting; PRAGMA user_version=8;",
-    )
-    .unwrap();
-    drop(conn);
     w.set_evidence(gpu_evidence(0));
     let q = open(&dir, w.clone(), settings());
     q.tick().unwrap();
