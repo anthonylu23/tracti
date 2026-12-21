@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 """Synthetic local engine. No subprocesses or real Docker access."""
+import fcntl
+import time
 import json
 import os
 import sys
@@ -26,6 +28,22 @@ def options(key):
 def emit(value):
     print(json.dumps(value))
 
+
+if (root / 'observe-lock').exists():
+    with (root / 'state/launch.lock').open('r') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+        with (root / 'locks').open('a') as f:
+            print(op, held, os.readlink('/proc/self/fd/0'), file=f)
+if mode == 'pause-' + op:
+    (root / 'waiting').touch()
+    for _ in range(300):
+        if (root / 'resume').exists():
+            break
+        time.sleep(0.01)
 
 if op == 'info':
     emit(dict(OSType='linux', NCPU=8, MemoryLimit=True, SwapLimit=True,
@@ -97,5 +115,7 @@ else:
         else:
             state.update(Status='exited', FinishedAt=now, ExitCode=143)
         path.write_text(json.dumps(data))
+        if mode == 'stop-error' and op == 'stop':
+            sys.exit(1)
         if mode != 'lost-' + op:
             print(cid)

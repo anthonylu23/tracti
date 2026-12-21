@@ -19,6 +19,7 @@ pub(super) fn upload(
 ) -> Result<AgentReply> {
     let dir = root.join("artifacts");
     fs::create_dir_all(&dir)?;
+    let lock = super::operation_lock(&dir.join(format!("{hash}.lock")))?;
     let spool = dir.join(format!("{hash}.part"));
     if offset != 0 && !spool.try_exists()? {
         return Ok(AgentReply::Invalid);
@@ -44,8 +45,7 @@ pub(super) fn upload(
         }
         let dest = dir.join(hash);
         if !dest.is_dir() {
-            // The launch lock also serializes uploads and crash cleanup.
-            let tmp = dir.join("unpacking");
+            let tmp = dir.join(format!("{hash}.unpacking"));
             if tmp.exists() {
                 fs::remove_dir_all(&tmp)?;
             }
@@ -59,6 +59,7 @@ pub(super) fn upload(
             File::open(dir)?.sync_all()?;
         }
     }
+    drop(lock);
     Ok(AgentReply::Artifact { present: last })
 }
 

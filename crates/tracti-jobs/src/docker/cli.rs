@@ -13,7 +13,7 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -119,6 +119,7 @@ fn check_protected(path: &Path, resolved: &Path, root: &Path, homes: [&Path; 2])
 
 #[test]
 fn protects_login_home_and_socket_even_with_different_environment_home() {
+    use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let homes = [dir.join("env"), dir.join("account")];
@@ -161,21 +162,18 @@ impl Owned {
 pub(super) struct Cli<'a> {
     pub program: &'a OsStr,
     pub root: &'a Path,
-    pub lock: &'a File,
     pub journal: &'a Journal,
 }
 
 impl Cli<'_> {
     fn command(&self, operation: &str) -> Result<Command> {
         let mut cmd = Command::new(self.program);
-        // Keep the launch lock alive in a surviving child if the agent
-        // dies while Docker is still processing create/start/stop/rm.
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .arg("--host=unix:///var/run/docker.sock")
             .arg(format!("--config={}", self.root.join("docker").display()))
             .arg(operation)
-            .stdin(self.lock.try_clone()?)
+            .stdin(Stdio::null())
             .stderr(Stdio::null());
         Ok(cmd)
     }
@@ -284,26 +282,34 @@ impl Cli<'_> {
             cmd.arg("-e").arg(&name).env(name, value);
         }
         cmd.arg("--").arg(&spec.image).args(&spec.command);
-        fs::create_dir_all(outputs)?;
         Ok(Create { cmd, mounts, store })
     }
 
-    pub fn create_start(&self, mut create: Create, attempt: AttemptId) -> Result<Container> {
-        let output = create.cmd.output()?;
+    pub fn create_start(
+        &self,
+        mut create: Create,
+        attempt: AttemptId,
+        lock: &File,
+    ) -> Result<Container> {
+        // Only create and start keep the launch lock alive in a surviving child.
+        let output = create.cmd.stdin(lock.try_clone()?).output()?;
         ensure!(output.status.success());
         let id = std::str::from_utf8(&output.stdout)?.trim();
         ensure!(valid_digest(id));
-        let owned = self
-            .find(attempt)?
-            .ok_or_else(|| anyhow::anyhow!("missing create"))?;
+        ensure!(self.ids()?.iter().any(|listed| listed == id));
+        let owned = self.inspect(id)?;
         // Image-declared extra volumes or a changed mount layout are unsafe.
         ensure!(
-            owned.id == id
+            owned.container.attempt == attempt
                 && owned.mounts == create.mounts
                 && owned.container.started_at.is_none()
                 && owned.container.unconfirmed_status.is_none()
         );
-        let start = self.command("start")?.arg(id).output()?;
+        let start = self
+            .command("start")?
+            .stdin(lock.try_clone()?)
+            .arg(id)
+            .output()?;
         ensure!(start.status.success() && std::str::from_utf8(&start.stdout)?.trim() == id);
         Ok(self.inspect(id)?.container)
     }
@@ -419,10 +425,6 @@ impl Cli<'_> {
             ensure!(all.insert(item.container.attempt, item).is_none());
         }
         Ok(all)
-    }
-
-    pub fn find(&self, attempt: AttemptId) -> Result<Option<Owned>> {
-        Ok(self.inventory()?.remove(&attempt))
     }
 
     pub fn stop(&self, owned: &Owned, grace: u32) -> Result<ExitStatus> {

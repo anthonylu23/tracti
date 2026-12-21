@@ -21,7 +21,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
@@ -60,13 +60,15 @@ impl DockerWorker {
             worker: self,
             root: self.root.canonicalize()?,
             policy: settings.worker,
-            lock,
+            lock: Some(lock),
             journal,
         })
     }
 
     pub fn status(&self) -> Result<WorkerStatus> {
-        Ok(self.lock()?.status())
+        let mut session = self.lock()?;
+        session.unlock();
+        Ok(session.status())
     }
 
     fn exchange(&self, request: AgentRequest) -> Result<AgentReply> {
@@ -90,7 +92,10 @@ impl DockerWorker {
             return Ok(AgentReply::Refused(PendingReason::ControllerMismatch));
         }
         match request.command {
-            AgentCommand::Hello => Ok(AgentReply::Hello(session.status().capabilities)),
+            AgentCommand::Hello => {
+                session.unlock();
+                Ok(AgentReply::Hello(session.status().capabilities))
+            }
             AgentCommand::Enroll if !session.policy.enabled => {
                 Ok(AgentReply::Refused(PendingReason::Disabled))
             }
@@ -111,7 +116,7 @@ impl DockerWorker {
             } if timeout_ms <= MAX_WAIT_MS => {
                 let until = Instant::now() + Duration::from_millis(timeout_ms.into());
                 loop {
-                    let Some(owned) = session.cli().find(attempt)? else {
+                    let Some(owned) = session.find(attempt)? else {
                         return Ok(AgentReply::NotFound);
                     };
                     let remaining = until.saturating_duration_since(Instant::now());
@@ -152,18 +157,91 @@ struct Session<'a> {
     worker: &'a DockerWorker,
     root: PathBuf,
     policy: WorkerPolicy,
-    lock: File,
+    lock: Option<File>,
     journal: Journal,
 }
 
 const CONFLICT: AgentReply = AgentReply::Refused(PendingReason::InventoryConflict);
 
+fn operation_lock(path: &Path) -> Result<File> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+type Containers = BTreeMap<AttemptId, cli::Owned>;
+
 impl Session<'_> {
+    fn unlock(&mut self) {
+        drop(self.lock.take());
+    }
+
+    // A different process may have enrolled, launched or fenced an attempt
+    // while this one was in Docker. Never overwrite that process's journal.
+    fn relock(&mut self) -> Result<bool> {
+        debug_assert!(self.lock.is_none());
+        let fresh = self.worker.lock()?;
+        ensure!(
+            fresh.root == self.root
+                && fresh.journal.worker_id == self.journal.worker_id
+                && fresh.journal.controller == self.journal.controller
+        );
+        let unchanged = fresh.journal == self.journal && fresh.policy == self.policy;
+        *self = fresh;
+        Ok(unchanged)
+    }
+
+    // Serialize potentially long mutations of a single job. Never acquire
+    // this lock while holding launch.lock. Launch itself checks the durable
+    // stop/collection intent and can refuse immediately.
+    fn job_lock(&mut self, job: JobId) -> Result<File> {
+        self.unlock();
+        let lock = operation_lock(&self.root.join(format!("job-{}.lock", job.0)))?;
+        self.relock()?;
+        Ok(lock)
+    }
+
+    fn snapshot<T>(&mut self, probe: impl Fn(&Self) -> T) -> Result<(Containers, T)> {
+        loop {
+            self.unlock();
+            let all = self.cli().inventory();
+            let sample = probe(self);
+            if !self.relock()? {
+                continue;
+            }
+            let all = all?;
+            let mut changed = false;
+            for owned in all.values() {
+                let c = &owned.container;
+                if c.exit.is_some()
+                    && let Some(Record::Accepted { stopped, .. }) =
+                        self.journal.attempts.get_mut(&c.name)
+                    && !*stopped
+                {
+                    *stopped = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.journal.save(&self.root)?;
+            }
+            return Ok((all, sample));
+        }
+    }
+
+    fn find(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
+        Ok(self.snapshot(|_| ())?.0.remove(&attempt))
+    }
+
     fn cli(&self) -> Cli<'_> {
         Cli {
             program: &self.worker.docker,
             root: &self.root,
-            lock: &self.lock,
             journal: &self.journal,
         }
     }
@@ -212,17 +290,13 @@ impl Session<'_> {
         use AgentCommand::*;
         match command {
             Inspect => {
-                let containers = self
-                    .cli()
-                    .inventory()?
-                    .into_values()
-                    .map(|o| o.container)
-                    .collect();
+                let (all, status) = self.snapshot(Self::status)?;
+                let containers = all.into_values().map(|o| o.container).collect();
                 let WorkerStatus {
                     capabilities,
                     evidence,
                     ..
-                } = self.status();
+                } = status;
                 Ok(AgentReply::Inventory(Inventory {
                     capabilities,
                     evidence,
@@ -245,9 +319,12 @@ impl Session<'_> {
                 self.stop(attempt, digest, grace_period, true)
             }
             Collect { attempt, digest } => self.collect(attempt, digest),
-            HasArtifact { sha256 } if valid_digest(&sha256) => Ok(AgentReply::Artifact {
-                present: self.root.join("artifacts").join(sha256).is_dir(),
-            }),
+            HasArtifact { sha256 } if valid_digest(&sha256) => {
+                self.unlock();
+                Ok(AgentReply::Artifact {
+                    present: self.root.join("artifacts").join(sha256).is_dir(),
+                })
+            }
             PutArtifact {
                 sha256,
                 offset,
@@ -257,6 +334,7 @@ impl Session<'_> {
                 && bytes.len() <= MAX_CHUNK_BYTES as usize
                 && offset.saturating_add(bytes.len() as u64) <= MAX_ARTIFACT_BYTES =>
             {
+                self.unlock();
                 artifacts::upload(&self.root, &sha256, offset, &bytes, last)
             }
             Logs { limit, .. } | ReadOutput { limit, .. }
@@ -265,7 +343,7 @@ impl Session<'_> {
                 Ok(AgentReply::Invalid)
             }
             Logs { attempt, .. } | ReadOutput { attempt, .. } | OutputManifest { attempt } => {
-                let Some(owned) = self.cli().find(attempt)? else {
+                let Some(owned) = self.find(attempt)? else {
                     return Ok(AgentReply::NotFound);
                 };
                 if !matches!(
@@ -274,6 +352,7 @@ impl Session<'_> {
                 ) {
                     return Ok(AgentReply::NotFound);
                 }
+                self.unlock();
                 let names: BTreeSet<_> = self
                     .journal
                     .writers(attempt.job)
@@ -288,87 +367,105 @@ impl Session<'_> {
                 {
                     return Ok(AgentReply::Refused(PendingReason::Policy));
                 }
-                match command {
-                    Logs { offset, limit, .. } => Ok(AgentReply::Logs(
-                        self.cli().logs(&owned, offset, limit, &secrets)?,
-                    )),
+                let reply = match command {
+                    Logs { offset, limit, .. } => {
+                        AgentReply::Logs(self.cli().logs(&owned, offset, limit, &secrets)?)
+                    }
                     ReadOutput {
-                        path: relative,
+                        path,
                         offset,
                         limit,
                         ..
                     } => files::read_output(
                         &files::outputs(&self.root, attempt.job)?,
-                        relative,
+                        path,
                         offset,
                         limit,
                         &secrets,
-                    ),
+                    )?,
                     _ => files::manifest(
                         &files::outputs(&self.root, attempt.job)?,
                         attempt,
                         &secrets,
-                    ),
-                }
+                    )?,
+                };
+                // Discard a read if another writer could have joined mid-read.
+                let fresh = self.worker.lock()?;
+                ensure!(
+                    self.root == fresh.root && self.journal.same_job(&fresh.journal, attempt.job)
+                );
+                Ok(reply)
             }
             _ => Ok(AgentReply::Invalid),
         }
     }
 
-    fn outputs(&self, attempt: AttemptId) -> PathBuf {
-        self.root.join("outputs").join(attempt.job.0.to_string())
-    }
-
     fn launch(&mut self, launch: Launch) -> Result<AgentReply> {
         let attempt = launch.attempt;
+        let name = attempt.container_name();
         let resolved = &launch.resolved;
         let spec = &resolved.spec;
-        if let Some(previous) = self.journal.attempts.get(&attempt.container_name()) {
-            if matches!(previous, Record::Accepted { .. })
-                && let Some(owned) = self.cli().find(attempt)?
+        let previous = self.journal.attempts.get(&name);
+        if let Some(record) = previous
+            && !matches!(
+                record,
+                Record::Accepted {
+                    stopping: false,
+                    ..
+                }
+            )
+        {
+            return Ok(CONFLICT);
+        }
+        if previous.is_none() && !self.policy.enabled {
+            self.record(attempt, Record::Fenced { accepted: None })?;
+            return Ok(AgentReply::Refused(PendingReason::Disabled));
+        }
+        self.unlock();
+        let valid = spec.validate().is_ok()
+            && digest(spec, &resolved.artifact).as_ref() == Ok(&resolved.digest)
+            && (spec.source.mode == SourceMode::None) == resolved.artifact.is_none()
+            && resolved.artifact.as_ref().is_none_or(|a| {
+                valid_digest(&a.sha256)
+                    && !a.git_commit.trim().is_empty()
+                    && (spec.source.mode != SourceMode::Head || !a.dirty)
+            });
+        if !valid {
+            self.relock()?;
+            if self.journal.attempts.contains_key(&name) {
+                return Ok(CONFLICT);
+            }
+            self.record(attempt, Record::Fenced { accepted: None })?;
+            return Ok(AgentReply::Invalid);
+        }
+        let (mut all, (status, prepared)) = self.snapshot(|session| {
+            let prepared = (session.policy.enabled
+                && !session.journal.attempts.contains_key(&name))
+            .then(|| session.cli().prepare(&launch, &session.policy));
+            (session.status(), prepared)
+        })?;
+        if let Some(previous) = self.journal.attempts.get(&name) {
+            if matches!(
+                previous,
+                Record::Accepted {
+                    stopping: false,
+                    ..
+                }
+            ) && let Some(owned) = all.remove(&attempt)
                 && owned.container.digest == resolved.digest
                 && owned.container.reservation == launch.reservation
             {
                 return Ok(AgentReply::Launched {
                     container: owned.container,
-                    evidence: self.status().evidence,
+                    evidence: status.evidence,
                 });
             }
             return Ok(CONFLICT);
         }
-        // Any subsequent refusal, even one followed by a lost response,
-        // must already have fenced delayed delivery of the same envelope.
+        // No refusal may escape before the fence has reached disk.
         self.record(attempt, Record::Fenced { accepted: None })?;
         if !self.policy.enabled {
             return Ok(AgentReply::Refused(PendingReason::Disabled));
-        }
-        if spec.validate().is_err()
-            || digest(spec, &resolved.artifact).as_ref() != Ok(&resolved.digest)
-            || (spec.source.mode == SourceMode::None) != resolved.artifact.is_none()
-            || resolved.artifact.as_ref().is_some_and(|a| {
-                !valid_digest(&a.sha256)
-                    || a.git_commit.trim().is_empty()
-                    || (spec.source.mode == SourceMode::Head && a.dirty)
-            })
-        {
-            return Ok(AgentReply::Invalid);
-        }
-        if resolved
-            .artifact
-            .as_ref()
-            .is_some_and(|a| !self.root.join("artifacts").join(&a.sha256).is_dir())
-        {
-            return Ok(AgentReply::Refused(PendingReason::ArtifactMissing));
-        }
-        let all = self.cli().inventory()?;
-        for owned in all.values() {
-            let c = &owned.container;
-            if c.exit.is_some()
-                && let Some(Record::Accepted { stopped, .. }) =
-                    self.journal.attempts.get_mut(&c.name)
-            {
-                *stopped = true;
-            }
         }
         let prefix = format!("tracti-{}-a", attempt.job.0);
         if self.journal.attempts.iter().any(|(key, r)| {
@@ -387,20 +484,33 @@ impl Session<'_> {
         {
             return Ok(CONFLICT);
         }
-        let status = self.status();
-        let held = self.held(&all);
+        if let Some(a) = &resolved.artifact {
+            match self
+                .root
+                .join("artifacts")
+                .join(&a.sha256)
+                .symlink_metadata()
+            {
+                Ok(meta) if meta.is_dir() => {}
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => return Ok(AgentReply::Refused(PendingReason::ArtifactMissing)),
+            }
+        }
         if let Err(reason) = validate_reservation(
             spec,
             &launch.reservation,
             &status.capabilities,
             &status.evidence,
-            &held,
+            &self.held(&all),
         ) {
             return Ok(AgentReply::Refused(reason));
         }
-        let Ok(create) = self.cli().prepare(&launch, &self.policy) else {
-            return Ok(AgentReply::Refused(PendingReason::Policy));
+        let create = match prepared.expect("validated launch") {
+            Ok(create) => create,
+            Err(e) if e.is::<std::io::Error>() => return Err(e),
+            Err(_) => return Ok(AgentReply::Refused(PendingReason::Policy)),
         };
+        fs::create_dir_all(self.root.join("outputs").join(attempt.job.0.to_string()))?;
         self.record(
             attempt,
             Record::Accepted {
@@ -414,7 +524,15 @@ impl Session<'_> {
                 stopping: false,
             },
         )?;
-        let container = self.cli().create_start(create, attempt)?;
+        let container = self
+            .cli()
+            .create_start(create, attempt, self.lock.as_ref().unwrap())?;
+        if container.exit.is_some()
+            && let Some(Record::Accepted { stopped, .. }) = self.journal.attempts.get_mut(&name)
+        {
+            *stopped = true;
+            self.journal.save(&self.root)?;
+        }
         Ok(AgentReply::Launched {
             container,
             evidence: status.evidence,
@@ -439,7 +557,7 @@ impl Session<'_> {
                     return None;
                 };
                 let observed = by_name.get(name.as_str());
-                // An accepted but missing container still holds its full limit.
+                // Missing attempts without a confirmed exit still hold their limit.
                 if observed.map_or(*stopped, |c| c.exit.is_some()) {
                     return None;
                 }
@@ -458,50 +576,74 @@ impl Session<'_> {
         grace: u32,
         fence: bool,
     ) -> Result<AgentReply> {
-        let known = self
-            .journal
-            .attempts
-            .get(&attempt.container_name())
-            .and_then(Record::digest);
+        let _operation = self.job_lock(attempt.job)?;
+        let name = attempt.container_name();
+        let owned = self.find(attempt)?;
+        let known = self.journal.attempts.get(&name).and_then(Record::digest);
         if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
             return Ok(CONFLICT);
         }
-        let owned = self.cli().find(attempt)?;
-        let missing = owned.is_none();
-        let exit = match owned {
-            Some(owned) if owned.container.digest != digest => return Ok(CONFLICT),
-            Some(owned) if owned.container.started_at.is_none() => {
+        let exit = if let Some(owned) = owned {
+            if owned.container.digest != digest {
+                return Ok(CONFLICT);
+            }
+            let Some(Record::Accepted { stopping, .. }) = self.journal.attempts.get_mut(&name)
+            else {
+                return Ok(CONFLICT);
+            };
+            *stopping = true;
+            self.journal.save(&self.root)?;
+            self.unlock();
+            let exit = if owned.container.started_at.is_none() {
                 self.cli().remove(&owned)?;
                 None
-            }
-            Some(owned) => Some(match owned.container.exit {
-                Some(exit) => exit,
-                None => self.cli().stop(&owned, grace)?,
-            }),
-            None if known.is_some() && !fence => return Ok(CONFLICT),
-            None => None,
-        };
-        // Retain the digest after explicit loss resolution. A repeated
-        // Stop still cannot infer an exit if an accepted container vanished.
-        let record = self.journal.attempts.get_mut(&attempt.container_name());
-        if exit.is_some() {
-            if let Some(Record::Accepted { stopped, .. }) = record {
-                *stopped = true;
-                self.journal.save(&self.root)?;
-            }
-        } else if !matches!(
-            record,
-            Some(
-                Record::Collecting { .. } | Record::Collected { .. } | Record::CleanupFailed { .. }
-            )
-        ) {
-            let accepted = if missing {
-                record.and_then(|r| r.digest().map(str::to_owned))
             } else {
-                None
+                Some(match owned.container.exit {
+                    Some(exit) => exit,
+                    None => self.cli().stop(&owned, grace)?,
+                })
             };
-            self.record(attempt, Record::Fenced { accepted })?;
-        }
+            self.relock()?;
+            let Some(Record::Accepted {
+                digest: current,
+                stopped,
+                stopping,
+                ..
+            }) = self.journal.attempts.get_mut(&name)
+            else {
+                anyhow::bail!("stop intent missing")
+            };
+            ensure!(*current == digest && *stopping);
+            if exit.is_some() {
+                *stopped = true;
+                *stopping = false;
+                self.journal.save(&self.root)?;
+            } else {
+                let accepted = owned
+                    .container
+                    .unconfirmed_status
+                    .is_some()
+                    .then(|| digest.clone());
+                self.record(attempt, Record::Fenced { accepted })?;
+            }
+            exit
+        } else {
+            if known.is_some() && !fence {
+                return Ok(CONFLICT);
+            }
+            if !matches!(
+                self.journal.attempts.get(&name),
+                Some(
+                    Record::Collecting { .. }
+                        | Record::Collected { .. }
+                        | Record::CleanupFailed { .. }
+                )
+            ) {
+                let accepted = known.map(str::to_owned);
+                self.record(attempt, Record::Fenced { accepted })?;
+            }
+            None
+        };
         Ok(if fence {
             AgentReply::Fenced {
                 attempt,
@@ -514,8 +656,9 @@ impl Session<'_> {
     }
 
     fn collect(&mut self, attempt: AttemptId, digest: String) -> Result<AgentReply> {
+        let _operation = self.job_lock(attempt.job)?;
         let name = attempt.container_name();
-        let owned = self.cli().find(attempt)?;
+        let owned = self.find(attempt)?;
         match self.journal.attempts.get(&name) {
             Some(
                 Record::Collecting {
@@ -551,11 +694,21 @@ impl Session<'_> {
                 && k.starts_with(&prefix)
                 && matches!(v, Record::Accepted { .. } | Record::Collecting { .. })
         });
+        self.unlock();
         if let Some(item) = owned {
             ensure!(item.collectible());
             self.cli().remove(&item)?;
         }
-        if last && let Err(e) = files::clean(&self.root, attempt.job) {
+        let cleanup = if last {
+            files::clean(&self.root, attempt.job)
+        } else {
+            Ok(())
+        };
+        self.relock()?;
+        ensure!(matches!(self.journal.attempts.get(&name),
+            Some(Record::Collecting { digest: expected, .. } | Record::CleanupFailed { digest: expected, .. })
+                if *expected == digest));
+        if let Err(e) = cleanup {
             let errno = e.raw_os_error();
             self.record(attempt, Record::CleanupFailed { digest, errno })?;
             return Ok(AgentReply::OutputCleanupFailed { attempt, errno });

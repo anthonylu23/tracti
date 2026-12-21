@@ -115,6 +115,21 @@ impl Journal {
         }
     }
 
+    pub fn same_job(&self, other: &Self, job: JobId) -> bool {
+        let prefix = format!("tracti-{}-a", job.0);
+        self.worker_id == other.worker_id
+            && self.controller == other.controller
+            && self
+                .attempts
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .eq(other
+                    .attempts
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix)))
+            && self.writers(job).eq(other.writers(job))
+    }
+
     pub fn writers(&self, job: JobId) -> impl Iterator<Item = &Protection> {
         let prefix = format!("tracti-{}-a", job.0);
         self.attempts

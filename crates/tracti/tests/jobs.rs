@@ -1111,3 +1111,191 @@ fn older_writer_names_still_screen_a_shared_tree() {
         matches!(a.call(read(&two,"result",0,4)), AgentReply::OutputChunk(c) if c.bytes == b"safe")
     );
 }
+
+#[test]
+fn output_io_failure_is_not_a_terminal_policy_decision() {
+    let a = Agent::enrolled();
+    a.write("state/outputs", "no directory");
+    assert_eq!(
+        a.launch(1, ""),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+    assert!(!a.calls().iter().any(|v| v[2] == "create"));
+}
+
+#[test]
+fn observed_natural_exit_releases_capacity_even_if_removed_externally() {
+    let a = Agent::enrolled();
+    a.write("fault", "exit:0");
+    let l = job(1, "");
+    run_job(&a, &l);
+    assert!(
+        matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i) if i.containers[0].exit.is_some())
+    );
+    fs::remove_file(a.path(&format!("{:056x}00000001.container", 1))).unwrap();
+    assert_eq!(a.call(collect(&l)), AgentReply::NotFound);
+    assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
+}
+
+#[test]
+fn unconfirmed_docker_state_does_not_disable_other_jobs() {
+    use AgentCommand::*;
+    for status in ["dead", "removing"] {
+        let a = Agent::enrolled();
+        a.write("jobs.toml", &POLICY.replace("cpus=1", "cpus=2"));
+        let l = job(1, "");
+        run_job(&a, &l);
+        let path = a.path(&format!("{:056x}00000001.container", 1));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value[3]["Status"] = status.into();
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let inv = serde_json::to_value(a.call(Inspect)).unwrap();
+        assert_eq!(
+            inv["inventory"]["containers"][0]["unconfirmed_status"],
+            status
+        );
+        assert!(matches!(a.launch(2, ""), AgentReply::Launched { .. }));
+        if status == "dead" {
+            assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+        } else {
+            assert!(matches!(
+                a.call(Fence {
+                    attempt: l.attempt,
+                    digest: l.resolved.digest,
+                    grace_period: 0
+                }),
+                AgentReply::Fenced { .. }
+            ));
+        }
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn slow_stop_fences_replay_but_does_not_block_other_agents() {
+    use AgentCommand::*;
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    a.write("jobs.toml", &POLICY.replace("cpus=1", "cpus=2"));
+    a.write("fault", "pause-stop");
+    std::thread::scope(|s| {
+        let stop = s.spawn(|| {
+            a.call(Stop {
+                attempt: l.attempt,
+                digest: l.resolved.digest.clone(),
+                grace_period: 3,
+            })
+        });
+        for _ in 0..200 {
+            if a.path("waiting").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(a.path("waiting").exists());
+        let replay = a.launch(1, "");
+        let inventory = a.call(Inspect);
+        let second = a.launch(2, "");
+        let blocked = stop.is_finished();
+        a.write("resume", "");
+        assert!(matches!(stop.join().unwrap(), AgentReply::Stopped { .. }));
+        assert!(!blocked);
+        assert!(matches!(second, AgentReply::Launched { .. }));
+        assert!(matches!(a.call(Inspect), AgentReply::Inventory(i) if i.containers.len() == 2));
+        assert_eq!(
+            replay,
+            AgentReply::Refused(PendingReason::InventoryConflict)
+        );
+        assert!(matches!(inventory,AgentReply::Inventory(i) if i.containers[0].exit.is_none()));
+    });
+}
+
+#[test]
+fn reads_and_probes_neither_hold_nor_inherit_launch_lock() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    a.write("observe-lock", "");
+    a.status();
+    a.call(AgentCommand::Inspect);
+    a.call(AgentCommand::Logs {
+        attempt: l.attempt,
+        offset: 0,
+        limit: 10,
+    });
+    for line in fs::read_to_string(a.path("locks")).unwrap().lines() {
+        assert!(line.ends_with("False /dev/null"), "{line}");
+    }
+}
+
+#[test]
+fn gpu_probe_deadline_gives_no_evidence() {
+    let a = Agent::new(false);
+    let path = a.path("nvidia-smi");
+    fs::remove_file(&path).unwrap();
+    a.write("nvidia-smi", "#!/bin/sh\nexec sleep 4\n");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let start = std::time::Instant::now();
+    assert!(a.status().evidence.devices.is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn interrupted_fence_keeps_its_intent_until_retried() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    a.write("fault", "stop-error");
+    let fence = AgentCommand::Fence {
+        attempt: l.attempt,
+        digest: l.resolved.digest.clone(),
+        grace_period: 1,
+    };
+    assert_eq!(
+        a.call(fence.clone()),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+    assert_eq!(
+        a.launch(1, ""),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert_eq!(
+        a.call(AgentCommand::Launch(Box::new(job(2, "")))),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert!(matches!(
+        a.call(fence),
+        AgentReply::Fenced { exit: Some(_), .. }
+    ));
+    run_job(&a, &job(3, ""));
+}
+
+#[test]
+fn blocked_artifact_digest_leaves_other_uploads_and_inspection_free() {
+    let a = Agent::enrolled();
+    let bytes = archive();
+    let digest = hash(&bytes);
+    fs::create_dir(a.path("state/artifacts")).unwrap();
+    let lock = fs::File::create(a.path(&format!("state/artifacts/{digest}.lock"))).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| a.upload(&bytes));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let agent = &a;
+        scope.spawn(move || {
+            let other = agent.upload(&[0; 1024]);
+            tx.send((other, agent.call(AgentCommand::Inspect))).unwrap();
+        });
+        let independent = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let finished_early = first.is_finished();
+        lock.unlock().unwrap();
+        assert!(!finished_early);
+        let (other, reply) = independent.unwrap();
+        assert_ne!(other, digest);
+        assert!(matches!(reply, AgentReply::Inventory(_)));
+        assert_eq!(first.join().unwrap(), digest);
+    });
+}
