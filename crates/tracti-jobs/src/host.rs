@@ -26,6 +26,9 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
+    // Synthetic worker policies must be rejected by a production binary.
+    #[cfg(feature = "test-deadlines")]
+    pub fixture_docker: bool,
     pub worker: WorkerPolicy,
     orchestrator: HostSettings,
     client: ClientSettings,

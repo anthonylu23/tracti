@@ -74,10 +74,13 @@ impl DockerWorker {
         // CPU-only. Docker info supplies the runtime registration finding.
         worker.devices = |_| vec![];
         worker.log_window = Some(Default::default());
-        // Integration-test builds only. No environment-controlled executable.
+        // Only test builds can parse a synthetic policy. Missing fixtures
+        // must fail closed, never fall back to the system Docker client.
         #[cfg(feature = "test-deadlines")]
-        if worker.root.join("fixture-docker").is_file() {
-            worker.docker = worker.root.join("fixture-docker").into();
+        if Settings::load(&worker.config)?.fixture_docker {
+            let fixture = worker.root.join("fixture-docker");
+            ensure!(fixture.is_file(), "missing synthetic Docker fixture");
+            worker.docker = fixture.into();
         }
         Ok(worker)
     }

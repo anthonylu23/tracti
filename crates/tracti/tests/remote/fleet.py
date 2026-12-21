@@ -1,4 +1,5 @@
 """CLI -> ephemeral loopback HTTP -> scheduler -> fake ssh -> locked agent."""
+import errno
 import http.client
 import http.server
 import json
@@ -13,6 +14,15 @@ import time
 
 exe, scenario, tmp = sys.argv[1:]
 root = Path(tmp)
+# Cargo can replace the unversioned CLI path while the server is running.
+# Every SSH child must use the very same build as the first handshake.
+try:
+    os.link(exe, root / 'tracti')
+except OSError as e:
+    if e.errno != errno.EXDEV:
+        raise
+    shutil.copy(exe, root / 'tracti')
+exe = str(root / 'tracti')
 here = Path(__file__).resolve().parent
 real = scenario == 'real'
 controller = 'tracti-test-3a-' + root.name
@@ -27,12 +37,19 @@ ssh.chmod(0o700)
 for host in [server, client, one, two]:
     (host / 'state').mkdir(mode=0o700, parents=True)
     if host in (one, two):
-        (host / 'jobs.toml').write_text("""[worker]
+        # A regular build denies this unknown setting even if invoked in
+        # error. Never rely on the presence of a file to opt out of Docker.
+        policy = '' if real else 'fixture_docker=true\n'
+        (host / 'jobs.toml').write_text(policy + """[worker]
 enabled=true
 pool={cpus=1,memory=134217728}
 allowed_images=['busybox']
 """)
         if not real:
+            missing = subprocess.run([exe, 'jobs', 'agent', '--forced',
+                                      '--state', host / 'state', '--config', host / 'jobs.toml'],
+                                     input=b'', capture_output=True)
+            assert missing.returncode and b'missing synthetic Docker fixture' in missing.stderr
             fake = host / 'state/fixture-docker'
             source = (here / '../../../tracti-jobs/tests/common/docker.py').read_text()
             fake.write_text(source.replace("op, args = args[2]", """if args[2] == 'create':
