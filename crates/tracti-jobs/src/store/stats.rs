@@ -38,18 +38,18 @@ struct Execution {
 
 impl Execution {
     fn runtime(&self, w: &Window) -> u64 {
-        match self.state {
-            AttemptState::Running | AttemptState::CancelRequested => {
-                self.started.map_or(0, |start| w.duration(start, w.end))
+        // Evidence may arrive before the owner of a cancellation or
+        // resolution can change state. Never extend a confirmed interval.
+        match (self.started, self.finished) {
+            (Some(start), Some(end)) => w.duration(start, end),
+            (Some(start), None)
+                if matches!(
+                    self.state,
+                    AttemptState::Running | AttemptState::CancelRequested
+                ) =>
+            {
+                w.duration(start, w.end)
             }
-            AttemptState::Succeeded
-            | AttemptState::Failed
-            | AttemptState::Cancelled
-            | AttemptState::ManuallyLost
-            | AttemptState::ForcedLost => self
-                .started
-                .zip(self.finished)
-                .map_or(0, |(start, end)| w.duration(start, end)),
             _ => 0,
         }
     }

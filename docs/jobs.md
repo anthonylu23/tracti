@@ -255,7 +255,9 @@ can replace an uncertain result with a confirmed one. If a worker later
 confirms both times for a lost attempt, the report includes its runtime.
 The job stays lost and keeps its original finish order.
 
-Stats use the same fixed start and end as the queue display.
+Stats use the same fixed start and end as the queue display. During
+cancellation or loss resolution, a worker can confirm those times
+before the scheduler can release the reservation.
 Each time can be off by the delay of the reply carrying it, or by the
 full interval between its lower bound and receipt if the worker clock
 steps before the reply or an older worker omits its clock sample.

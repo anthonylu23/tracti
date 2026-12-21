@@ -640,8 +640,7 @@ launch envelope and commit reservations **before sending any launch**.
 
 Each prepared launch has a durable `unsent` row in that transaction.
 Consume the row when rechecking the dispatch immediately before delivery.
-Skip attempts already finished or removed by another caller, including
-when recording a reply. On shutdown or error, release the untouched
+Skip delivery for attempts already finished or removed by another caller. On shutdown or error, release the untouched
 reservations as `not_sent`. If cleanup cannot commit, the next tick
 recovers those rows before reconciliation. If saving a proven pre-write
 failure fails, restore its row in a separate transaction before retrying
@@ -689,9 +688,8 @@ A launch reply can change job state only while its dispatch is current.
   first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
   A matching stop acknowledgement saves the confirmed start and exit
-  together, completes cancellation and releases capacity. This recovers
-  a start even when cancellation caused the queue to discard a launch
-  reply. A delayed launch cannot undo the worker's stop fence.
+  if still missing, completes cancellation and releases capacity.
+  Launch and Inspect can supply either time during cancellation. A delayed launch cannot undo the worker's stop fence.
   An unconfirmed stop leaves the job cancel requested
   and its attempt uncertain. An accepted container that vanished without
   exit evidence remains unresolved. Active reservations prevent removal.
@@ -777,11 +775,22 @@ outcomes. It omits job names, commands, environment, logs, device IDs,
 submission keys and worker credentials. Output collection and removal
 leave this history intact.
 
-On a state change, fence acknowledgement or changed raw start while
-running, the same transaction appends the worker's raw readings, sample
-and queue receipt to `worker_times` under the event sequence. This
-evidence survives removal. Contradictory readings never replace a
-confirmed endpoint.
+The scheduler records matching Inspect evidence on receipt, before a
+second inspection, another node or a fence can supersede it. Planning
+remains read-only. Validate enrollment, worker, unique attempt, container
+name, reservation, digest and confirmation status. A pending cancel,
+resolution, removal or terminal outcome still permits recording evidence
+for the retained attempt. This never releases a reservation or transfers
+control of the state transition. Concurrent exchanges on one handle
+serialize receipt and evidence storage after worker I/O.
+
+`worker_times` retains raw readings, worker sample and queue receipt by
+event sequence, including contradictions. Skip unchanged inventory
+readings. A timing-only event uses the internal reason `"timing"` and
+fires the accounting trigger without changing job state. Exclude it from
+public transition history, stop acknowledgements and expiry decisions.
+Evidence survives removal. A confirmed interval contributes its duration
+even if the state transition is still pending.
 
 Launch, Inspect, Wait, Stop and Fence replies carry an optional
 `AgentResponse.worker_now` sampled after the operation. Capture receipt

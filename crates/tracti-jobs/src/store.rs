@@ -13,6 +13,10 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
 mod stats;
 
+// Internal accounting events use the same sequence and trigger, but
+// never stand in for a state change, stop acknowledgement or retention date.
+const TIMING: &str = r#""timing""#;
+
 // Drafts used user_version 1..=11 without an application id.
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TJOB");
 const MIGRATIONS: &[&str] = &[include_str!("store/initial.sql")];
@@ -172,13 +176,14 @@ impl Db<'_> {
             // acknowledgement clears the flag and appends another event.
             "SELECT e.job,e.attempt FROM events e JOIN attempts a
              ON (a.job,a.number)=(e.job,e.attempt)
-             WHERE e.seq>? AND e.state IN (?,?,?) AND a.fence_pending=0",
+             WHERE e.seq>? AND e.state IN (?,?,?) AND a.fence_pending=0 AND e.reason<>?",
         )?;
         let mut rows = stmt.query(params![
             sequence,
             json(&JobState::Cancelled)?,
             json(&JobState::ManuallyLost)?,
-            json(&JobState::ForcedLost)?
+            json(&JobState::ForcedLost)?,
+            TIMING
         ])?;
         let mut stopped = BTreeSet::new();
         while let Some(row) = rows.next()? {
@@ -449,9 +454,9 @@ impl Db<'_> {
     pub fn detail(&self, id: JobId) -> Result<JobDetail> {
         let record = self.get(id)?;
         let mut stmt = self.0.prepare(
-            "SELECT at,state,attempt,reason,loss_evidence FROM events WHERE job=? ORDER BY seq",
+            "SELECT at,state,attempt,reason,loss_evidence FROM events WHERE job=? AND reason<>? ORDER BY seq",
         )?;
-        let mut rows = stmt.query([i64::try_from(id.0)?])?;
+        let mut rows = stmt.query(params![i64::try_from(id.0)?, TIMING])?;
         let mut events = Vec::new();
         while let Some(r) = rows.next()? {
             events.push(JobEvent {
@@ -546,7 +551,7 @@ impl Db<'_> {
             "SELECT id FROM jobs WHERE removed=0 AND collection<>?
              AND state IN (?,?,?,?,?) AND
              NOT EXISTS (SELECT 1 FROM attempts WHERE job=jobs.id AND fence_pending=1)
-             AND (remove_requested=1 OR collection<>? OR (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?)",
+             AND (remove_requested=1 OR collection<>? OR (SELECT at FROM events WHERE job=jobs.id AND reason<>? ORDER BY seq DESC LIMIT 1)<=?)",
         )?;
         let rows = stmt.query_map(
             params![
@@ -557,6 +562,7 @@ impl Db<'_> {
                 json(&JobState::ManuallyLost)?,
                 json(&JobState::ForcedLost)?,
                 json(&Collection::Retained)?,
+                TIMING,
                 cutoff
             ],
             |r| r.get::<_, i64>(0),
@@ -582,19 +588,34 @@ impl Db<'_> {
         Ok(())
     }
 
-    /// Compare raw readings only. Network jitter changes the offset even
-    /// when the container reports the same start on every inspection.
-    pub fn last_worker_start(&self, id: AttemptId) -> Result<Option<i64>> {
-        Ok(self
+    // Keep changed raw readings, without an event per identical inventory.
+    // A changed clock sample alone cannot revise an endpoint.
+    pub fn record_timing(&self, record: &mut Record, observation: Observation) -> Result<()> {
+        let Some(a) = record.attempts.last() else {
+            return Ok(());
+        };
+        let start = observation.started_at.map(|t| t.timestamp_millis());
+        let end = observation
+            .exit
+            .as_ref()
+            .map(|e| e.finished_at.timestamp_millis());
+        if start.is_none() && end.is_none() {
+            return Ok(());
+        }
+        let previous: Option<(Option<i64>, Option<i64>)> = self
             .0
             .query_row(
-                "SELECT w.worker_started FROM job_accounting h JOIN worker_times w USING(seq)
-             WHERE h.job=? AND h.number=? AND w.worker_started IS NOT NULL
+                "SELECT w.worker_started,w.worker_finished FROM job_accounting h
+             JOIN worker_times w USING(seq) WHERE h.job=? AND h.number=?
              ORDER BY h.seq DESC LIMIT 1",
-                params![i64::try_from(id.job.0)?, id.number],
-                |r| r.get(0),
+                params![i64::try_from(a.id.job.0)?, a.id.number],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        if previous != Some((start, end)) {
+            self.write_observation(record, None, observation)?;
+        }
+        Ok(())
     }
 
     /// The public attempt and accounting event use queue time. Preserve the
@@ -603,6 +624,15 @@ impl Db<'_> {
         &self,
         record: &mut Record,
         now: DateTime<Utc>,
+        observation: Observation,
+    ) -> Result<()> {
+        self.write_observation(record, Some(now), observation)
+    }
+
+    fn write_observation(
+        &self,
+        record: &mut Record,
+        transition: Option<DateTime<Utc>>,
         observation: Observation,
     ) -> Result<()> {
         let Observation {
@@ -629,7 +659,35 @@ impl Db<'_> {
                 receipt.normalize(exit.finished_at, a.started_at.unwrap_or(a.dispatched_at))?;
             a.exit = Some(exit);
         }
-        self.save(record, now, None)?;
+        if let Some(now) = transition {
+            self.save(record, now, None)?;
+        } else {
+            let job = i64::try_from(a.id.job.0)?;
+            let status = a.exit.as_ref();
+            self.0.execute(
+                "UPDATE attempts SET started=?,finished=?,code=?,oom=?,oom_evidence=?
+                 WHERE job=? AND number=?",
+                params![
+                    a.started_at.map(|t| t.timestamp_millis()),
+                    status.map(|e| e.finished_at.timestamp_millis()),
+                    status.map(|e| e.code),
+                    status.map(|e| e.oom),
+                    json(&status.map(|e| e.oom_evidence).unwrap_or_default())?,
+                    job,
+                    a.id.number
+                ],
+            )?;
+            self.0.execute(
+                "INSERT INTO events(job,at,state,attempt,reason) VALUES(?,?,?,?,?)",
+                params![
+                    job,
+                    receipt.received.timestamp_millis(),
+                    json(&record.job.state)?,
+                    a.id.number,
+                    TIMING
+                ],
+            )?;
+        }
         self.0.execute(
             "INSERT INTO worker_times(seq,worker_started,worker_finished,worker_now,received)
              VALUES(last_insert_rowid(),?,?,?,?)",

@@ -193,10 +193,12 @@ fn cancel_during_dispatch_recovers_both_times_after_lost_stop() {
     held(&q, 0, false);
     let a = &q.get(id).unwrap().attempts[0];
     assert_eq!(a.state, AttemptState::Cancelled);
-    assert_eq!(a.started_at, Some(at(100)));
+    // The delayed Launch was sampled at 100 and received at 200.
+    // The replayed Stop cannot move that first normalized start back.
+    assert_eq!(a.started_at, Some(at(200)));
     assert_eq!(a.exit.as_ref().unwrap().finished_at, at(200));
     let totals = &stats(&q).nodes["node"];
-    assert_eq!((totals.core_ms, totals.memory_byte_ms), (100, 100 << 32));
+    assert_eq!((totals.core_ms, totals.memory_byte_ms), (0, 0));
     assert_eq!(gate.w.starts(), 1);
 }
 
@@ -655,7 +657,7 @@ fn lost_rearmed_fence_and_contradictory_ack_cannot_extend_exit() {
     held(&q, 0, false);
     check_interval(&dir, &q, id, 100, Some(200), 100);
     let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    let evidence: [i64;4] = db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times ORDER BY seq DESC LIMIT 1",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
+    let evidence: [i64;4] = db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times WHERE worker_finished IS NOT NULL ORDER BY seq DESC LIMIT 1",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
     assert_eq!(
         evidence,
         [400, 600, 600, 600].map(|n| at(n).timestamp_millis())
@@ -773,4 +775,179 @@ fn confirmed_exit_without_a_start_is_visible_but_charges_nothing() {
         );
         assert_eq!(stats(&q).nodes["node"].core_ms, 0);
     }
+}
+
+// An acknowledgement already in flight wins over the later Stop or Fence
+// for timing, even if the queue owner changed before it came back.
+struct PausedTiming {
+    worker: Arc<FakeWorker>,
+    inspect: bool,
+    exit_only: bool,
+    ready: Barrier,
+    resume: Barrier,
+    paused: std::sync::atomic::AtomicBool,
+}
+
+impl Worker for PausedTiming {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let mut reply = self.worker.call(request)?;
+        let pause = match &mut reply.reply {
+            AgentReply::Launched { .. } => !self.inspect,
+            AgentReply::Inventory(inv) => self.inspect && !inv.containers.is_empty(),
+            AgentReply::Stopped { started_at, .. } | AgentReply::Fenced { started_at, .. } => {
+                if self.exit_only {
+                    *started_at = None;
+                }
+                false
+            }
+            _ => false,
+        };
+        if pause && !self.paused.swap(true, SeqCst) {
+            self.ready.wait();
+            self.resume.wait();
+        }
+        Ok(reply)
+    }
+}
+
+fn timing_race(inspect: bool, exit_only: bool, resolution: bool) {
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let gate = Arc::new(PausedTiming {
+        worker: remote.worker(),
+        inspect,
+        exit_only,
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+        paused: false.into(),
+    });
+    let q = local.open(&dir, gate.clone()).serving();
+    let id = q.submit(&request("timing")).unwrap().id;
+    local.set(100);
+    remote.set(1100);
+    if inspect {
+        gate.worker.next_launch(LaunchFault::LoseAfter);
+        q.tick().unwrap();
+        remote.set(1120);
+        gate.worker.finish(attempt(id), 0);
+        remote.set(1140);
+    }
+    std::thread::scope(|s| {
+        let ticking = s.spawn(|| q.tick());
+        gate.ready.wait();
+        local.set(120);
+        let intent = if resolution {
+            q.resolve_lost(attempt(id))
+        } else {
+            q.cancel(id)
+        };
+        // Launch sample 1100, receipt 150. Inspect sample 1140, receipt
+        // 190. Both convert the raw 1100 to 150.
+        local.set(if inspect { 190 } else { 150 });
+        gate.resume.wait();
+        intent.unwrap();
+        ticking.join().unwrap().unwrap();
+    });
+    let detail = q.get(id).unwrap();
+    assert_eq!(
+        detail.job.state,
+        if resolution {
+            JobState::Uncertain
+        } else {
+            JobState::CancelRequested
+        }
+    );
+    assert_eq!(
+        detail.resolution_requested,
+        resolution.then_some(attempt(id))
+    );
+    held(&q, 1, false);
+    check_interval(
+        &dir,
+        &q,
+        id,
+        150,
+        inspect.then_some(170),
+        if inspect { 20 } else { 0 },
+    );
+    // Stop or Fence uses a different offset. Re-normalizing the start
+    // here would give 250, and the old Inspect exit would become 270.
+    local.set(300);
+    remote.set(1150);
+    q.tick().unwrap();
+    held(&q, 0, false);
+    assert_eq!(
+        q.get(id).unwrap().job.state,
+        if resolution {
+            JobState::ManuallyLost
+        } else {
+            JobState::Cancelled
+        }
+    );
+    let (end, charge) = if inspect { (170, 20) } else { (300, 150) };
+    check_interval(&dir, &q, id, 150, Some(end), charge);
+    drop(q);
+    check_interval(
+        &dir,
+        &local.open(&dir, gate.worker.clone()),
+        id,
+        150,
+        Some(end),
+        charge,
+    );
+}
+
+#[test]
+fn launch_receipt_precedes_stop_under_cancellation() {
+    for exit_only in [false, true] {
+        timing_race(false, exit_only, false);
+    }
+}
+
+#[test]
+fn inspect_receipt_precedes_stop_under_cancellation() {
+    for exit_only in [false, true] {
+        timing_race(true, exit_only, false);
+    }
+}
+
+#[test]
+fn inspect_receipt_precedes_fence_during_resolution() {
+    timing_race(true, true, true);
+}
+
+#[test]
+fn terminal_inventory_retains_contradictions_through_removal_intent() {
+    struct Changed(Arc<FakeWorker>);
+    impl Worker for Changed {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut reply = self.0.call(request)?;
+            if let AgentReply::Inventory(i) = &mut reply.reply {
+                for c in &mut i.containers {
+                    c.started_at = Some(at(25));
+                    c.exit.as_mut().unwrap().finished_at = at(30);
+                }
+            }
+            Ok(reply)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let w = time.worker();
+    let q = time.open(&dir, Arc::new(Changed(w.clone()))).serving();
+    let id = q.submit(&request("terminal")).unwrap().id;
+    time.set(10);
+    w.next_launch(LaunchFault::FastExit(0));
+    q.tick().unwrap();
+    time.set(50);
+    q.remove(id).unwrap();
+    q.tick().unwrap();
+    check_interval(&dir, &q, id, 10, Some(10), 0);
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Succeeded);
+    held(&q, 0, false);
+    q.tick().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let raw:[i64;4]=db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times ORDER BY seq DESC LIMIT 1",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
+    assert_eq!(raw, [25, 30, 50, 50].map(|ms| at(ms).timestamp_millis()));
 }

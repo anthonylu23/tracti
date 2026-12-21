@@ -145,7 +145,7 @@ impl Orchestrator {
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn tick_inventory(&self, _: i64) -> ApiResult<Fleet> {
-        self.inspect()
+        self.inspect(true)
     }
 
     pub(super) fn active_deliveries(&self) -> ApiResult<(bool, BTreeSet<AttemptId>)> {
@@ -214,7 +214,7 @@ impl Orchestrator {
     fn sample_node(&self, node: &JobNode) -> ApiResult<Sample> {
         self.retry_stops(Some(node))?;
         self.expire(Some(node), true)?;
-        let mut fleet = Fleet::from([(node.name.clone(), self.inspect_node(node)?)]);
+        let mut fleet = Fleet::from([(node.name.clone(), self.inspect_node(node, true)?)]);
         self.recover_forced(&mut fleet)?;
         self.stage_queued(&mut fleet)?;
         fleet
