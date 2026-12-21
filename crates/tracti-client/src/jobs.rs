@@ -1,7 +1,6 @@
 //! A jobs client never falls back to another queue or follows a redirect.
 mod wire;
 use super::{CONNECT_TIMEOUT, JobToken, encode_segment, normalize_base};
-use finl_unicode::categories::CharacterCategories;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -199,15 +198,7 @@ impl JobsClient {
             let mut error: ApiError = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             self.check_payload(error.message.as_bytes())
                 .map_err(unknown)?;
-            let mut safe = String::new();
-            for c in error.message.chars() {
-                if c.is_control() || c.is_format() {
-                    safe.extend(c.escape_default());
-                } else {
-                    safe.push(c);
-                }
-            }
-            error.message = safe;
+            error.message = crate::jobs_config::clean(&error.message);
             return Err(error);
         }
         serde_json::from_slice(&bytes).map_err(|e| {
@@ -416,4 +407,39 @@ mod tests {
         assert!(checked_ip("unverified.example", false, None).is_err());
         assert!(checked_ip("::1", false, None).unwrap().is_loopback());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn client_settings_distinguish_missing_credentials_and_refuse_unsafe_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let url = "http://127.0.0.1:7878";
+    std::fs::write(&config,format!("[client]\norchestrator='{url}'\nallow_unverified=['http://other:1234']\n[worker]\nenabled=false\n")).unwrap();
+    let settings = crate::jobs_config::load(&config).unwrap();
+    assert_eq!(settings.orchestrator.as_deref(), Some(url));
+    assert_eq!(settings.endpoint(None), Some(url));
+    assert_eq!(
+        settings.endpoint(Some("http://explicit")),
+        Some("http://explicit")
+    );
+    assert_eq!(settings.allow_unverified, ["http://other:1234"]);
+    assert!(
+        matches!(crate::jobs_config::open_remote(&config,url,&settings),Err(e) if e.kind==ApiErrorKind::NotFound)
+    );
+    let token = "a".repeat(64);
+    crate::jobs_config::save_remote(&config, url, token.as_bytes()).unwrap();
+    assert!(crate::jobs_config::save_remote(&config, url, b"short".as_slice()).is_err());
+    assert!(crate::jobs_config::open_remote(&config, url, &settings).is_ok());
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        JobsClient::token_path(url, &config).unwrap(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        matches!(crate::jobs_config::open_remote(&config,url,&settings),Err(e) if e.kind==ApiErrorKind::Forbidden)
+    );
+    std::fs::write(&config, "[client]\nunknown=true").unwrap();
+    assert!(crate::jobs_config::load(&config).is_err());
 }

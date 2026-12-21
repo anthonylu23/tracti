@@ -3,6 +3,7 @@ mod agent;
 mod payload;
 mod spec;
 mod stats;
+pub mod text;
 pub use stats::*;
 
 pub use agent::*;
@@ -12,6 +13,20 @@ use crate::api::ApiResult;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// The [client] table of jobs.toml, shared by hosts and remote-only clients.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobClientSettings {
+    pub orchestrator: Option<String>,
+    pub allow_unverified: Vec<String>,
+}
+
+impl JobClientSettings {
+    pub fn endpoint<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
+        selected.or(self.orchestrator.as_deref())
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,

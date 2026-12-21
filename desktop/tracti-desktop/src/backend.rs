@@ -144,17 +144,18 @@ pub fn refuses(first: Option<&std::ffi::OsStr>) -> bool {
     first == Some(std::ffi::OsStr::new("jobs"))
 }
 
-/// `$TRACTI_JOBS_CONFIG`, else `jobs.toml` beside the default config: the
-/// file the CLI's job credentials are keyed beside.
-// Copied from the CLI (`crates/tracti/src/jobs.rs`, `paths`): to move
-// into a shared library both use.
-pub fn jobs_config() -> Option<PathBuf> {
-    std::env::var_os("TRACTI_JOBS_CONFIG")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            tracti_engine::config::default_config_path().map(|p| p.with_file_name("jobs.toml"))
-        })
+/// Resolve the default only for interactive runs without an explicit URL.
+/// Headless sample scenes and usage endpoints are independent of jobs.toml.
+fn jobs_path() -> Result<PathBuf, tracti_view::jobs::Problem> {
+    tracti_client::jobs_config::config_path().ok_or_else(|| {
+        tracti_view::jobs::Problem::Failed("cannot determine the jobs settings directory".into())
+    })
+}
+
+pub fn default_jobs_url() -> Result<Option<String>, tracti_view::jobs::Problem> {
+    let settings = tracti_client::jobs_config::load(&jobs_path()?)
+        .map_err(|e| tracti_view::jobs::Problem::failed(&e))?;
+    Ok(settings.orchestrator.filter(|url| !url.trim().is_empty()))
 }
 
 /// How the Jobs view reaches its orchestrator: always over HTTP through
@@ -176,10 +177,7 @@ pub fn jobs_opener(url: Option<String>) -> tracti_view::jobs::Opener {
 fn open_jobs(
     url: &str,
 ) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_view::jobs::Problem> {
-    use tracti_view::jobs::Problem;
-    let config = jobs_config()
-        .ok_or_else(|| Problem::Failed("cannot determine the jobs settings directory".into()))?;
-    open_jobs_at(url, &config)
+    open_jobs_at(url, &jobs_path()?)
 }
 
 /// The client for `url`, with credentials keyed beside `config`.
@@ -188,21 +186,16 @@ fn open_jobs_at(
     url: &str,
     config: &std::path::Path,
 ) -> Result<Box<dyn tracti_model::jobs::JobsApi>, tracti_view::jobs::Problem> {
-    use tracti_client::JobsClient;
+    use tracti_client::jobs_config;
     use tracti_view::jobs::{Problem, clean};
-    let token = JobsClient::token_path(url, config).map_err(|e| Problem::failed(&e))?;
-    if let Err(e) = std::fs::symlink_metadata(&token)
-        && e.kind() == std::io::ErrorKind::NotFound
-    {
-        return Err(Problem::NoCredential { url: clean(url) });
-    }
-    let client = JobsClient::configured(
-        url,
-        config,
-        &[],
-        tracti_engine::tailnet::tailscale_bin().as_deref(),
-    )
-    .map_err(|e| Problem::failed(&e))?;
+    let settings = jobs_config::load(config).map_err(|e| Problem::failed(&e))?;
+    let client = jobs_config::open_remote(config, url, &settings).map_err(|e| {
+        if e.kind == tracti_model::ApiErrorKind::NotFound {
+            Problem::NoCredential { url: clean(url) }
+        } else {
+            Problem::failed(&e)
+        }
+    })?;
     Ok(Box::new(client))
 }
 

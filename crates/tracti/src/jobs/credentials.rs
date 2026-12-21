@@ -106,37 +106,14 @@ pub(super) fn authorize(key: &str, config: Option<&Path>, state: Option<&Path>) 
 }
 
 pub(super) fn save_remote(url: &str, config: &Path) -> Result<()> {
-    use std::{io::IsTerminal, os::unix::fs::DirBuilderExt};
-    let dest = tracti_client::JobsClient::token_path(url, config)?;
+    use std::io::IsTerminal;
     ensure!(
         !std::io::stdin().is_terminal(),
         "redirect the token into stdin from a private source"
     );
-    let token = JobToken::from_reader(std::io::stdin().lock())?;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let tmp = parent.join(format!(".jobs-token-{}", super::submit::nonce()?));
-    let file = File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let save = || -> Result<()> {
-        writeln!(&file, "{}", token.expose())?;
-        file.sync_all()?;
-        fs::rename(&tmp, &dest)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    };
-    let result = save();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    Ok(tracti_client::jobs_config::save_remote(
+        config,
+        url,
+        std::io::stdin().lock(),
+    )?)
 }

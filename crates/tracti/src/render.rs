@@ -906,6 +906,8 @@ pub fn schemas() -> serde_json::Value {
         JobListQuery,
         JobStatsQuery,
         JobStats,
+        JobTotals,
+        JobClientSettings,
         JobSummary,
         NodeCapacity,
         NodeGpu,

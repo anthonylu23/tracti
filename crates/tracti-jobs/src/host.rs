@@ -31,14 +31,7 @@ pub(crate) struct Settings {
     pub fixture_docker: bool,
     pub worker: WorkerPolicy,
     orchestrator: HostSettings,
-    client: ClientSettings,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct ClientSettings {
-    allow_unverified: Vec<String>,
-    orchestrator: Option<String>,
+    client: JobClientSettings,
 }
 
 impl Settings {
@@ -117,7 +110,7 @@ pub fn validate_local(spec: &JobSpec) -> ApiResult<()> {
 pub struct LocalJobs {
     root: PathBuf,
     settings: HostSettings,
-    client: ClientSettings,
+    client: JobClientSettings,
 }
 
 impl LocalJobs {
@@ -136,6 +129,10 @@ impl LocalJobs {
             settings,
             client,
         })
+    }
+
+    pub fn client_settings(&self) -> &JobClientSettings {
+        &self.client
     }
 
     pub fn allow_unverified(&self) -> &[String] {

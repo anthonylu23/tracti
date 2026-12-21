@@ -11,6 +11,7 @@ use std::{
     path::PathBuf,
 };
 use submit::Input;
+use tracti_client::jobs_config::{self, clean};
 use tracti_jobs::LocalJobs;
 use tracti_jobs::{DockerWorker, TransportError, Worker};
 use tracti_model::jobs::*;
@@ -167,21 +168,10 @@ fn parse_attempt(text: &str) -> Result<AttemptId, String> {
     })
 }
 
-fn path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|p| !p.is_empty())
-        .map(Into::into)
-}
-
 fn paths() -> Result<(PathBuf, PathBuf)> {
-    let config = path("TRACTI_JOBS_CONFIG")
-        .or_else(|| {
-            tracti_engine::config::default_config_path().map(|p| p.with_file_name("jobs.toml"))
-        })
-        .context("cannot determine worker settings directory")?;
-    let root = path("TRACTI_JOBS_STATE")
-        .or_else(|| tracti_engine::config::default_db_path().map(|p| p.with_file_name("worker")))
-        .context("cannot determine worker data directory")?;
+    let config =
+        jobs_config::config_path().context("cannot determine worker settings directory")?;
+    let root = jobs_config::state_path().context("cannot determine worker data directory")?;
     Ok((root, config))
 }
 
@@ -315,14 +305,9 @@ pub fn run(
     if !matches!(action, Action::Agent { .. } | Action::Worker { .. }) {
         let local = LocalJobs::load(root, &config)?;
         if !matches!(action, Action::Run { .. })
-            && let Some(url) = remote.or(local.remote())
+            && let Some(url) = local.client_settings().endpoint(remote)
         {
-            let api = tracti_client::JobsClient::configured(
-                url,
-                &config,
-                local.allow_unverified(),
-                tracti_engine::tailnet::tailscale_bin().as_deref(),
-            )?;
+            let api = jobs_config::open_remote(&config, url, local.client_settings())?;
             if !json {
                 eprintln!("tracti jobs: orchestrator {}", api.base_url());
             }
@@ -347,11 +332,7 @@ pub fn run(
             println!("Worker   {}", caps.worker_id);
             println!(
                 "Controller  {}",
-                status
-                    .controller_id
-                    .as_deref()
-                    .unwrap_or("(none)")
-                    .escape_default()
+                clean(status.controller_id.as_deref().unwrap_or("(none)"))
             );
             println!(
                 "Pool  {} CPUs, {}, {} reserved",
@@ -363,7 +344,7 @@ pub fn run(
                 "Volumes  {}",
                 caps.volumes
                     .keys()
-                    .map(|s| s.escape_default().to_string())
+                    .map(|s| clean(s))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -376,7 +357,7 @@ pub fn run(
             for d in status.evidence.devices {
                 println!(
                     "{}  VRAM free/total {} / {}  outside CUDA {}",
-                    d.uuid.escape_default(),
+                    clean(&d.uuid),
                     optional_size(d.free_vram),
                     optional_size(d.total_vram),
                     yes(d.outside_cuda)
@@ -495,15 +476,10 @@ fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
         let spec = &j.resolved.spec;
         table.add_row([
             j.id.0.to_string(),
-            spec.name.escape_default().to_string(),
+            clean(&spec.name),
             format!("{:?}", j.state),
-            spec.project
-                .as_deref()
-                .unwrap_or(&j.context.project)
-                .escape_default()
-                .to_string(),
-            a.map(|a| a.node.escape_default().to_string())
-                .unwrap_or_default(),
+            clean(spec.project.as_deref().unwrap_or(&j.context.project)),
+            a.map(|a| clean(&a.node)).unwrap_or_default(),
             a.and_then(|a| a.exit.as_ref())
                 .map(|e| e.code.to_string())
                 .unwrap_or_default(),
@@ -521,15 +497,15 @@ fn summary(resolved: &ResolvedJob) {
     let spec = &resolved.spec;
     println!(
         "Job         {}   {:?} priority",
-        spec.name.escape_default(),
+        clean(&spec.name),
         spec.priority
     );
-    println!("Image       {}", spec.image.escape_default());
+    println!("Image       {}", clean(&spec.image));
     println!(
         "Command     {}",
         spec.command
             .iter()
-            .map(|s| s.escape_default().to_string())
+            .map(|s| clean(s))
             .collect::<Vec<_>>()
             .join(" ")
     );
@@ -539,18 +515,18 @@ fn summary(resolved: &ResolvedJob) {
         size(spec.resources.memory),
         size(spec.resources.shm_bytes())
     );
-    println!("Outputs     {}", spec.outputs.escape_default());
+    println!("Outputs     {}", clean(&spec.outputs));
     if let Some(a) = &resolved.artifact {
         println!(
             "Commit      {}   dirty {}",
-            a.git_commit.escape_default(),
+            clean(&a.git_commit),
             yes(Some(a.dirty))
         );
-        println!("Snapshot    {}", a.sha256.escape_default());
+        println!("Snapshot    {}", clean(&a.sha256));
     } else {
         println!("Source      image only");
     }
-    println!("Job digest  {}", resolved.digest.escape_default());
+    println!("Job digest  {}", clean(&resolved.digest));
 }
 fn show(detail: &JobDetail) {
     rows(std::iter::once((&detail.job, detail.attempts.last())));
@@ -576,7 +552,7 @@ fn show(detail: &JobDetail) {
             "Attempt {}.{}  {}  {:?}",
             a.id.job.0,
             a.id.number,
-            a.node.escape_default(),
+            clean(&a.node),
             a.state
         );
         println!("  Dispatched  {}", time(a.dispatched_at));
@@ -632,8 +608,8 @@ fn nodes(items: &[JobNode]) {
     for n in items {
         let p = n.probe.as_ref();
         table.add_row([
-            n.name.escape_default().to_string(),
-            n.worker_id.escape_default().to_string(),
+            clean(&n.name),
+            clean(&n.worker_id),
             format!(
                 "{}/{}",
                 n.reserved
@@ -741,10 +717,10 @@ fn client(
             print(json, &plan, |p| {
                 summary(&p.resolved);
                 for n in &p.candidates {
-                    println!("{}  eligible", n.escape_default());
+                    println!("{}  eligible", clean(n));
                 }
                 for (n, r) in &p.excluded {
-                    println!("{}  excluded, {}", n.escape_default(), reason(*r));
+                    println!("{}  excluded, {}", clean(n), reason(*r));
                 }
                 if let Some(r) = p.pending {
                     println!("Pending  {}", reason(r));
@@ -780,7 +756,7 @@ fn client(
                     for (name, t) in groups {
                         println!(
                             "{}    {:.4}    {:.4}    {:.4}    {:.3}    {:?}    {:?}",
-                            name.escape_default(),
+                            clean(name),
                             t.core_hours,
                             t.memory_gib_hours,
                             t.gpu_hours,
@@ -856,9 +832,7 @@ fn client(
             }
             Some(NodeAction::Remove { name }) => {
                 api.remove_node(name)?;
-                print(json, &(), |_| {
-                    println!("Removed node {}", name.escape_default())
-                })?;
+                print(json, &(), |_| println!("Removed node {}", clean(name)))?;
             }
         },
         Action::ResolveLost {

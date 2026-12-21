@@ -352,12 +352,12 @@ def lifecycle():
             assert [offset for _, offset in chunks[:3]] == ['0', '65536', '65536'], chunks
             assert chunks[0][0] == chunks[1][0] != chunks[2][0]
             assert len(set(pid for pid, _ in chunks)) == 2
-        unsafe = b'ok\t\n\x1b[2J\x07\x80\r' + (formats + 'é').encode()
+        unsafe = b'ok\t\n\x1b[2J\x07\x80\r' + (formats + '\u2028\u2029é').encode()
         (state / (cid + '.log')).write_bytes(unsafe)
         assert call('logs','1').stdout == unsafe
         assert terminal_logs(True) == unsafe
         safe = terminal_logs(False)
-        assert all(c.encode() not in safe for c in formats)
+        assert all(c.encode() not in safe for c in formats + '\u2028\u2029')
         assert safe.startswith(b'ok\t\n') and safe.endswith('é'.encode())
         assert not any(x in safe for x in [b'\x1b', b'\x07', b'\x80', b'\r'])
         log=api('logs', '1')

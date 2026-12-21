@@ -493,6 +493,7 @@ mod tests {
     }
 }
 
+pub mod jobs_config;
 #[cfg(unix)]
 mod token;
 #[cfg(unix)]

@@ -67,6 +67,13 @@ impl Jobs {
 
     /// Start the worker (interactive runs), on the current orchestrator.
     pub fn start(&mut self, wake: Waker) {
+        if self.url.is_none() {
+            match crate::backend::default_jobs_url() {
+                Ok(url) => self.url = url,
+                Err(jv::Problem::Failed(message)) => self.messages.push((message, true)),
+                Err(_) => {}
+            }
+        }
         let opener = crate::backend::jobs_opener(self.url.clone());
         self.start_with(opener, wake);
     }

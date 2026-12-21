@@ -4425,7 +4425,7 @@ dependencies = [
 name = "tracti-client"
 version = "0.1.7"
 dependencies = [
- "finl_unicode",
+ "dirs",
  "httparse",
  "rustix 1.1.6",
  "rustls",
@@ -4433,6 +4433,8 @@ dependencies = [
  "serde_html_form",
  "serde_json",
  "sha2",
+ "tempfile",
+ "toml",
  "tracing",
  "tracti-model",
  "tracti-release",
@@ -4509,6 +4511,7 @@ version = "0.1.7"
 dependencies = [
  "base64",
  "chrono",
+ "finl_unicode",
  "schemars",
  "serde",
  "serde_json",

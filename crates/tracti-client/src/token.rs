@@ -21,7 +21,13 @@ impl JobToken {
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
             .open(path)
-            .map_err(|_| denied())?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ApiError::not_found("no credential saved for this endpoint")
+                } else {
+                    denied()
+                }
+            })?;
         let m = file.metadata().map_err(|_| denied())?;
         if !m.is_file()
             || m.uid() != rustix::process::geteuid().as_raw()

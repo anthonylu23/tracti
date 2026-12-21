@@ -2,7 +2,6 @@
 //! Once terminal, do one final drain against the retained container.
 use super::{jobs, print};
 use anyhow::{Result, ensure};
-use finl_unicode::categories::CharacterCategories;
 use std::{
     io::{self, IsTerminal, Write},
     sync::atomic::{AtomicBool, Ordering},
@@ -212,34 +211,7 @@ pub(super) fn run(
 // A UTF-8 character can straddle two log chunks. Never write invalid bytes
 // (including lone 8-bit C1 controls) directly to a terminal.
 fn render_terminal(out: &mut impl Write, data: &mut Vec<u8>, eof: bool) -> io::Result<()> {
-    let mut pos = 0;
-    while pos < data.len() {
-        let (text, error) = match std::str::from_utf8(&data[pos..]) {
-            Ok(s) => (s, None),
-            Err(e) => (
-                std::str::from_utf8(&data[pos..pos + e.valid_up_to()]).unwrap(),
-                Some(e),
-            ),
-        };
-        for ch in text.chars() {
-            if (ch.is_control() && !matches!(ch, '\n' | '\t')) || ch.is_format() {
-                write!(out, "{}", ch.escape_default())?;
-            } else {
-                write!(out, "{ch}")?;
-            }
-        }
-        pos += text.len();
-        if let Some(e) = error {
-            if e.error_len().is_none() && !eof {
-                break;
-            }
-            let len = e.error_len().unwrap_or(data.len() - pos);
-            for byte in &data[pos..pos + len] {
-                write!(out, "\\x{byte:02x}")?;
-            }
-            pos += len;
-        }
-    }
-    data.drain(..pos);
-    Ok(())
+    let mut text = String::with_capacity(data.len());
+    tracti_client::jobs_config::escape_into(&mut text, data, eof);
+    out.write_all(text.as_bytes())
 }
