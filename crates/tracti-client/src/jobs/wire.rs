@@ -42,6 +42,16 @@ pub(super) struct Peer {
 }
 impl Peer {
     fn dial(&self, end: Instant) -> io::Result<Box<dyn Stream>> {
+        self.dial_with_roots(end, || {
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        })
+    }
+
+    fn dial_with_roots(
+        &self,
+        end: Instant,
+        roots: impl FnOnce() -> rustls::RootCertStore,
+    ) -> io::Result<Box<dyn Stream>> {
         let socket = TcpStream::connect_timeout(
             &self.addr,
             CONNECT_TIMEOUT.min(end.saturating_duration_since(Instant::now())),
@@ -51,10 +61,8 @@ impl Peer {
         if !self.tls {
             return Ok(Box::new(timed));
         }
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
+            .with_root_certificates(roots())
             .with_no_client_auth();
         let name =
             rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
@@ -82,7 +90,9 @@ fn limit(method: &Method, path: &str) -> usize {
 }
 
 pub(super) fn budget(method: &Method, path: &str) -> Duration {
-    if path.ends_with("/force-resolve-lost") || path.ends_with("/loss-evidence") {
+    if *method == Method::POST
+        && (path.ends_with("/force-resolve-lost") || path.ends_with("/loss-evidence"))
+    {
         Duration::from_secs(40)
     } else if path == routes::PROBE {
         Duration::from_secs(85)
@@ -90,7 +100,7 @@ pub(super) fn budget(method: &Method, path: &str) -> Duration {
         || path == routes::PLAN
         || path.contains("/logs?")
         || path.contains("/output?")
-        || path.ends_with("/outputs")
+        || (*method == Method::GET && path.ends_with("/outputs"))
     {
         Duration::from_secs(145)
     } else {
@@ -338,6 +348,103 @@ mod tests {
             budget(&Method::POST, routes::FORCE_RESOLVE_LOST).as_secs(),
             40
         );
+        assert_eq!(
+            budget(&Method::PUT, "/v1/jobs/nodes/loss-evidence").as_secs(),
+            145
+        );
+        assert_eq!(
+            budget(&Method::DELETE, "/v1/jobs/nodes/outputs").as_secs(),
+            20
+        );
         assert_eq!(limit(&Method::GET, routes::OUTPUT), 128 * 1024);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tls_uses_the_pinned_socket_and_verifies_the_url_name_before_sending() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::{net::TcpListener, sync::Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=queue.invalid",
+                "-addext",
+                "subjectAltName=DNS:queue.invalid",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-out",
+                "cert.pem",
+                "-keyout",
+                "key.pem",
+            ])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        let cert = CertificateDer::from_pem_file(dir.path().join("cert.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.path().join("key.pem")).unwrap();
+        let server = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap(),
+        );
+        for (name, trust, accepted) in [
+            ("queue.invalid", true, true),
+            ("other.invalid", true, false),
+            ("queue.invalid", false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = Peer {
+                authority: format!("{name}:{}", addr.port()),
+                host: name.into(),
+                addr,
+                tls: true,
+            };
+            let cfg = server.clone();
+            let end = Instant::now() + Duration::from_secs(5);
+            let reader = std::thread::spawn(move || {
+                let socket = listener.accept().unwrap().0;
+                let conn = rustls::ServerConnection::new(cfg).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, Deadline(socket, end));
+                let mut data = [0; 12];
+                if accepted {
+                    tls.read_exact(&mut data).unwrap();
+                    assert_eq!(&data, b"Bearer dummy");
+                } else {
+                    assert!(tls.read(&mut data).is_err());
+                }
+            });
+            let mut stream = if trust {
+                peer.dial_with_roots(end, || {
+                    let mut roots = rustls::RootCertStore::empty();
+                    roots.add(cert.clone()).unwrap();
+                    roots
+                })
+            } else {
+                peer.dial(end)
+            }
+            .unwrap();
+            assert_eq!(
+                stream
+                    .write_all(b"Bearer dummy")
+                    .and_then(|_| stream.flush())
+                    .is_ok(),
+                accepted
+            );
+            drop(stream);
+            reader.join().unwrap();
+        }
     }
 }
