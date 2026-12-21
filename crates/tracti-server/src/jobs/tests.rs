@@ -532,3 +532,58 @@ fn saturated_worker_calls_leave_queue_and_usage_live() {
     }
     assert_eq!(f.raw("GET", "status", OWNER, "", "").0, 200);
 }
+
+#[tokio::test]
+async fn listener_rejects_over_capacity_before_parsing_headers() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let _occupied = slots.try_acquire_many(CONNECTIONS as u32).unwrap();
+    tokio::spawn(serve_limited(
+        listener,
+        Router::new(),
+        std::future::pending(),
+        slots.clone(),
+    ));
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_timeout_reports_uncertainty_and_retains_the_permit() {
+    let routes = JobRoutes::production(&[], "server".into());
+    let stub = Arc::new(Stub::default());
+    let (entered, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *stub.pause.lock().unwrap() = Some((entered, wait));
+    assert!(routes.enable(stub, || Some(TOKEN), false));
+    let app = routes
+        .clone()
+        .router(Router::new(), Arc::new(vec!["localhost".into()]));
+    let request = Request::builder()
+        .uri("/v1/jobs")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
+        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let reply = tokio::spawn(app.oneshot(request));
+    tokio::task::yield_now().await;
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    tokio::time::advance(Duration::from_secs(19)).await;
+    let response = reply.await.unwrap().unwrap();
+    assert_eq!(response.status(), 503);
+    let bytes = to_bytes(response.into_body(), 2048).await.unwrap();
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("pending or unknown")
+    );
+    assert_eq!(routes.0.permits.available_permits(), 31);
+    release.send(()).unwrap();
+}

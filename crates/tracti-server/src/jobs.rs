@@ -271,6 +271,32 @@ async fn handle(
     State((jobs, hosts)): State<(JobRoutes, Arc<Vec<String>>)>,
     route: MatchedPath,
     params: Result<Path<Params>, axum::extract::rejection::PathRejection>,
+    req: Request,
+) -> Result<Response, Failure> {
+    // Allow the client two seconds of the operation budget for the
+    // socket and response. A blocking call can outlive a disconnected or
+    // timed-out request. Its permit stays with the call until it returns.
+    let seconds = match route.as_str() {
+        routes::LOSS_EVIDENCE | routes::FORCE_RESOLVE_LOST => 38,
+        routes::PROBE => 83,
+        path if worker_call(path, req.method()) => 143,
+        _ => 18,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(seconds),
+        authorize_and_dispatch(jobs, hosts, route, params, req),
+    )
+    .await
+    .map_err(|_| ApiError::unavailable(
+        "job service deadline exceeded (outcome pending or unknown. Check jobs show, list or nodes before retrying)"
+    ))?
+}
+
+async fn authorize_and_dispatch(
+    jobs: JobRoutes,
+    hosts: Arc<Vec<String>>,
+    route: MatchedPath,
+    params: Result<Path<Params>, axum::extract::rejection::PathRejection>,
     mut req: Request,
 ) -> Result<Response, Failure> {
     let ip = req
@@ -553,12 +579,26 @@ pub(crate) async fn serve(
     app: Router,
     stopped: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_limited(
+        listener,
+        app,
+        stopped,
+        Arc::new(Semaphore::new(CONNECTIONS)),
+    )
+    .await
+}
+
+async fn serve_limited(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    stopped: impl Future<Output = ()>,
+    slots: Arc<Semaphore>,
+) -> std::io::Result<()> {
     use hyper_util::{
         rt::{TokioIo, TokioTimer},
         server::graceful::GracefulShutdown,
         service::TowerToHyperService,
     };
-    let slots = Arc::new(Semaphore::new(CONNECTIONS));
     let drain = GracefulShutdown::new();
     tokio::pin!(stopped);
     loop {
