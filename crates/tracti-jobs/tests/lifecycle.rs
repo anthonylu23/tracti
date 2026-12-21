@@ -203,3 +203,83 @@ fn cleanup_is_durable_retryable_and_removal_never_recycles_job_ids() {
     assert!(q.submit(&request("a")).is_err());
     assert!(q.submit(&request("b")).unwrap().id > id);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_owns_until_join_and_wakes_on_another_connections_submission() {
+    use std::{sync::mpsc, time::Duration};
+    struct Probe(Arc<TestWorker>, mpsc::Sender<&'static str>);
+    impl Worker for Probe {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let response = self.0.call(req)?;
+            match &response.reply {
+                AgentReply::Inventory(_) => self.1.send("inspect").unwrap(),
+                AgentReply::Launched { .. } => self.1.send("launch").unwrap(),
+                _ => (),
+            }
+            Ok(response)
+        }
+    }
+    let (dir, w, _, api) = setup();
+    let (tx, rx) = mpsc::channel();
+    let open = || {
+        Orchestrator::open(
+            dir.path(),
+            OrchestratorSettings {
+                controller_id: "test".into(),
+                max_queued_per_submitter: 8,
+                max_running_per_submitter: 4,
+                bypass_limit: 2,
+                max_launch_refusals: 1,
+            },
+            [(
+                "node".into(),
+                Arc::new(Probe(w.clone(), tx.clone())) as Arc<dyn Worker>,
+            )]
+            .into(),
+            clock(),
+        )
+        .unwrap()
+    };
+    let start = || SchedulerHost::start(open(), Duration::from_secs(3600));
+    let owner = start().unwrap();
+    assert_eq!(rx.recv().unwrap(), "inspect");
+    assert!(start().err().unwrap().message.contains("another scheduler"));
+    let id = api.submit(&request("a")).unwrap().id;
+    assert_eq!(api.list().unwrap().len(), 1);
+    while rx.recv().unwrap() != "launch" {}
+    drop(owner);
+    assert_eq!(api.get(id).unwrap().job.state, JobState::Running);
+    let next = start().unwrap();
+    assert_eq!(rx.recv().unwrap(), "inspect");
+    drop(next);
+    assert_eq!(api.get(id).unwrap().job.state, JobState::Running);
+    assert_eq!(w.starts(), 1);
+    api.tick().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_defaults_off_and_unknown_keys_and_remote_routes_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("jobs.toml");
+    let load = || LocalJobs::load(dir.path().join("state"), &file);
+    assert!(!load().unwrap().enabled());
+    std::fs::write(&file, "[orchestrator]\nunknown=1").unwrap();
+    assert!(load().is_err());
+    std::fs::write(&file, "[orchestrator]\ncontroller_id='test'").unwrap();
+    let local = load().unwrap();
+    assert!(local.start().is_err());
+    let q = local.open().unwrap();
+    assert!(
+        q.add_node(&JobNodeInput {
+            name: "node".into(),
+            ssh: "someone@host".into(),
+            command: None
+        })
+        .unwrap_err()
+        .message
+        .contains("phase 3")
+    );
+    q.submit(&request("a")).unwrap();
+}

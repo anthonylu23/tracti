@@ -995,7 +995,7 @@ fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String])
     } else {
         allow_login.to_vec()
     };
-    tracti_server::serve(tracti_server::ServeOptions {
+    let opts = tracti_server::ServeOptions {
         engine: engine_options(cli),
         listen,
         allow_logins,
@@ -1006,7 +1006,11 @@ fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String])
         },
         poll_meters: !cli.no_poll,
         ..Default::default()
-    })
+    };
+    #[cfg(target_os = "linux")]
+    return tracti_server::serve_with_background(opts, crate::jobs::scheduler);
+    #[cfg(not(target_os = "linux"))]
+    tracti_server::serve(opts)
 }
 
 fn run_pull(cli: &Cli) -> Result<()> {

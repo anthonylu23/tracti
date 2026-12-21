@@ -99,6 +99,14 @@ impl Orchestrator {
         self
     }
 
+    fn changed<T>(&self, result: ApiResult<T>) -> ApiResult<T> {
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            crate::host::wake(&self.directory);
+        }
+        result
+    }
+
     fn worker(&self, node: &str) -> Option<&Arc<dyn Worker>> {
         self.local.as_ref().or_else(|| self.workers.get(node))
     }
@@ -691,7 +699,7 @@ impl JobsApi for Orchestrator {
     }
     fn remove(&self, id: JobId) -> ApiResult<()> {
         self.collect_job(id)?;
-        self.store.tx(|db| db.remove(id))
+        self.changed(self.store.tx(|db| db.remove(id)))
     }
 
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job> {
@@ -700,14 +708,14 @@ impl JobsApi for Orchestrator {
         }
         let resolved = resolve(request)?;
         let now = (self.clock)();
-        self.store.tx(|db| {
+        self.changed(self.store.tx(|db| {
             db.submit(
                 request,
                 resolved,
                 now,
                 self.settings.max_queued_per_submitter,
             )
-        })
+        }))
     }
 
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
@@ -795,19 +803,19 @@ impl JobsApi for Orchestrator {
             db.save(&record, now, None)?;
             Ok(record)
         })?;
-        if record.job.state == JobState::CancelRequested {
+        self.changed(if record.job.state == JobState::CancelRequested {
             self.stop(record)
         } else {
             Ok(record.job)
-        }
+        })
     }
 
     fn resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
-        self.resolve_attempt(attempt, false)
+        self.changed(self.resolve_attempt(attempt, false))
     }
 
     fn force_resolve_lost(&self, attempt: AttemptId) -> ApiResult<Job> {
-        self.resolve_attempt(attempt, true)
+        self.changed(self.resolve_attempt(attempt, true))
     }
 
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {
@@ -898,7 +906,7 @@ impl JobsApi for Orchestrator {
             _ => return Err(ApiError::unavailable("worker unavailable")),
         }
         let now = (self.clock)();
-        self.store.tx(|db| {
+        self.changed(self.store.tx(|db| {
             if let Some(existing) = existing_node(&db, input)? {
                 if existing.worker_id != worker_id {
                     return Err(ApiError::invalid("node identity changed during enrollment").into());
@@ -921,17 +929,17 @@ impl JobsApi for Orchestrator {
             };
             db.put_node(&node)?;
             Ok(node_status(node, &db.records()?))
-        })
+        }))
     }
 
     fn remove_node(&self, name: &str) -> ApiResult<()> {
-        self.store.tx(|db| db.remove_node(name))
+        self.changed(self.store.tx(|db| db.remove_node(name)))
     }
     fn drain(&self, name: &str) -> ApiResult<JobNode> {
-        self.set_drain(name, true)
+        self.changed(self.set_drain(name, true))
     }
     fn resume(&self, name: &str) -> ApiResult<JobNode> {
-        self.set_drain(name, false)
+        self.changed(self.set_drain(name, false))
     }
 }
 

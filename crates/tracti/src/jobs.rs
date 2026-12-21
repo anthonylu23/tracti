@@ -21,7 +21,7 @@ fn path(name: &str) -> Option<PathBuf> {
         .map(Into::into)
 }
 
-pub fn run(action: &Action, json: bool) -> Result<()> {
+fn paths() -> Result<(PathBuf, PathBuf)> {
     let config = path("TRACTI_JOBS_CONFIG")
         .or_else(|| {
             tracti_engine::config::default_config_path().map(|p| p.with_file_name("jobs.toml"))
@@ -30,6 +30,17 @@ pub fn run(action: &Action, json: bool) -> Result<()> {
     let root = path("TRACTI_JOBS_STATE")
         .or_else(|| tracti_engine::config::default_db_path().map(|p| p.with_file_name("worker")))
         .context("cannot determine worker data directory")?;
+    Ok((root, config))
+}
+
+pub fn scheduler() -> Result<Option<tracti_jobs::SchedulerHost>> {
+    let (root, config) = paths()?;
+    let local = tracti_jobs::LocalJobs::load(root, &config)?;
+    Ok(local.enabled().then(|| local.start()).transpose()?)
+}
+
+pub fn run(action: &Action, json: bool) -> Result<()> {
+    let (root, config) = paths()?;
     let worker = DockerWorker::new(root, config);
     match action {
         Action::Agent => serve(&worker, io::stdin().lock(), io::stdout().lock()),

@@ -7,6 +7,7 @@ mod files;
 mod journal;
 mod process;
 
+use crate::host::Settings;
 use crate::{
     Held, TransportError, Worker,
     admission::validate_reservation,
@@ -16,7 +17,6 @@ use crate::{
 use anyhow::{Result, ensure};
 use cli::Cli;
 use journal::{Journal, Protection, Record};
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -26,12 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
-
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct Settings {
-    worker: WorkerPolicy,
-}
 
 type Resident = dyn Fn(u32, &str) -> Option<u64> + Send + Sync;
 
@@ -60,11 +54,7 @@ impl DockerWorker {
 
     fn lock(&self) -> Result<Session<'_>> {
         let (lock, journal) = Journal::lock(&self.root)?;
-        let settings: Settings = match fs::read_to_string(&self.config) {
-            Ok(text) => toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid jobs.toml"))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e.into()),
-        };
+        let settings = Settings::load(&self.config)?;
         Ok(Session {
             worker: self,
             root: self.root.canonicalize()?,

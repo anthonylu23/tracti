@@ -22,3 +22,7 @@ pub use worker::{Clock, FakeWorker, LaunchFault, TransportError, Worker};
 mod process;
 #[cfg(target_os = "linux")]
 pub use process::ProcessWorker;
+#[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
+pub use host::{LocalJobs, SchedulerHost};

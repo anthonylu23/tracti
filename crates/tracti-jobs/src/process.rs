@@ -187,3 +187,110 @@ reply='{{"protocol":1,"request_id":5,"reply":"enrolled"}}'
         assert_eq!(agent.call(req), Err(TransportError::InvalidFrame));
     }
 }
+
+#[cfg(test)]
+mod recovery {
+    use super::*;
+    use crate::{FakeWorker, Orchestrator, parse_yaml};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    // Lose the response *after* a durable side effect. A fresh inventory
+    // must adopt the container without issuing a second launch.
+    struct Fault(Arc<FakeWorker>, ProcessWorker);
+    impl Worker for Fault {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            if matches!(req.command, AgentCommand::Launch(_)) {
+                self.0.call(req.clone())?;
+                return self.1.call(req);
+            }
+            self.0.call(req)
+        }
+    }
+
+    #[test]
+    fn process_faults_leave_one_uncertain_then_adopted_attempt_and_no_queue_fds() {
+        for fault in [
+            "print('oops')",
+            "sys.stdout.write('{')",
+            "print('x'*1048577)",
+            "open(sys.argv[0]+'.expired','w'); time.sleep(600)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("agent");
+            fs::write(
+                &script,
+                format!(
+                    r#"#!/usr/bin/python3
+import os,sys,time
+sys.stdin.read()
+with open(sys.argv[0]+'.fds','w') as out:
+    for fd in os.listdir('/proc/self/fd'):
+        try: print(os.readlink('/proc/self/fd/'+fd),file=out)
+        except FileNotFoundError: pass
+{fault}"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let process = ProcessWorker {
+                expiry: Some(script.with_extension("expired")),
+                executable: script.clone(),
+            };
+            let worker = Arc::new(FakeWorker::new(
+                WorkerPolicy {
+                    enabled: true,
+                    pool: ResourcePool {
+                        cpus: 1,
+                        memory: 1 << 30,
+                    },
+                    allowed_images: ["img".into()].into(),
+                    ..Default::default()
+                },
+                AdmissionEvidence {
+                    free_memory: 1 << 30,
+                    pressured: false,
+                    devices: vec![],
+                },
+                Arc::new(chrono::Utc::now),
+            ));
+            let proxy = Arc::new(Fault(worker.clone(), process)) as Arc<dyn Worker>;
+            let q = Orchestrator::open(
+                dir.path(),
+                OrchestratorSettings {
+                    controller_id: "test".into(),
+                    max_queued_per_submitter: 2,
+                    max_running_per_submitter: 1,
+                    bypass_limit: 1,
+                    max_launch_refusals: 1,
+                },
+                [("node".into(), proxy)].into(),
+                Arc::new(chrono::Utc::now),
+            )
+            .unwrap();
+            q.add_node(&JobNodeInput {
+                name: "node".into(),
+                ssh: "local".into(),
+                command: None,
+            })
+            .unwrap();
+            let request=SubmitJob{
+                spec:parse_yaml("name: test\nimage: img\ncommand: [test]\nresources: {cpus: 1, memory: 8MiB}\nsource: {mode: none}").unwrap(),
+                artifact:None,idempotency_key:"test".into(),
+                context:SubmissionContext{submitter:"test".into(),machine:"here".into(),project:"test".into(),
+                    tags:vec![],session:None,rex_pane:None},
+            };
+            let id = q.submit(&request).unwrap().id;
+            q.tick().unwrap();
+            assert_eq!(q.get(id).unwrap().job.state, JobState::Uncertain);
+            assert!(
+                !fs::read_to_string(script.with_extension("fds"))
+                    .unwrap()
+                    .contains("jobs.db")
+            );
+            q.submit(&request).unwrap();
+            q.tick().unwrap();
+            assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+            assert_eq!(worker.starts(), 1);
+        }
+    }
+}

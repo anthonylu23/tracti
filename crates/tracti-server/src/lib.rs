@@ -65,6 +65,15 @@ impl Default for ServeOptions {
 
 /// Run the server until interrupted (blocks; owns its tokio runtime).
 pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
+    serve_with_background(opts, || Ok(()))
+}
+
+/// Start a companion only once every listener has bound. Keep its shutdown
+/// guard until the HTTP server and background tasks stop.
+pub fn serve_with_background<G>(
+    opts: ServeOptions,
+    start: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<()> {
     let me = tailnet::self_node();
     // Without explicit addresses the server is for the tailnet: if
     // Tailscale is not up, say so rather than quietly serving loopback only.
@@ -122,6 +131,7 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(l);
         }
+        let _background = start()?;
         let addrs: Vec<String> = listen.iter().map(|a| a.to_string()).collect();
         eprintln!(
             "tracti serve: {machine} serving {db} on {} (allowed: {}; pulling from {} peer(s))",
