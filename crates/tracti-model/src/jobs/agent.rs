@@ -280,3 +280,16 @@ pub enum AgentReply {
     Refused(PendingReason),
     Invalid,
 }
+
+/// Local diagnostic returned by `jobs worker`. No local paths or secret names.
+/// A registered NVIDIA runtime alone is insufficient proof of usability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerStatus {
+    #[serde(flatten)]
+    pub capabilities: Capabilities,
+    pub controller_id: Option<String>,
+    pub cpu_count: Option<u32>,
+    pub nvidia_runtime_registered: Option<bool>,
+    pub nvidia_runtime: Option<bool>,
+    pub evidence: AdmissionEvidence,
+}

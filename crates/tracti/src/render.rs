@@ -912,6 +912,7 @@ pub fn schemas() -> serde_json::Value {
         LogQuery,
         LogChunk,
         WorkerPolicy,
+        WorkerStatus,
         WorkerVolume,
         ResourcePool,
         OrchestratorSettings,
