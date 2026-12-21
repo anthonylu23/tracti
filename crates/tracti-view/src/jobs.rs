@@ -817,20 +817,42 @@ pub fn log_attempt(d: &JobDetail) -> Option<u32> {
 // ------------------------------------------------------------ escaping
 
 /// Characters never handed to a text renderer as themselves: controls
-/// (except newline and tab), bidirectional embeddings, overrides,
-/// isolates and marks, and line or paragraph separators.
+/// (except newline and tab), every format character (Unicode general
+/// category Cf: bidirectional embeddings, overrides, isolates and marks,
+/// zero-width characters, the byte order mark, invisible operators, tag
+/// characters, …), and line or paragraph separators.
 fn hostile(ch: char) -> bool {
     (ch.is_control() && !matches!(ch, '\n' | '\t'))
-        || matches!(
-            ch,
-            '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{2028}'
-                | '\u{2029}'
-        )
+        || is_format(ch)
+        || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// Unicode general category Cf (format), as of Unicode 16.
+fn is_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 fn push_char(out: &mut String, ch: char) {
@@ -1064,7 +1086,7 @@ mod tests {
     fn hostile_log_bytes_become_visible_escapes_even_split_across_chunks() {
         let id = JobId(1);
         let mut tail = LogTail::new(id, 1);
-        let bytes = "ok\n\x1b[31mred\x1b[0m \u{202e}cba \u{7}é\r\n"
+        let bytes = "ok\n\x1b[31mred\x1b[0m \u{202e}cba \u{7}\u{200b}\u{feff}é\r\n"
             .as_bytes()
             .to_vec();
         // Split inside the two-byte é.
@@ -1087,10 +1109,50 @@ mod tests {
         assert!(!tail.text.chars().any(hostile), "{:?}", tail.text);
         assert!(tail.text.contains("\\u{1b}[31mred"));
         assert!(tail.text.contains("\\u{202e}cba"));
-        assert!(tail.text.contains("\\u{7}é\\r\n"));
+        assert!(tail.text.contains("\\u{7}\\u{200b}\\u{feff}é\\r\n"));
         assert!(tail.text.ends_with("\\xff\n\\xc3"));
         assert_eq!(tail.last_lines(2), vec!["\\xff", "\\xc3"]);
         assert_eq!(clean("a\u{2066}b\nc"), "a\\u{2066}b\\nc");
+        // Every format character (Cf), not only the bidirectional ones.
+        assert_eq!(
+            clean("a\u{200b}b\u{feff}c\u{ad}d"),
+            "a\\u{200b}b\\u{feff}c\\u{ad}d"
+        );
+        for ch in [
+            '\u{ad}',
+            '\u{600}',
+            '\u{605}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{8e2}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e007f}',
+        ] {
+            assert!(hostile(ch), "{ch:?} is escaped");
+        }
+        // Ordinary text around them stays as it is.
+        for ch in ['é', '中', '\u{2065}', '\u{fffc}', '\u{1f600}', '\u{e0080}'] {
+            assert!(!hostile(ch), "{ch:?} is shown");
+        }
     }
 
     #[test]

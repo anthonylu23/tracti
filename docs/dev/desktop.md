@@ -122,8 +122,11 @@ active non-queued jobs plus the 20 newest finished ones (finished details
 are cached). The board reloads every 5 s while the view is shown; the open
 job's log is read every 2 s while it runs, even on another view, from the
 last offset, and kept to 256 KiB. Job output is untrusted:
-`tracti_view::jobs::LogTail` and `clean` escape control characters and
-bidi overrides before anything is drawn.
+`tracti_view::jobs::LogTail` (logs) and `clean` (every other remote
+string) escape control characters except newline and tab, every format
+character (Unicode category Cf: bidi controls, zero-width characters,
+U+FEFF, tag characters, …), and line and paragraph separators before
+anything is drawn.
 
 Cancel is the only change, and only after confirmation (`Jobs::confirm`
 must name the selected job).

@@ -889,7 +889,9 @@ fn hostile_log_bytes_are_shown_as_visible_escapes() {
     assert!(rt.find("job-log").is_some());
     let t = texts(&rt);
     let raw = |c: char| t.iter().any(|x| x.contains(c));
-    for c in ['\u{1b}', '\u{202e}', '\u{7}', '\u{fffd}'] {
+    for c in [
+        '\u{1b}', '\u{202e}', '\u{7}', '\u{200b}', '\u{feff}', '\u{fffd}',
+    ] {
         assert!(!raw(c), "no raw {:?} on screen", c);
     }
     assert!(
@@ -897,7 +899,10 @@ fn hostile_log_bytes_are_shown_as_visible_escapes() {
             .any(|x| x.contains(r"\u{1b}[31mwarning") && x.contains(r"\u{202e}elif.txt")),
         "the hostile line, escaped"
     );
-    assert!(t.iter().any(|x| x.contains(r"\xff")));
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"\u{7}\u{200b}\u{feff}\xff done"))
+    );
     // More output arrives: the tail follows from its offset.
     sample.append_log(running, b"epoch 25/60 \x1b[2Kdone\n");
     rt.update(|s, _| {
@@ -948,7 +953,7 @@ fn a_failed_refresh_keeps_the_last_board_marked_stale() {
     let (_d, mut rt) = jobs_runtime(&sample);
     assert!(rt.find("jobs-stale").is_none() && rt.find("jobs-error").is_none());
     sample.fail(Some(tracti_model::ApiError::unavailable(
-        "connection refused \u{1b}[2J(desk:7878)",
+        "connection refused \u{1b}[2J\u{200b}\u{feff}(desk:7878)",
     )));
     click(&mut rt, "refresh");
     assert!(rt.find("jobs-error").is_some(), "the error line");
@@ -957,12 +962,11 @@ fn a_failed_refresh_keeps_the_last_board_marked_stale() {
     let t = texts(&rt);
     assert!(
         t.iter()
-            .any(|x| x.contains(r"refused \u{1b}[2J(desk:7878)"))
+            .any(|x| x.contains(r"refused \u{1b}[2J\u{200b}\u{feff}(desk:7878)"))
     );
-    assert!(
-        !t.iter().any(|x| x.contains('\u{1b}')),
-        "remote text escaped"
-    );
+    for c in ['\u{1b}', '\u{200b}', '\u{feff}'] {
+        assert!(!t.iter().any(|x| x.contains(c)), "remote text escaped");
+    }
     // It answers again: fresh, and the error goes.
     sample.fail(None);
     click(&mut rt, "refresh");

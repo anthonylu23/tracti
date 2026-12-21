@@ -338,7 +338,9 @@ impl SampleJobs {
         }
         // What an untrusted job might print: terminal escapes, a
         // right-to-left override, a bell and an invalid byte.
-        log.extend_from_slice(b"\x1b[31mwarning\x1b[0m: \xe2\x80\xaeelif.txt \x07\xff done\n");
+        log.extend_from_slice(
+            b"\x1b[31mwarning\x1b[0m: \xe2\x80\xaeelif.txt \x07\xe2\x80\x8b\xef\xbb\xbf\xff done\n",
+        );
         logs.insert((JobId(4), 1), log);
         logs.insert((JobId(5), 1), b"loading checkpoint 3 of 8\n".to_vec());
         logs.insert((JobId(1), 1), b"wrote 1204 files\n".to_vec());

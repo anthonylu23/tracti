@@ -133,8 +133,10 @@ counts, then:
   state, image and resources, project and tags, output collection, the
   log, attempts (node, times, exit code and out-of-memory evidence) and
   events. The log follows a running job every 2 seconds, keeping the last
-  256 KiB. Control characters and text-direction overrides in job output
-  are shown as escapes (`\u{1b}`, `\u{202e}`), never interpreted.
+  256 KiB. Control characters and invisible format characters in job
+  output (text-direction overrides, zero-width characters, the byte order
+  mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never
+  interpreted. The same goes for names and errors from the orchestrator.
 
 **Cancel job…** in the detail asks for confirmation before it sends
 anything; it is the only thing the view changes. To submit, drain or

@@ -329,7 +329,7 @@ failed or lost, warn uncertain or cancelling), number, name, and as width
 allows project, priority, node, requested resources, then time and result;
 a queued job's result is `waits: reason` in warn. The detail lists the
 job's fields, the cancel control (a confirmation card), the log (mono,
-pinned to the bottom, every control character escaped), attempts and the
+pinned to the bottom, every control and format character escaped), attempts and the
 last eight events.
 
 **Machines.** At narrow widths the desktop's machines table drops the
