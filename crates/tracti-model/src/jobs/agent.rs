@@ -324,6 +324,8 @@ pub enum AgentReply {
         errno: Option<i32>,
     },
     NotFound,
+    /// A literal secret matched a requested read. Never include match details.
+    SecretWithheld,
     Refused(PendingReason),
     Invalid,
 }

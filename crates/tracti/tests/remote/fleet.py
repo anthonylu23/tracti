@@ -759,6 +759,22 @@ def restart():
         assert status == 200 and 'total' not in chunk
         assert base64.b64decode(chunk['bytes']) == (b'visible' if offset == 0 else b'')
     assert (one / 'checked-secret-logs').exists()
+    (one / 'check-secret-logs').unlink()
+    def withheld(*args):
+        failure = call(*args, status=1)
+        assert b'withheld' in failure.stderr and b'literal secret' in failure.stderr
+        for bad in (b'private-test-value', b'HF_TOKEN', b'outcome pending', b'unavailable'):
+            assert bad not in failure.stderr + failure.stdout
+
+    (state / (cid + '.log')).write_bytes(b'private-test-value')
+    withheld('logs', job)
+    outputs = state / 'outputs' / job
+    (outputs / 'result').write_bytes(b'private-test-value')
+    withheld('fetch', job, '--to', 'blocked')
+    assert not (code / 'blocked/result').exists()
+    (outputs / 'private-test-value').write_bytes(b'safe')
+    withheld('fetch', job, '--to', 'blocked-path')
+    assert not (code / 'blocked-path').exists()
     (one / 'stall-reply-stop').touch()
     assert api('cancel', job)['state'] == 'cancel_requested'
     restart_after(job, 'stop')

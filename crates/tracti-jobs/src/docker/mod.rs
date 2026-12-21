@@ -557,10 +557,10 @@ impl Session<'_> {
                 {
                     return Ok(AgentReply::Refused(PendingReason::Policy));
                 }
-                let reply = match command {
-                    Logs { offset, limit, .. } => {
-                        AgentReply::Logs(self.logs(&owned, offset, limit, &secrets)?)
-                    }
+                let read = match command {
+                    Logs { offset, limit, .. } => self
+                        .logs(&owned, offset, limit, &secrets)
+                        .map(AgentReply::Logs),
                     ReadOutput {
                         path,
                         offset,
@@ -572,12 +572,16 @@ impl Session<'_> {
                         offset,
                         limit,
                         &secrets,
-                    )?,
+                    ),
                     _ => files::manifest(
                         &files::outputs(&self.root, attempt.job)?,
                         attempt,
                         &secrets,
-                    )?,
+                    ),
+                };
+                let reply = match read {
+                    Err(e) if e.is::<files::LiteralSecret>() => AgentReply::SecretWithheld,
+                    other => other?,
                 };
                 // Discard a read if another writer could have joined mid-read.
                 let fresh = self.worker.lock()?;

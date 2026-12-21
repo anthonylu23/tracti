@@ -19,6 +19,15 @@ use std::{
 };
 use tracti_model::jobs::*;
 
+#[derive(Debug)]
+pub(super) struct LiteralSecret;
+impl std::fmt::Display for LiteralSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("literal secret")
+    }
+}
+impl std::error::Error for LiteralSecret {}
+
 pub(super) type Secrets = BTreeMap<String, String>;
 
 // A changed store cannot screen old logs. Bind reads to the file
@@ -262,7 +271,7 @@ pub(super) fn manifest(root: &File, attempt: AttemptId, secrets: &Secrets) -> Re
                 return Ok(list.finish());
             }
             let path = format!("{prefix}{name}");
-            ensure!(!secrets.values().any(|s| path.contains(s)));
+            ensure!(!secrets.values().any(|s| path.contains(s)), LiteralSecret);
             let path = OutputPath::try_from(path).map_err(anyhow::Error::msg)?;
             let file = open(root, &path)?;
             let meta = file.metadata()?;
@@ -343,7 +352,8 @@ pub(super) fn chunk(
         ensure!(
             !data[band]
                 .windows(value.len())
-                .any(|part| part == value.as_bytes())
+                .any(|part| part == value.as_bytes()),
+            LiteralSecret
         );
     }
     Ok(LogChunk {

@@ -1483,6 +1483,9 @@ impl JobsApi for Orchestrator {
                 }
                 Ok(chunk)
             }
+            Ok(AgentReply::SecretWithheld) => Err(ApiError::forbidden(
+                "worker withheld logs containing a literal secret",
+            )),
             Ok(AgentReply::NotFound) => Err(ApiError::not_found("worker has no such attempt")),
             Err(PendingReason::ProtocolMismatch) | Ok(_) => {
                 Err(ApiError::unavailable("worker log protocol error"))

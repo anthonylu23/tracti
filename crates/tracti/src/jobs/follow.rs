@@ -149,6 +149,7 @@ pub(super) fn run(
         ..Default::default()
     };
     let mut warned = false;
+    let mut withheld = false;
     let mut cancelling = false;
     let mut retrying = false;
     loop {
@@ -188,13 +189,18 @@ pub(super) fn run(
         } else {
             &mut io::stdout()
         };
-        if cursor
-            .drain(api, &detail, false, writer, Some(interrupt))
-            .is_err()
-            && !warned
-        {
-            eprintln!("tracti jobs: logs unavailable, still waiting for completion");
-            warned = true;
+        if let Err(error) = cursor.drain(api, &detail, false, writer, Some(interrupt)) {
+            if let Some(e) = error.downcast_ref::<tracti_model::ApiError>()
+                && e.kind == ApiErrorKind::Forbidden
+            {
+                if !withheld {
+                    eprintln!("tracti jobs: {}", super::clean(&e.message));
+                    withheld = true;
+                }
+            } else if !warned {
+                eprintln!("tracti jobs: logs unavailable, still waiting for completion");
+                warned = true;
+            }
         }
         if let Some(code) = terminal {
             if json {

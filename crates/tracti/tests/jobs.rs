@@ -713,7 +713,7 @@ fn exact_create_argv_private_store_and_contained_outputs() {
             offset: 5,
             limit: 3
         }),
-        AgentReply::Refused(_)
+        AgentReply::SecretWithheld
     ));
     symlink(&store, a.path("state/outputs/3/leak")).unwrap();
     symlink(a.path("state"), a.path("state/outputs/3/up")).unwrap();
@@ -1258,7 +1258,7 @@ fn older_writer_names_still_screen_a_shared_tree() {
                 limit: 1,
             },
         ] {
-            assert!(matches!(a.call(cmd), AgentReply::Refused(_)));
+            assert!(matches!(a.call(cmd), AgentReply::SecretWithheld));
         }
     }
     a.write("state/outputs/1/result", "safe");
@@ -1504,13 +1504,13 @@ fn secret_windows_touch_only_requested_bytes_and_cover_names() {
     for offset in 2..5 {
         assert!(matches!(
             a.call(read(&l, "result", offset, 1)),
-            AgentReply::Refused(_)
+            AgentReply::SecretWithheld
         ));
     }
     a.write("state/outputs/1/abc", "x");
     assert!(matches!(
         a.call(AgentCommand::OutputManifest { attempt: l.attempt }),
-        AgentReply::Refused(_)
+        AgentReply::SecretWithheld
     ));
 }
 

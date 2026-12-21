@@ -510,11 +510,20 @@ fn cli_snapshot_without_git_warnings_and_secret_boundaries() {
     f.write("code/secret.yaml", &format!("{IMAGE}secrets: [HF_TOKEN]\n"));
     f.write("fault", "exit:0");
     f.write(&format!("{:056x}{:08x}.log", 1, 1), SECRET);
-    f.call(&["run", "--local", "-f", "secret.yaml", "--json"], 0);
+    let run = f.call(&["run", "--local", "-f", "secret.yaml", "--json"], 0);
+    assert!(String::from_utf8_lossy(&run.stderr).contains("literal secret"));
     assert!(f.path("received").exists());
-    f.call(&["logs", "1"], 1);
+    let screened = |command| {
+        let out = f.call(&[command, "1"], 1);
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains("withheld") && msg.contains("literal secret"));
+        assert!(!msg.contains("HF_TOKEN") && !msg.contains(SECRET));
+    };
+    screened("logs");
     f.write("state/outputs/1/result", SECRET);
-    f.call(&["fetch", "1"], 1);
+    screened("fetch");
+    f.write(&format!("state/outputs/1/{SECRET}"), "safe");
+    screened("fetch");
     assert!(!f.path("code/job-1/result").exists());
     f.json(&["show", "1"]);
     f.json(&["list"]);

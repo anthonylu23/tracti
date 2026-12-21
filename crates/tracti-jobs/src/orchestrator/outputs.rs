@@ -36,6 +36,9 @@ impl Orchestrator {
             {
                 Ok(m)
             }
+            AgentReply::SecretWithheld => Err(ApiError::forbidden(
+                "worker withheld the manifest because a path contains a literal secret",
+            )),
             AgentReply::NotFound => Err(ApiError::not_found("no retained outputs")),
             _ => Err(ApiError::unavailable("invalid worker manifest")),
         }
@@ -55,6 +58,9 @@ impl Orchestrator {
         };
         match self.retained_call(attempt, cmd)? {
             AgentReply::OutputChunk(c) if c.valid_for(query) => Ok(c),
+            AgentReply::SecretWithheld => Err(ApiError::forbidden(
+                "worker withheld output containing a literal secret",
+            )),
             AgentReply::NotFound => Err(ApiError::not_found("no such retained output")),
             _ => Err(ApiError::unavailable("invalid worker output chunk")),
         }
