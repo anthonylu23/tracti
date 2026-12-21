@@ -28,8 +28,6 @@ struct Execution {
     dispatched: i64,
     started: Option<i64>,
     finished: Option<i64>,
-    worker_started: Option<i64>,
-    worker_finished: Option<i64>,
     closed: Option<i64>,
     state: AttemptState,
     cpus: u32,
@@ -48,18 +46,10 @@ impl Execution {
             | AttemptState::Failed
             | AttemptState::Cancelled
             | AttemptState::ManuallyLost
-            | AttemptState::ForcedLost => {
-                let (Some(start), Some(end), Some(exit)) =
-                    (self.worker_started, self.worker_finished, self.finished)
-                else {
-                    return 0;
-                };
-                // Never subtract observations made on different clocks.
-                // Place the worker duration at the converted exit.
-                let elapsed = end.saturating_sub(start).max(0);
-                let from = exit.saturating_sub(elapsed).max(self.dispatched);
-                w.duration(from, exit)
-            }
+            | AttemptState::ForcedLost => self
+                .started
+                .zip(self.finished)
+                .map_or(0, |(start, end)| w.duration(start, end)),
             _ => 0,
         }
     }
@@ -118,32 +108,13 @@ impl History {
         let closed = old
             .and_then(|a| a.closed)
             .or_else(|| (self.state.finished() || self.state == JobState::Queued).then_some(at));
-        let dispatched: i64 = r.get("dispatched")?;
-        let started: Option<i64> = r.get("started")?;
-        let finished: Option<i64> = r.get("finished")?;
-        // A cancellation intent or a lost reply can carry forward one
-        // endpoint. Before migration 10 the event itself held raw readings.
-        let worker_started = r
-            .get::<_, Option<i64>>("worker_started")?
-            .or_else(|| old.and_then(|a| a.worker_started))
-            .or(started);
-        let worker_finished = r
-            .get::<_, Option<i64>>("worker_finished")?
-            .or_else(|| old.and_then(|a| a.worker_finished))
-            .or(finished);
-        let received = r.get::<_, Option<i64>>("received")?.unwrap_or(at);
-        let elapsed = worker_started
-            .zip(worker_finished)
-            .map_or(0, |(start, end)| end.saturating_sub(start).max(0));
         self.attempts.insert(
             number,
             Execution {
                 node: r.get("node")?,
-                dispatched,
-                started: started.map(|t| t.min(received).max(dispatched)),
-                finished: finished.map(|t| bound_exit(dispatched, received, t, elapsed)),
-                worker_started,
-                worker_finished,
+                dispatched: r.get("dispatched")?,
+                started: r.get("started")?,
+                finished: r.get("finished")?,
                 closed,
                 state: field(r, r.as_ref().column_index("attempt_state")?)?,
                 cpus: r.get("cpus")?,
@@ -220,11 +191,9 @@ impl Db<'_> {
             projects: BTreeMap::new(),
             nodes: BTreeMap::new(),
         };
-        let mut stmt = self.0.prepare(
-            "SELECT a.*, w.worker_started, w.worker_finished, w.received
-                      FROM job_accounting a LEFT JOIN worker_times w USING(seq)
-                      ORDER BY a.job,a.seq",
-        )?;
+        let mut stmt = self
+            .0
+            .prepare("SELECT * FROM job_accounting ORDER BY job,seq")?;
         let mut rows = stmt.query([])?;
         let mut row = rows.next()?;
         while let Some(first) = row {

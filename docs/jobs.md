@@ -252,10 +252,10 @@ can replace an uncertain result with a confirmed one. If a worker later
 confirms both times for a lost attempt, the report includes its runtime.
 The job stays lost and keeps its original finish order.
 
-The worker's own clock measures completed runtime. The queue adjusts
-timestamps to its clock when it receives a reply. A delayed reply can
-shift a run near a range boundary. Older workers omit the clock sample,
-so their placement within a range is less precise.
+Stats use the same fixed start and end as the queue display.
+Each time can be off by the delay of the reply carrying it, or by the
+full interval between its lower bound and receipt if the worker clock
+steps before the reply or an older worker omits its clock sample.
 
 The queue keeps accounting history across output expiry and `jobs rm`.
 An upgrade includes jobs still present at migration time. Jobs removed

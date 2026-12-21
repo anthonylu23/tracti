@@ -770,31 +770,32 @@ submission keys and worker credentials. Previously removed jobs have no
 remaining spec or attempts to backfill and are skipped. Subsequent output
 collection and removal leave this history intact.
 
-For each accepted container observation that changes state, the same
-transaction stores the worker's original start and exit readings, when
-present, in `worker_times` under the event sequence. It also saves the
-worker's reply time and the queue's receipt time. These rows survive
-removal. Earlier `job_accounting` events retain the raw worker timestamps
-recorded before migration 10.
+On a state change, fence acknowledgement or changed raw start while
+running, the same transaction appends the worker's raw readings, sample
+and queue receipt to `worker_times` under the event sequence. This
+evidence survives removal. Contradictory readings never replace a
+confirmed endpoint. Migration 11 normalizes the unreleased accounting
+drafts once, using the first observation when available and dispatch
+when a copied endpoint has no known observation.
 
 Launch, Inspect, Wait, Stop and Fence replies carry an optional
-`AgentResponse.worker_now` sampled after the operation. For each exchange
-the queue adds `receipt time − worker_now` to the worker timestamps.
-Capture receipt before checking enrollment or waiting for other nodes.
-With stable clocks the residual placement error is bounded by the round
-trip of that exchange, plus millisecond rounding. An older v1 reply
-without a sample uses the raw times with the same bounds. Its clock
-offset remains unknown.
+`AgentResponse.worker_now` sampled after the operation. Capture receipt
+before checking enrollment or waiting for other nodes. For each endpoint
+use the first accepted reply reporting it. Add that reply's
+`receipt − worker_now` to the reading, or use the raw reading when an
+older v1 worker omits the sample. Clamp start between dispatch and
+receipt, and exit between start (dispatch if absent) and receipt.
+If the queue clock moves backwards past the lower bound, use that
+bound. A start first reported after an exit cannot exceed that exit.
 
-Keep the first converted start between dispatch and observation. Live
-time runs from that start through the earlier of the query end and now.
-For a completed interval subtract the two raw readings on the worker
-clock and place that duration immediately before the converted exit.
-When necessary move an early exit forward just enough to avoid charging
-before dispatch. Never move it beyond receipt. A clock jump that makes
-the measured duration longer than dispatch through receipt limits the
-charge to that span. Different reply delays can shift the interval
-relative to the first live start.
+With stable clocks a sampled reading can be off by the delay of the
+reply carrying it, plus millisecond rounding. Clamping a delayed start
+can also move an earlier exit forward to that start. If the worker
+clock steps between an event and its reply, or a sample is missing,
+error can span the clamp window. Each endpoint is written once.
+Subsequent events copy the stored interval. Stats intersect this same
+interval shown by `get` and `list` with the query range, without
+recomputing offsets or substituting later event times.
 
 Fold the history in job and sequence order. A later observation replaces
 the previous one for that attempt. Count a job once per project and once

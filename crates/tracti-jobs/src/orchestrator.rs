@@ -1072,7 +1072,7 @@ fn retryable_refusal(reason: PendingReason) -> bool {
     )
 }
 
-/// A repeated observation of the same state needs no new event.
+/// A changed raw start is evidence even if the attempt is still running.
 fn observe(
     db: &Db<'_>,
     record: &mut Record,
@@ -1097,10 +1097,14 @@ fn observe(
         },
         Err(_) => (JobState::Uncertain, AttemptState::Uncertain),
     };
-    if record.job.state == job {
-        return Ok(());
+    if record.job.state != job {
+        record.change(job, attempt)?;
+    } else {
+        let Ok(c) = observation else { return Ok(()) };
+        if db.last_worker_start(c.attempt)? == c.started_at.map(|t| t.timestamp_millis()) {
+            return Ok(());
+        }
     }
-    record.change(job, attempt)?;
     match observation {
         Ok(c) => db.save_observation(
             record,

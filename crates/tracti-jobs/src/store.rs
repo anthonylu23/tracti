@@ -58,6 +58,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     "ALTER TABLE nodes ADD COLUMN capacity TEXT;",
     include_str!("store/accounting.sql"),
     include_str!("store/worker_times.sql"),
+    include_str!("store/intervals.sql"),
 ];
 
 #[derive(Clone)]
@@ -146,22 +147,19 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    fn local_ms(self, raw: DateTime<Utc>) -> i64 {
+    fn normalize(self, raw: DateTime<Utc>, floor: DateTime<Utc>) -> Result<DateTime<Utc>> {
         let received = self.received.timestamp_millis();
         let offset = self
             .worker_now
             .map_or(0, |worker| received - worker.timestamp_millis());
-        (raw.timestamp_millis() + offset).min(received)
+        // If the queue clock rolled back past dispatch or the known
+        // start, the lower bound wins, even if it is later than receipt.
+        time(
+            (raw.timestamp_millis() + offset)
+                .min(received)
+                .max(floor.timestamp_millis()),
+        )
     }
-}
-
-// A legacy worker can place its entire interval before dispatch. Move
-// its exit just far enough to fit the measured duration, never past the
-// response that confirmed it. The same bounds apply to backfilled events.
-fn bound_exit(dispatched: i64, received: i64, exit: i64, elapsed: i64) -> i64 {
-    exit.max(dispatched.saturating_add(elapsed))
-        .min(received)
-        .max(dispatched)
 }
 
 pub(crate) struct Observation {
@@ -601,6 +599,21 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Compare raw readings only. Network jitter changes the offset even
+    /// when the container reports the same start on every inspection.
+    pub fn last_worker_start(&self, id: AttemptId) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT w.worker_started FROM job_accounting h JOIN worker_times w USING(seq)
+             WHERE h.job=? AND h.number=? AND w.worker_started IS NOT NULL
+             ORDER BY h.seq DESC LIMIT 1",
+                params![i64::try_from(id.job.0)?, id.number],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The public attempt and accounting event use queue time. Preserve the
     /// original readings alongside this exact event, even after job removal.
     pub fn save_observation(
@@ -618,37 +631,19 @@ impl Db<'_> {
             .attempts
             .last_mut()
             .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
-        let dispatched = a.dispatched_at.timestamp_millis();
         let finished = exit.as_ref().map(|e| e.finished_at.timestamp_millis());
-        // Keep the first confirmed start. A slower exit exchange must
-        // not move it past the earlier observation.
-        if let Some(start) = started_at
-            && a.started_at.is_none()
+        if a.started_at.is_none()
+            && let Some(raw) = started_at
         {
-            a.started_at = Some(time(receipt.local_ms(start).max(dispatched))?);
+            let start = receipt.normalize(raw, a.dispatched_at)?;
+            // An older fence may already have confirmed just the exit.
+            a.started_at = Some(a.exit.as_ref().map_or(start, |e| start.min(e.finished_at)));
         }
-        if let Some(mut exit) = exit {
-            let start = match started_at {
-                Some(t) => Some(t.timestamp_millis()),
-                // Older Stop and Fence replies carry only an exit. Look
-                // up the first start on the worker's own clock.
-                None if a.started_at.is_some() => Some(self.0.query_one(
-                    "SELECT coalesce(w.worker_started,h.started) FROM job_accounting h
-                     LEFT JOIN worker_times w USING(seq)
-                     WHERE h.job=? AND h.number=? AND h.started IS NOT NULL
-                     ORDER BY h.seq LIMIT 1",
-                    params![i64::try_from(a.id.job.0)?, a.id.number],
-                    |r| r.get::<_, i64>(0),
-                )?),
-                None => None,
-            };
-            let elapsed = start.map_or(0, |t| (exit.finished_at.timestamp_millis() - t).max(0));
-            exit.finished_at = time(bound_exit(
-                dispatched,
-                receipt.received.timestamp_millis(),
-                receipt.local_ms(exit.finished_at),
-                elapsed,
-            ))?;
+        if a.exit.is_none()
+            && let Some(mut exit) = exit
+        {
+            exit.finished_at =
+                receipt.normalize(exit.finished_at, a.started_at.unwrap_or(a.dispatched_at))?;
             a.exit = Some(exit);
         }
         self.save(record, now, None)?;

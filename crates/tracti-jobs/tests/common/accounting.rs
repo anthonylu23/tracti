@@ -274,15 +274,8 @@ fn legacy_clock_bounds_and_absent_stop_start() {
         assert_eq!(stats(&q).nodes["node"].core_ms, 40);
         remote.set(skew + 140);
         q.cancel(id).unwrap();
-        assert_eq!(
-            q.get(id).unwrap().attempts[0]
-                .exit
-                .as_ref()
-                .unwrap()
-                .finished_at,
-            at(140)
-        );
-        assert_eq!(stats(&q).nodes["node"].core_ms, 40);
+        let end = if skew < 0 { 100 } else { 140 };
+        check_interval(&dir, &q, id, 100, Some(end), (end - 100) as u128);
         w.0.next_launch(LaunchFault::LoseAfter);
         let lost = q.submit(&request("legacy-lost")).unwrap().id;
         q.tick().unwrap();
@@ -291,12 +284,12 @@ fn legacy_clock_bounds_and_absent_stop_start() {
         q.resolve_lost(attempt(lost)).unwrap();
         let a = &q.get(lost).unwrap().attempts[0];
         assert!(a.started_at.is_none() && a.exit.is_some());
-        assert_eq!(stats(&q).nodes["node"].core_ms, 40);
+        assert_eq!(stats(&q).nodes["node"].core_ms, (end - 100) as u128);
     }
 }
 
 #[test]
-fn exit_sample_places_the_worker_duration_and_preserves_raw_evidence() {
+fn delayed_exit_preserves_first_start_and_raw_evidence() {
     let dir = tempdir().unwrap();
     let local = Time::default();
     let remote = Time::default();
@@ -312,12 +305,12 @@ fn exit_sample_places_the_worker_duration_and_preserves_raw_evidence() {
     remote.set(1260);
     local.set(290);
     q.tick().unwrap();
-    assert_eq!(stats(&q).nodes["node"].core_ms, 120);
+    check_interval(&dir, &q, id, 100, Some(250), 150);
     let range = JobStatsQuery {
         since: Some(at(100)),
         until: Some(at(150)),
     };
-    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 20);
+    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 50);
     let a = &q.get(id).unwrap().attempts[0];
     assert_eq!(a.started_at, Some(at(100)));
     assert_eq!(a.exit.as_ref().unwrap().finished_at, at(250));
@@ -331,7 +324,7 @@ fn exit_sample_places_the_worker_duration_and_preserves_raw_evidence() {
     );
     drop(db);
     let q = local.open(&dir, w);
-    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 20);
+    assert_eq!(q.stats(&range).unwrap().nodes["node"].core_ms, 50);
 }
 
 #[test]
@@ -358,7 +351,7 @@ fn fence_supplies_both_times_after_missing_launch() {
 }
 
 #[test]
-fn v8_backfills_nonzero_retry_on_another_node_and_splits_wait() {
+fn retry_on_another_node_splits_wait() {
     let dir = tempdir().unwrap();
     let time = Time::default();
     let a = time.worker();
@@ -390,13 +383,6 @@ fn v8_backfills_nonzero_retry_on_another_node_and_splits_wait() {
     time.set(270);
     q.tick().unwrap();
     drop(q);
-    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    db.execute_batch(
-        "DROP TRIGGER append_accounting; DROP VIEW accounting_event;
-        DROP TABLE worker_times; DROP TABLE job_accounting; PRAGMA user_version=8;",
-    )
-    .unwrap();
-    drop(db);
     let q = reopen();
     let full = stats(&q);
     let first = &full.nodes["a"];
@@ -425,32 +411,323 @@ fn v8_backfills_nonzero_retry_on_another_node_and_splits_wait() {
     assert_eq!(stats(&reopen()), full);
 }
 
-#[test]
-fn contradictory_clock_jump_cannot_accrue_compute_after_closure() {
+// Check the attempt, the retained accounting row and both public reads.
+// All fixtures here contain one job, one attempt and a one-core reservation.
+fn check_interval(
+    dir: &TempDir,
+    q: &Orchestrator,
+    id: JobId,
+    start: i64,
+    end: Option<i64>,
+    ms: u128,
+) {
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    for sql in [
+        "SELECT started,finished FROM attempts",
+        "SELECT started,finished FROM job_accounting WHERE number=1 ORDER BY seq DESC LIMIT 1",
+    ] {
+        let pair: (i64, Option<i64>) = db
+            .query_one(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        assert_eq!(
+            pair,
+            (
+                at(start).timestamp_millis(),
+                end.map(|e| at(e).timestamp_millis())
+            )
+        );
+    }
+    let detail = q.get(id).unwrap();
+    let list = q.list().unwrap();
+    for a in [
+        &detail.attempts[0],
+        list[0]
+            .summary
+            .as_ref()
+            .unwrap()
+            .last_attempt
+            .as_ref()
+            .unwrap(),
+    ] {
+        assert_eq!(a.started_at, Some(at(start)));
+        assert_eq!(a.exit.as_ref().map(|e| e.finished_at), end.map(at));
+        assert!(at(start) >= a.dispatched_at);
+    }
+    let full = stats(q);
+    assert_eq!(full.nodes["node"].core_ms, ms);
+    assert_eq!(full.projects["alpha"].core_ms, ms);
+    assert_eq!(full.nodes["node"].memory_byte_ms, ms << 32);
+}
+
+struct LaunchReply {
+    worker: Arc<FakeWorker>,
+    local: Time,
+    sample: i64,
+    receipt: i64,
+}
+impl Worker for LaunchReply {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let mut reply = self.worker.call(request)?;
+        if matches!(reply.reply, AgentReply::Launched { .. }) {
+            reply.worker_now = Some(at(self.sample));
+            self.local.set(self.receipt);
+        }
+        Ok(reply)
+    }
+}
+
+fn step_during_execution(step: i64) {
     let dir = tempdir().unwrap();
-    let time = Time::default();
+    let local = Time::default();
     let remote = Time::default();
-    let w = remote.worker();
-    let q = time.open(&dir, w.clone());
-    let id = q.submit(&request("jump")).unwrap().id;
-    time.set(100);
+    let worker = remote.worker();
+    let q = local.open(
+        &dir,
+        Arc::new(LaunchReply {
+            worker: worker.clone(),
+            local: local.clone(),
+            sample: 10,
+            receipt: 10,
+        }),
+    );
+    let id = q.submit(&request("step")).unwrap().id;
+    remote.set(10);
+    q.tick().unwrap(); // dispatch at 0
+    remote.set(20 + step);
+    worker.finish(attempt(id), 0);
+    remote.set(100 + step);
+    local.set(100);
     q.tick().unwrap();
-    remote.set(500);
-    time.set(200);
-    w.finish(attempt(id), 0);
-    q.tick().unwrap();
-    let closed = stats(&q).nodes["node"].core_ms;
-    time.set(2000);
-    assert_eq!(stats(&q).nodes["node"].core_ms, closed);
-    assert_eq!(
+    check_interval(&dir, &q, id, 10, Some(20), 10);
+    // Fixed clock, same ledger snapshot. Split strictly inside the run.
+    let slice = |a, b| {
         q.stats(&JobStatsQuery {
-            since: Some(at(200)),
-            until: None
+            since: Some(at(a)),
+            until: Some(at(b)),
         })
         .unwrap()
-        .nodes
-        .get("node")
-        .map_or(0, |t| t.core_ms),
-        0
+        .nodes["node"]
+            .clone()
+    };
+    let (left, right, whole) = (slice(0, 13), slice(13, 100), slice(0, 100));
+    assert_eq!((left.core_ms, right.core_ms), (3, 7));
+    assert_eq!(left.core_ms + right.core_ms, whole.core_ms);
+    assert_eq!(
+        left.memory_byte_ms + right.memory_byte_ms,
+        whole.memory_byte_ms
     );
+}
+#[test]
+fn worker_clock_steps_forward() {
+    step_during_execution(40);
+}
+#[test]
+fn worker_clock_steps_backward() {
+    step_during_execution(-40);
+}
+
+#[test]
+fn delayed_launch_prompt_exit_and_queue_rollback() {
+    for (receipt, observed, expected) in [(215, 220, 210), (90, 95, 100)] {
+        let dir = tempdir().unwrap();
+        let local = Time::default();
+        let remote = Time::default();
+        let worker = remote.worker();
+        let q = local.open(
+            &dir,
+            Arc::new(LaunchReply {
+                worker: worker.clone(),
+                local: local.clone(),
+                sample: 115,
+                receipt,
+            }),
+        );
+        let id = q.submit(&request("delay")).unwrap().id;
+        local.set(100);
+        remote.set(110);
+        q.tick().unwrap();
+        remote.set(120);
+        worker.finish(attempt(id), 0);
+        remote.set(220);
+        local.set(observed);
+        q.tick().unwrap();
+        local.set(300);
+        check_interval(&dir, &q, id, expected, Some(expected), 0);
+        drop(q);
+        check_interval(
+            &dir,
+            &local.open(&dir, worker),
+            id,
+            expected,
+            Some(expected),
+            0,
+        );
+    }
+}
+
+#[test]
+fn repeated_running_and_cancel_intent_keep_first_start_after_upgrade() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let worker = time.worker();
+    let q = time.open(
+        &dir,
+        Arc::new(LaunchReply {
+            worker: worker.clone(),
+            local: time.clone(),
+            sample: 150,
+            receipt: 150,
+        }),
+    );
+    let id = q.submit(&request("upgrade")).unwrap().id;
+    time.set(100);
+    q.tick().unwrap();
+    worker.set_online(false);
+    time.set(200);
+    q.tick().unwrap();
+    worker.set_online(true);
+    time.set(300);
+    q.tick().unwrap();
+    drop(q);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch("DROP TABLE worker_times; PRAGMA user_version=9;")
+        .unwrap();
+    for table in ["attempts", "job_accounting"] {
+        db.execute(
+            &format!("UPDATE {table} SET started=? WHERE started IS NOT NULL"),
+            [at(1000).timestamp_millis()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    time.set(400);
+    let q = time.open(&dir, worker.clone()).serving();
+    check_interval(&dir, &q, id, 150, None, 250);
+    assert_eq!(q.cancel(id).unwrap().state, JobState::CancelRequested);
+    check_interval(&dir, &q, id, 150, None, 250);
+    drop(q);
+    check_interval(&dir, &time.open(&dir, worker), id, 150, None, 250);
+}
+
+#[test]
+fn lost_rearmed_fence_and_contradictory_ack_cannot_extend_exit() {
+    struct Reappeared(Arc<FakeWorker>);
+    impl Worker for Reappeared {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut reply = self.0.call(request)?;
+            match &mut reply.reply {
+                AgentReply::Inventory(i) => {
+                    for c in &mut i.containers {
+                        c.exit = None;
+                    }
+                }
+                AgentReply::Fenced {
+                    started_at,
+                    exit: Some(e),
+                    ..
+                } => {
+                    *started_at = Some(at(400));
+                    e.finished_at = at(600);
+                }
+                _ => {}
+            }
+            Ok(reply)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let q = local.open(&dir, w.clone());
+    let id = q.submit(&request("rearm")).unwrap().id;
+    local.set(100);
+    remote.set(100);
+    q.tick().unwrap();
+    w.set_online(false);
+    local.set(150);
+    q.tick().unwrap();
+    q.force_resolve_lost(attempt(id)).unwrap();
+    w.set_online(true);
+    local.set(200);
+    remote.set(500);
+    q.tick().unwrap();
+    held(&q, 0, false);
+    check_interval(&dir, &q, id, 100, Some(200), 100);
+    drop(q);
+    let q = local.open(&dir, Arc::new(Reappeared(w.clone())));
+    local.set(500);
+    w.lose_next_stop_reply();
+    q.tick().unwrap();
+    held(&q, 0, true);
+    check_interval(&dir, &q, id, 100, Some(200), 100);
+    local.set(600);
+    remote.set(600);
+    q.tick().unwrap();
+    held(&q, 0, false);
+    check_interval(&dir, &q, id, 100, Some(200), 100);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let evidence: [i64;4] = db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times ORDER BY seq DESC LIMIT 1",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
+    assert_eq!(
+        evidence,
+        [400, 600, 600, 600].map(|n| at(n).timestamp_millis())
+    );
+}
+
+#[test]
+fn changed_running_reading_is_evidence_only_and_receipt_precedes_application() {
+    struct Revised(Arc<FakeWorker>, Time);
+    impl Worker for Revised {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut reply = self.0.call(request)?;
+            if let AgentReply::Inventory(i) = &mut reply.reply
+                && let Some(c) = i.containers.first_mut()
+            {
+                c.started_at = Some(at(125));
+                self.1.set(200);
+            }
+            Ok(reply)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let worker = Arc::new(Revised(w.clone(), local.clone()));
+    let ms = local.0.clone();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [("node".into(), worker as Arc<dyn Worker>)].into(),
+        Arc::new(move || {
+            // Receipt at 200, but reconciliation cannot run until 500.
+            let n = ms.load(SeqCst);
+            if n == 200 {
+                ms.store(500, SeqCst);
+            }
+            at(n)
+        }),
+    )
+    .unwrap();
+    q.add_node(&node("node")).unwrap();
+    let id = q.submit(&request("revised")).unwrap().id;
+    local.set(100);
+    remote.set(100);
+    q.tick().unwrap();
+    remote.set(160);
+    q.tick().unwrap();
+    check_interval(&dir, &q, id, 100, None, 400);
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let evidence: [i64; 3] = db
+        .query_one(
+            "SELECT worker_started,worker_now,received FROM worker_times ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+        )
+        .unwrap();
+    assert_eq!(evidence, [125, 160, 200].map(|n| at(n).timestamp_millis()));
+    remote.set(170);
+    w.finish(attempt(id), 0);
+    remote.set(190);
+    q.tick().unwrap();
+    check_interval(&dir, &q, id, 100, Some(180), 80);
 }
