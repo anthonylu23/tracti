@@ -11,6 +11,16 @@ use std::{
 };
 use tracti_model::jobs::*;
 
+// A concurrent fork can retain the open file description briefly after
+// close. Explicitly unlock so the next entry for this digest can be swept.
+struct DigestLock(File);
+
+impl Drop for DigestLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) fn upload(
     root: &Path,
     hash: &str,
@@ -20,7 +30,7 @@ pub(super) fn upload(
 ) -> Result<AgentReply> {
     let dir = root.join("artifacts");
     fs::create_dir_all(&dir)?;
-    let lock = super::operation_lock(&dir.join(format!("{hash}.lock")))?;
+    let lock = DigestLock(super::operation_lock(&dir.join(format!("{hash}.lock")))?);
     let spool = dir.join(format!("{hash}.part"));
     let dest = dir.join(hash);
     // A parallel transfer may already have published and retired the
@@ -161,6 +171,7 @@ pub(super) fn expire(
         if lock.try_lock().is_err() {
             continue;
         }
+        let _guard = DigestLock(lock);
         let ttl = retention.max(60);
         let Ok(modified) = item.metadata().and_then(|m| m.modified()) else {
             continue;
@@ -208,4 +219,27 @@ fn worker_expiry_is_inclusive_at_the_exact_grace_or_retention_cutoff() {
         expire(root.path(), Some(&keep), retention, cutoff);
         assert!(!tree.exists() && !part.exists() && !unpack.exists());
     }
+}
+
+#[test]
+fn sweep_can_reacquire_a_digest_even_with_an_inherited_descriptor() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("artifacts");
+    fs::create_dir(&dir).unwrap();
+    let hash = "a".repeat(64);
+    let tree = dir.join(&hash);
+    fs::create_dir(&tree).unwrap();
+    File::open(&tree)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let guard = DigestLock(super::operation_lock(&dir.join(format!("{hash}.lock"))).unwrap());
+    let inherited = guard.0.try_clone().unwrap();
+    let sweep = || expire(root.path(), Some(&Default::default()), 0, SystemTime::now());
+    sweep();
+    assert!(tree.exists());
+    drop(guard);
+    sweep();
+    assert!(!tree.exists());
+    drop(inherited);
 }
