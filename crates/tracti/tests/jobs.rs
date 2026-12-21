@@ -243,6 +243,61 @@ impl Drop for Cleanup {
     }
 }
 
+// Verify any positive attribution against the full Docker id before collection.
+// An absent event or a false flag alone cannot disprove an OOM kill.
+fn check_memory_kill(guard: &Cleanup, attempt: AttemptId, exit: &ExitStatus) {
+    let ids = guard.list();
+    assert_eq!(ids.len(), 1);
+    let id = &ids[0];
+    let inspect = docker(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{.Id}} {{.Name}} {{.State.OOMKilled}}",
+        id,
+    ]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let state = String::from_utf8(inspect.stdout).unwrap();
+    let identity = format!("{id} /{} ", attempt.container_name());
+    let killed = state
+        .trim()
+        .strip_prefix(&identity)
+        .expect("wrong container");
+    match exit.oom_evidence {
+        OomEvidence::Unknown => assert!(!exit.oom),
+        OomEvidence::Inspect => {
+            assert!(exit.oom);
+            assert_eq!(killed, "true");
+        }
+        OomEvidence::Event => {
+            assert!(exit.oom);
+            let events = docker(&[
+                "events",
+                "--since",
+                "1m",
+                "--until",
+                &chrono::Utc::now().to_rfc3339(),
+                "--filter",
+                "type=container",
+                "--filter",
+                &format!("container={id}"),
+                "--filter",
+                "event=oom",
+                "--format",
+                "{{.Action}} {{.Actor.ID}}",
+            ]);
+            let expected = format!("oom {id}");
+            assert!(
+                events.status.success()
+                    && String::from_utf8_lossy(&events.stdout)
+                        .lines()
+                        .any(|line| line == expected),
+                "no matching event for {id}"
+            );
+        }
+    }
+}
+
 #[test]
 fn real_docker_cpu_worker() {
     if std::env::var("TRACTI_TEST_DOCKER").as_deref() != Ok("1") {
@@ -277,19 +332,18 @@ printf abcdef >&2"#,
         meta.uid(),
         meta.gid()
     );
-    for (i, script) in [
+    let scripts = [
         ok.as_str(),
         "set -e; mkdir /outputs/d; touch /outputs/d/f; chmod 0500 /outputs/d; exit 17",
         r#"exec awk 'BEGIN { s="0123456789"; for (i=0;i<24;i++) s=s s; print length(s) }'"#,
         "trap 'exit 23' TERM; touch /outputs/ready; sleep 3 & wait",
         "trap '' TERM; touch /outputs/ready; exec sleep 5",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    let mut jobs = first..;
+    let mut run = |i: usize| {
         let l = launch(
-            first + i as u64,
-            script,
+            jobs.next().unwrap(),
+            scripts[i],
             (i == 0).then(|| archive.clone()),
             "network: none",
         );
@@ -365,35 +419,17 @@ printf abcdef >&2"#,
         }) else {
             panic!()
         };
+        assert_eq!(c.attempt, attempt);
+        assert_eq!(c.name, attempt.container_name());
+        assert_eq!(c.digest, digest);
         let exit = c.exit.unwrap();
-        eprintln!("case {i} exit evidence {exit:?}");
+        eprintln!("case {i} job {} exit evidence {exit:?}", attempt.job.0);
         if i == 2 {
-            let ids = guard.list();
-            assert_eq!(ids.len(), 1);
-            let events = docker(&[
-                "events",
-                "--since",
-                "1m",
-                "--until",
-                &chrono::Utc::now().to_rfc3339(),
-                "--filter",
-                "type=container",
-                "--filter",
-                &format!("container={}", ids[0]),
-                "--filter",
-                "event=oom",
-                "--format",
-                "{{.Action}} {{.Actor.ID}}",
-            ]);
-            eprintln!(
-                "filtered oom history available {} matching {}",
-                events.status.success(),
-                String::from_utf8_lossy(&events.stdout)
-                    .lines()
-                    .any(|line| line == format!("oom {}", ids[0]))
-            );
+            check_memory_kill(&guard, attempt, &exit);
+        } else {
+            assert!(!exit.oom, "case {i}: {exit:?}");
+            assert_eq!(exit.oom_evidence, OomEvidence::Unknown);
         }
-        assert_eq!(exit.oom, i == 2, "case {i}: {exit:?}");
         assert_eq!(exit.code, [0, 17, 137, 23, 137][i]);
         if i == 1 {
             let d = agent.path(&format!("state/outputs/{}/d", attempt.job.0));
@@ -450,6 +486,19 @@ printf abcdef >&2"#,
                 .exists()
         );
         assert!(guard.list().is_empty());
+        exit.oom
+    };
+    for i in 0..scripts.len() {
+        if i == 2 {
+            // Docker can miss both signals. Each retry has a new job id,
+            // after the preceding container and its outputs were collected.
+            assert!(
+                (0..3).any(|_| run(i)),
+                "no OOM evidence in three fresh containers"
+            );
+        } else {
+            run(i);
+        }
     }
 }
 

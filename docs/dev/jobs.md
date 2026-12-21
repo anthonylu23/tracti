@@ -1047,4 +1047,7 @@ removal. Its opt-in real Docker test uses the already installed BusyBox
 image. The CPU contract tests run with both the in-memory worker and a fake
 Docker executable. The CLI suite exercises fresh agent processes. Set
 `TRACTI_TEST_DOCKER=1` for its optional real BusyBox test. It uses a unique
-controller label, serial containers and a cleanup guard.
+controller label, serial containers and a cleanup guard. Every memory
+kill must exit 137. Docker can miss both OOM signals, so the test requires
+positive evidence for the exact container in at least one of up to three
+fresh trials. Non-memory cases must have no positive OOM evidence.
