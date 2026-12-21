@@ -25,16 +25,26 @@ are local only. Neither the CLI nor the agent opens the usage database
 for job commands. `--remote` is an error.
 
 On Linux the CLI gives `serve_with_background` a startup callback.
-After every usage listener binds, an enabled orchestrator takes the
-exclusive scheduler lock and starts a dedicated thread. No handlers are
-added. The thread ticks immediately, then at a configurable interval
-(default two seconds) or on a local queue change. Successful client
-mutations send empty nonblocking Unix datagrams to an abstract address
-derived from the canonical queue directory. The datagram carries no
-job data or authority. Missed wakeups cost at most the next periodic
-inspection. Failed ticks produce a fixed diagnostic and retry after
-250 ms, doubling to 30 seconds. Dropping the guard signals both waits,
-joins the thread and releases the lock. An in-flight tick can finish.
+After the usage listeners bind, a companion thread loads the settings
+and opens the queue independently of HTTP startup. Missing, unreadable
+or invalid settings produce one diagnostic. Valid disabled settings
+create no queue. If the scheduler lock is held, log once and retry every
+500 ms until takeover or shutdown. No HTTP routes are added.
+
+The owner ticks immediately, then every `tick_ms` (default two seconds)
+or on a local queue change. Clients send nonblocking empty Unix datagrams
+to `orchestrator/wake.sock` inside the private directory. A pinned
+`/proc/self/fd` alias handles long paths. The owner can replace a stale
+socket, drains a bounded batch of hints at once and falls back to periodic
+ticks when binding fails. No hint carries job data or authority.
+Failed ticks log a fixed diagnostic and back off from 250 ms to 30 seconds.
+
+Dropping the guard requests shutdown, wakes waits, joins the scheduler
+and releases its lock. Check shutdown between worker calls, including
+artifact chunks, and immediately before each launch. Classify the reply
+of a launch already sent as usual. Mark unsent dispatches `not_sent`
+and requeue durably. Other running containers continue. Pending jobs
+need another owner. Restart the scheduler after upgrading the binary.
 
 `run --local` pins placement and drives the entire queue while it owns
 the lock. When another scheduler owns it, a standby connection checks
@@ -50,7 +60,9 @@ one deadline. Stdin closes after the request. Require exactly one bounded
 newline-terminated response, matching protocol and request id, EOF and a
 successful exit. Local frame rejection precedes delivery. Spawn failure is
 `Unreachable`. A stall, partial line, malformed or oversized reply or
-abnormal exit is `Lost`. Kill and reap asynchronously on I/O failure.
+abnormal exit is `Lost`. Kill the owned process group on timeout
+or pipe failure and reap the direct child. The Docker daemon may already
+have received an operation.
 Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
 the requested wait for Wait, 120 for Inspect, Collect, Logs and final
 artifact chunks, and 60 for other requests.
@@ -128,6 +140,12 @@ explicit files relative to the job directory and record `no-git`. Both
 cases are dirty. File reads are independent, so concurrent edits can
 produce a mixed snapshot.
 
+On Linux, Git metadata queries use `/usr/bin/git` with a 60-second
+deadline per call. Listings are bounded to 8 MiB and other metadata to
+16 KiB. A failed discovery with an enclosing `.git` marker is an error.
+The batch blob reader has a 120-second deadline, bounded headers and
+exact lengths from the pinned listing.
+
 Sort paths by UTF-8 bytes. Write only regular ustar entries with zero
 uid, gid and mtime, modes 0644 or 0755, and two zero records. Check
 archive size including padding and entry count before reading contents.
@@ -135,24 +153,39 @@ Reject `.git` components and enforce the worker's path rules. Limits
 report the five largest files. Credential warnings print escaped paths.
 See [Snapshot wire format](#snapshot-wire-format) for worker validation.
 
-Before submit, `JobsApi::put_artifact` accepts sequential `ArtifactChunk`
-requests of up to 64 KiB decoded. Offset zero restarts a partial upload.
-A per-digest file lock protects each write. Verify the final SHA-256,
-sync and atomically rename under `snapshots/`. A published digest is
-immutable. A tick probes `HasArtifact` and sends missing archives through
-bounded `PutArtifact` calls, once per eligible worker and digest per tick.
-Only staged snapshots can enter the reservation transaction. Transfer
-failure, interruption and concurrently arriving jobs leave no launch
-attempt. A new tick can start over from offset zero. Snapshot caches on
-both sides persist beyond job removal.
+For a snapshot, `JobsApi::preflight` checks the resolved digest, key and
+cap before upload. An identical retry skips upload. Submit rechecks
+inside its write transaction and requires a published local archive for
+a new snapshot job. `put_artifact` accepts up to 64 KiB of decoded bytes
+per call. Compare any overlapping prefix before appending. Identical
+chunks can replay without truncating another upload. A directory lock
+serializes queue publication and eviction. Verify SHA-256, sync and
+rename under `snapshots/`. The worker uses a separate lock per digest.
+
+A tick probes `HasArtifact` and sends missing archives through bounded
+`PutArtifact` calls, once per eligible worker and digest per tick. Only
+staged snapshots can enter the reservation transaction. Transfer failure
+or interruption leaves the job queued with no launch attempt.
+
+Before staging, expire archives at the retention age unless a job still
+references them for dispatch or collection. Recheck references under
+the SQLite writer lock. The worker checks age on Inspect under
+`launch.lock` and tries the digest lock without waiting. New accepted
+records include the mounted snapshot digest or an empty image-only
+marker. Preserve trees for all accepted records. A legacy accepted record
+without mount information or an unfinished Collecting record pins all
+trees. Worker presence checks refresh the tree age. Partial uploads and
+abandoned extractions expire after at least 60 seconds or the configured
+retention, whichever is longer. No aggregate storage cap is enforced.
 
 ## Durable state and transitions
 
 `Orchestrator::open` uses `jobs.db` in the supplied directory. The queue
 has its own migrations, SQLite `user_version`, foreign keys, WAL and
 `synchronous=FULL`. Migration 1 is frozen. Migration 2 appends collection
-state and a removal marker to `jobs`. Writes use immediate transactions. Read-only
-operations use deferred transactions on the same connection. The queue
+state and a removal marker to `jobs`. Migration 3 appends OOM evidence
+to attempts, defaulting to unknown. Writes use immediate transactions.
+Read-only operations use deferred transactions on the same connection. The queue
 never syncs.
 
 The queue row binds the controller and stores project cursors and a request
@@ -189,9 +222,13 @@ the handle. Only scheduler handles take these locks. API calls can proceed durin
 No database transaction or connection lock spans a worker call.
 
 Each tick retries pending stops, runs due collections, inspects workers
-including exited containers, recovers forced fences and stages eligible
-snapshots. It reconciles outstanding attempts and chooses placements in
-stable order. It validates each complete launch envelope before committing
+including exited containers and recovers forced fences. If the number of
+removed job tombstones changed during inspection, discard the sample
+and reconcile on the next wake or tick. Otherwise reconcile outstanding
+attempts first, then stage eligible snapshots. Re-read the queue, node
+identities, drain status and reservations before choosing placements in
+stable order. A staging skip joins the waiting set on each fitting node,
+so later dispatches count toward the bypass limit. It validates each complete launch envelope before committing
 the batch. It commits reservations **before sending any launch**. A launch
 reply can change job state only while its dispatch is current.
 
@@ -206,7 +243,13 @@ reply can change job state only while its dispatch is current.
 - Identity includes worker id, attempt, deterministic name
   `tracti-<job>-a<attempt>`, digest and reservation. Conflicting or orphan
   inventory blocks the node. Adopt a matching running or exited container.
-  A zero exit without OOM succeeds. Other exits fail.
+  A zero exit without positive OOM evidence succeeds. Other exits fail.
+  Docker OOM detection is best effort. Use a positive `State.OOMKilled`
+  flag. For exit 137 without that flag, query bounded OOM event history
+  for the verified full container id and recheck the flag if needed.
+  Events can age out and a signal alone is ambiguous. The legacy `oom`
+  bool remains a positive indicator. Additive `oom_evidence` reports
+  `inspect` or `event`, defaulting to `unknown` for absent evidence.
 - A worker refusal under the launch lock fences that attempt against later
   delivery. A capacity refusal (pressure, CPU or memory pool, free memory,
   GPU busy or GPU evidence) fails the attempt and returns the job to the
@@ -275,7 +318,9 @@ for that worker id. Planning never sends a fence.
 `JobsApi::output_manifest` and `read_output` route by the attempt's durable
 worker identity. Validate the echoed attempt, manifest bounds and digest
 syntax, and check each chunk's length, progress and next offset. The CLI
-refuses truncated manifests. Fetch walks pinned directories, rejects
+refuses truncated manifests and sums sizes in u128 before any writes.
+The default maximum is 10 GiB, adjustable with `--max-size`. The target
+tree must be private to the writer and remain in place. Fetch walks pinned directories, rejects
 symlinks and mount crossings beneath the target, writes a new private
 file in its destination directory and verifies its size and optional
 digest. Publish with no-replace rename unless forced. Atomicity is per
@@ -291,10 +336,13 @@ An explicit `JobsApi::remove` requests collection immediately. A matching
 `OutputCleanupFailed` records the optional errno in `JobDetail.collection`.
 Retry on later ticks even after early removal failed. A failed removal
 keeps the job visible. Repeat it after cleanup succeeds. Other ambiguous
-replies leave collection outstanding. Protocol 1 returns `NotFound` both
-on completed collection replay and for an externally vanished container.
-The scheduler retires that attempt. In the latter case it cannot
-establish that external removal cleaned the output directory.
+replies leave collection outstanding. Only `Collected` confirms worker
+cleanup for a sent, accepted attempt. Replay of a completed Collect with
+matching digest returns `Collected`. On Collect, `NotFound` means the
+worker has no record or the container is absent without proof of exit
+or fencing. It cannot authorize removal. A matching durable fence or a
+journaled exit permits cleanup even if the container vanished. Keep
+the protocol at version 1.
 
 Removal drops attempt data, clears resolved input and context and hides
 the row. Keep the id and submitter/key tombstone to prevent resurrection
@@ -433,8 +481,9 @@ also refer to the original bytes.
   decoding.
   A bulk transport may replace chunk reads later.
 - Collect acknowledges a retained exited container after the caller has
-  durably recorded its outcome. Collect, Wait and Logs on missing or
-  already collected attempts return `not_found` without changing state.
+  durably recorded its outcome. Matching completed collection replays
+  return `collected`. Wait and Logs on missing or already collected
+  attempts return `not_found` without changing state.
   Missing outputs also return `not_found`. See [retention](#output-access-and-retention).
 
 The synthetic tests in `crates/tracti-jobs/tests` exercise these contracts,
@@ -509,6 +558,9 @@ pre-integration test journals. Use matching builds for protocol 1.
   Log and output reads, hashing, artifact uploads and output cleanup run
   outside this lock. Reads discard results if the job changed meanwhile.
   A per-job file lock serializes stop, fence and collection for that job.
+  After collection, unlink it while holding both locks if only fences
+  and retirement markers remain. Waiters check the inode link count
+  under both locks and reopen a retired lock before doing any work.
 - `journal.json` stores a 128-bit random worker id, enrolled controller
   and an entry per deterministic attempt name. Each change writes a
   temporary file, syncs it, renames it and syncs the directory. Failure
@@ -539,7 +591,7 @@ pre-integration test journals. Use matching builds for protocol 1.
 - Collect accepts a matching exited, dead or removing container. It records
   `Collecting` before `docker rm --volumes` and completion after output
   cleanup. A retry can finish cleanup even after the container vanished.
-  Completed collection returns `not_found` on repetition. Protocol 1 has
+  Completed collection returns `collected` on repetition. Protocol 1 has
   no output retention switch. The last retained attempt's collection
   removes the job's shared output directory. Cleanup pins directories
   with `openat2`, restores owner permissions on worker-owned directories
@@ -630,8 +682,8 @@ Send uncompressed tar as sequential chunks of the raw archive. Use
 UTF-8 relative ustar paths, regular files and directories, with at least
 two zero records at the end and only zero padding thereafter. Omit the
 root entry and leading `./`. Directory names may end in one slash.
-The SHA-256 covers every archive byte including padding. Offset zero
-restarts a partial upload in `artifacts/<sha256>.part`. Only a verified
+The SHA-256 covers every archive byte including padding. Identical ranges
+can replay in `artifacts/<sha256>.part`. Only a verified
 final chunk can publish a tree at `artifacts/<sha256>/` by atomic rename.
 A per-digest lock protects chunk writes, verification and unpacking.
 Each digest has its own temporary extraction directory.

@@ -41,8 +41,8 @@ All policy sizes in TOML are bytes. The pool caps jobs in aggregate.
 Reserve leaves memory for other work. The numbers shown for the
 orchestrator are its defaults. Both `enabled` flags default to false.
 Set a positive tick interval and bypass limit. Unknown keys fail.
-Restart the scheduler after editing its settings. The worker reloads
-its own policy for every request.
+Restart the scheduler after upgrading Tracti or editing its settings.
+The worker reloads its own policy for every request.
 
 ```sh
 tracti jobs worker
@@ -59,7 +59,10 @@ its enrolled controller.
 For unattended dispatch, start or restart `tracti serve` with your usual
 usage settings. For a loopback-only usage server you can run
 `tracti serve --listen 127.0.0.1:7878`. It still runs the usage service.
-The scheduler starts alongside it when enabled. Local queue commands work
+The scheduler starts alongside it when enabled. A missing, unreadable or
+invalid jobs configuration produces one jobs diagnostic. Usage stays
+available. If a foreground run owns the queue, the server keeps trying
+to take over after the owner exits. Local queue commands work
 without the service. Jobs stay queued until a scheduler runs. A foreground
 `run --local` can drive the queue itself.
 
@@ -145,7 +148,8 @@ tracti jobs fetch 1 --to results
 
 Use the job ID returned by submit. `plan` packages locally and shows
 the resolved input, hashes, eligible nodes and exclusion reasons. It
-makes no reservation or upload. `submit` uploads, then queues the job.
+makes no reservation or upload. Before uploading, `submit` checks your
+key and queue limit. It checks them again when enqueueing.
 Reuse the same key to retry a submission. A different resolved job under
 the same key fails. Without a key each invocation generates a fresh one.
 
@@ -161,9 +165,14 @@ This pins placement to the enrolled local node and streams logs. Ctrl-C
 requests cancellation. If the enabled scheduler has no owner, this command
 drives the **whole queue** until the foreground job finishes. Otherwise
 it follows the existing owner and can take over when that owner stops.
+When a foreground owner exits, it finishes any exchange in progress
+and stops dispatching. Other running containers continue. Queued jobs
+wait for another owner. Start `tracti serve` to continue dispatch and
+reconcile any jobs that finished in the meantime.
 
-`list` shows states and pending reasons. `show ID` adds attempts, events,
-the resolved spec and collection status. `logs ID` reads retained logs.
+`list` shows state, node, exit code and pending reason. `show ID` adds
+attempts, recent events, inputs and collection status. Use `show ID --json`
+for the full detail. `logs ID` reads retained logs.
 Add `--follow` to poll until terminal. Docker rotates logs, so offsets
 can shift. `cancel ID` cancels a queued job immediately or requests a
 fenced stop. `wait ID` polls without driving the queue. Both `wait` and
@@ -171,6 +180,13 @@ fenced stop. `wait ID` polls without driving the queue. Both `wait` and
 failure without a container exit returns 125 and a resolved loss returns
 126. An OOM with exit code zero returns 137. Check the job state to
 distinguish a container that returned the same number.
+
+Out-of-memory detection is best effort. Docker can publish the flag
+late or miss it. For exit 137 without the flag, the worker checks for
+an OOM event for that container, then rechecks the flag if needed. The same code can result from
+a forced stop. Without positive evidence, `show` reports `OOM unknown`.
+In JSON, `oom_evidence` is `inspect`, `event` or `unknown`. The legacy
+`oom` boolean is true for a confirmed OOM. False is inconclusive.
 
 All commands except the protocol endpoint support `--json`. The CLI
 prints the API response. `logs` emits one compact JSON object per chunk
@@ -181,7 +197,12 @@ final job detail on stdout. Successful removals print JSON `null`.
 
 Wait for a stable result before fetching. `fetch ID` defaults to
 `job-ID/`. Use `--to DIR` to choose a directory and `--force` to replace
-regular files. Linked directories and files are refused. The CLI checks
+regular files. **Use a destination only you can write to**, including
+its subdirectories. Keep the tree in place while downloading. The CLI
+creates new directories privately and refuses links. It checks the total
+logical size before creating the destination. The default is 10 GiB.
+To raise it, use `tracti jobs fetch 1 --to results --max-size 20GiB`.
+Allow space for sparse files to expand. The CLI checks
 file sizes and available SHA-256 digests before publishing each file.
 A truncated manifest fails. A late error can leave earlier verified files
 in place. Large files or manifests can exceed the worker's hash budget.
@@ -191,8 +212,14 @@ after the scheduler observes completion. The default is seven days.
 Collection runs while the scheduler is active. `rm ID` requests immediate
 collection and removes a finished job. Its ID and key stay reserved.
 If output cleanup fails, `show` reports the failure and the scheduler
-retries. Fix the filesystem problem, then repeat `rm` if needed. Snapshot
-caches and the worker's fence journal persist.
+retries. Fix the filesystem problem, then repeat `rm` if needed. If a
+container disappears, cleanup requires a recorded exit or a worker fence.
+The queue keeps job details until the worker confirms cleanup.
+
+Unreferenced archives and worker snapshots age out under the retention
+setting. Cleanup runs on scheduler ticks and worker inventory checks.
+Active jobs keep their snapshots. Partials get at least one minute to
+resume. There is no aggregate disk quota. The fence journal persists.
 
 ## Manage the node and resolve uncertainty
 
