@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 
 exe, scenario, tmp = sys.argv[1:]
 root = Path(tmp)
@@ -169,6 +168,14 @@ def lifecycle():
         for cmd in ('put_artifact', 'read_output', 'logs'):
             (one / ('drop-' + cmd)).touch()
         (state / 'fault').write_text('exit:0')
+    # A client credential accidentally named in a source snapshot or in
+    # otherwise public metadata must never reach the spool or container.
+    (code / 'data').write_bytes(b'x' * 65000 + token)
+    call('submit','-f','job.yaml',status=1)
+    (code / 'data').write_bytes(payload)
+    (code / 'leak.yaml').write_text((code / 'job.yaml').read_text() + "env: {PUBLIC: '" + token.decode() + "'}\n")
+    call('submit','-f','leak.yaml',status=1)
+    assert not api('list')
     assert api('plan', '-f', 'job.yaml')['candidates'] == ['main']
     with http.server.HTTPServer(('127.0.0.1', 0), LoseReplies) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
@@ -195,6 +202,8 @@ def lifecycle():
             proxy.shutdown()
             thread.join()
     if not real:
+        calls = [json.loads(line)[2] for line in (state / 'calls').read_text().splitlines()]
+        assert calls.count('logs') == 2  # once per SSH session including replay
         assert LoseReplies.dropped == {'upload', 'submit', 'fetch'}
         assert LoseReplies.offsets[:3] == [0, 65536, 65536]
         records = [line.split() for line in (one / 'requests').read_text().splitlines()]
@@ -254,8 +263,38 @@ def faults():
             assert len(until(job, ['running'])['attempts']) == 1
             assert api('cancel', job)['state'] == 'cancelled'
         api('rm', job)
-    assert len((state / 'starts').read_text().splitlines()) == 3
+    starts = (state / 'starts').read_text().splitlines()
+    assert starts == [f'{job:056x}00000001' for job in range(1, 4)], starts
     (two / 'hold').unlink()
+
+
+def prewrite():
+    # Start with an empty journal and exactly one enrolled route. The
+    # initial inspection cannot answer before the submission and chmod.
+    marker(one / 'held')
+    job = str(api('submit', '-f', 'sleep.yaml')['id'])
+    key = server / 'state/orchestrator/jobs_ed25519'
+    key.chmod(0o640)
+    (one / 'hold').unlink()
+    while True:
+        detail = api('show', job)
+        assert detail['job']['state'] in ('queued', 'dispatching')
+        if detail['attempts'] and detail['attempts'][0]['state'] == 'not_sent':
+            break
+        time.sleep(.02)
+    assert not (state / 'starts').exists()
+    assert 'launch' not in (one / 'requests').read_text()
+    key.chmod(0o600)
+    attempts = until(job, ['running'])['attempts']
+    assert [(a['id']['number'], a['state']) for a in attempts] == [(1, 'not_sent'), (2, 'running')]
+    assert api('cancel', job)['state'] == 'cancelled'
+    api('rm', job)
+    starts = (state / 'starts').read_text().splitlines()
+    calls = [json.loads(line) for line in (state / 'calls').read_text().splitlines()]
+    expected = f'{int(job):056x}00000002'
+    assert [args[-1] for args in calls if args[2] == 'start'] == starts == [expected], starts
+    assert (one / 'requests').read_text().count(' launch ') == 1
+    assert sum(args[2] == 'create' for args in calls) == 1
 
 
 setup()
@@ -286,6 +325,9 @@ try:
         assert reply.status == 404, reply.status
         time.sleep(.02)
     assert url.encode() in call('list', trace=True).stderr
+    # Even with a remote selected, foreground runs look up the local
+    # queue. This client has no local controller and must never enqueue.
+    assert b'local orchestrator' in call('run','--local','-f','job.yaml','--remote',url,status=1).stderr
     credential.chmod(0o640)
     call('list', status=1)
     credential.chmod(0o600)
@@ -296,12 +338,16 @@ try:
     credential.write_bytes(token)
     for bad in ['-bad', 'user@bad\tname', 'user@bad\x01', 'user@' + 'z'*400]:
         call('nodes', 'add', 'box', '--ssh=' + bad, status=1)
+    if scenario == 'prewrite':
+        (one / 'hold').touch()
     api('nodes', 'add', 'main', '--ssh', 'user@one')
     probe = api('nodes')[0]['probe']
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
     assert not (root / 'untrusted').exists()
     if scenario == 'faults':
         faults()
+    elif scenario == 'prewrite':
+        prewrite()
     else:
         lifecycle()
     assert not list((client / 'state').iterdir())

@@ -280,7 +280,7 @@ pub fn run(
             }
             return client(&local, &api, action, json, Some(&api));
         }
-        if !json {
+        if !json || matches!(action, Action::Run { .. }) {
             eprintln!("tracti jobs: local orchestrator");
         }
         return client(&local, &local.open()?, action, json, None);

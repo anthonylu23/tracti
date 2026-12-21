@@ -244,9 +244,14 @@ async fn handle(
     }
     let Path(params) = params.map_err(|_| ApiError::invalid("invalid path"))?;
     let query = req.uri().query().unwrap_or_default().to_owned();
-    let bytes = to_bytes(req.into_body(), MAX_FRAME_BYTES)
-        .await
-        .map_err(|_| ApiError::invalid("invalid or oversized job frame"))?;
+    let invalid = || ApiError::invalid("invalid or oversized job frame");
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(req.into_body(), MAX_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| invalid())?
+    .map_err(|_| invalid())?;
     let api = jobs.0.service.get().ok_or_else(forbidden)?.api.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -257,7 +262,10 @@ async fn handle(
             method,
             params,
             &query,
-            &bytes,
+            Body {
+                bytes: &bytes,
+                credential: &provided.expect("authenticated"),
+            },
         )
     })
     .await
@@ -265,8 +273,26 @@ async fn handle(
     .map_err(Into::into)
 }
 
-fn body<T: DeserializeOwned>(bytes: &[u8]) -> ApiResult<T> {
-    serde_json::from_slice(bytes).map_err(|_| ApiError::invalid("invalid job request body"))
+struct Body<'a> {
+    bytes: &'a [u8],
+    credential: &'a [u8; 64],
+}
+impl Body<'_> {
+    fn screen(&self, data: &[u8]) -> ApiResult<()> {
+        if data.windows(64).any(|part| part == self.credential) {
+            return Err(ApiError::invalid("job body contains a private credential"));
+        }
+        Ok(())
+    }
+
+    fn decode<T: DeserializeOwned + serde::Serialize>(&self) -> ApiResult<T> {
+        let invalid = || ApiError::invalid("invalid job request body");
+        let value: T = serde_json::from_slice(self.bytes).map_err(|_| invalid())?;
+        // Check after decoding so JSON escapes cannot hide a literal
+        // credential in public metadata, including labels and environment.
+        self.screen(&serde_json::to_vec(&value).map_err(|_| invalid())?)?;
+        Ok(value)
+    }
 }
 fn query<T: DeserializeOwned>(text: &str) -> ApiResult<T> {
     serde_html_form::from_str(text).map_err(|_| ApiError::invalid("invalid job query"))
@@ -278,7 +304,7 @@ fn dispatch(
     method: Method,
     params: Params,
     qs: &str,
-    bytes: &[u8],
+    body: Body<'_>,
 ) -> ApiResult<Response> {
     use routes::*;
     let invalid = || ApiError::invalid("invalid job path");
@@ -291,7 +317,7 @@ fn dispatch(
         })
     };
     let submission = || {
-        let mut req: SubmitJob = body(bytes)?;
+        let mut req: SubmitJob = body.decode()?;
         req.context.machine = caller.machine;
         req.context.submitter = caller
             .login
@@ -304,7 +330,9 @@ fn dispatch(
         PLAN => Json(api.plan(&submission()?)?).into_response(),
         PREFLIGHT => Json(api.preflight(&submission()?)?).into_response(),
         ARTIFACT => {
-            api.put_artifact(&body(bytes)?)?;
+            let chunk: ArtifactChunk = body.decode()?;
+            body.screen(&chunk.bytes)?;
+            api.put_artifact(&chunk)?;
             Json(()).into_response()
         }
         JOB if method == Method::DELETE => {
@@ -320,7 +348,7 @@ fn dispatch(
         OUTPUT => Json(api.read_output(attempt()?, &query(qs)?)?).into_response(),
         NODES => Json(api.nodes()?).into_response(),
         NODE if method == Method::PUT => {
-            let input: JobNodeInput = body(bytes)?;
+            let input: JobNodeInput = body.decode()?;
             if input.name != *param("name")? {
                 return Err(invalid());
             }

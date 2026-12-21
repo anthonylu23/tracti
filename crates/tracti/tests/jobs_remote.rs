@@ -38,3 +38,8 @@ fn real_docker_remote_cli() {
         run("real");
     }
 }
+
+#[test]
+fn prewrite_failure_queues_a_fresh_attempt_without_a_duplicate() {
+    run("prewrite");
+}

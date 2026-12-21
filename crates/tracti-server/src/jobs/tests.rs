@@ -306,6 +306,12 @@ fn limits_rotation_and_slow_calls_leave_usage_available() {
         .0,
         400
     );
+    let leak = json!({"name":"box","ssh":format!("user@{}", "a".repeat(64))});
+    assert_eq!(
+        f.raw("PUT", "jobs/nodes/box", local, &cred, &leak.to_string())
+            .0,
+        400
+    );
     let oversized =
         json!({"sha256":"0".repeat(64),"offset":0,"bytes":"YWFh".repeat(21846),"last":true});
     assert_eq!(
