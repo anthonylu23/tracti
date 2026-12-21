@@ -5,7 +5,7 @@ mod cli;
 mod evidence;
 mod files;
 mod journal;
-mod process;
+pub(crate) mod process;
 
 use crate::host::Settings;
 use crate::{

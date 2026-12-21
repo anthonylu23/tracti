@@ -96,7 +96,7 @@ fn drain<R: AsFd + Read, T>(
     result
 }
 
-pub(super) fn output(
+pub(crate) fn output(
     cmd: &mut Command,
     deadline: Instant,
     limit: usize,

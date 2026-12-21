@@ -72,14 +72,6 @@ impl ProcessWorker {
         // The agent loops until EOF.
         drop(writer);
         while Instant::now() < deadline {
-            #[cfg(test)]
-            if self
-                .script
-                .as_ref()
-                .is_some_and(|p| p.with_extension("expired").exists())
-            {
-                break;
-            }
             if !eof {
                 match reader.read(&mut buf) {
                     Ok(0) => eof = true,
@@ -98,7 +90,8 @@ impl ProcessWorker {
                 if status.success() && output.pop() == Some(b'\n') && !output.contains(&b'\n') {
                     return Ok(output);
                 }
-                return Err(io::ErrorKind::InvalidData.into());
+                // Already reaped. An empty response fails JSON decoding.
+                return Ok(Vec::new());
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -132,15 +125,33 @@ impl Worker for ProcessWorker {
         }
         input.push(b'\n');
         let deadline = Instant::now() + budget(&request.command);
-        let mut child = self.command().spawn().map_err(|_| Unreachable)?;
-        let Ok(bytes) = self.exchange(&mut child, &input, deadline) else {
+        let child = self.command().spawn().map_err(|_| Unreachable)?;
+        self.receive(child, &input, deadline, request.request_id)
+    }
+}
+
+impl ProcessWorker {
+    fn receive(
+        &self,
+        mut child: Child,
+        input: &[u8],
+        deadline: Instant,
+        request_id: u64,
+    ) -> Result<AgentResponse, TransportError> {
+        use TransportError::Lost;
+        let Ok(bytes) = self.exchange(&mut child, input, deadline) else {
+            // No wait has consumed the leader on this path. Its id cannot
+            // have been reused by another process group.
+            use rustix::process::{Pid, Signal, kill_process_group};
+            if let Some(group) = Pid::from_raw(child.id() as i32) {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
             let _ = child.kill();
-            // Even SIGKILL can be delayed by kernel I/O.
-            let _ = thread::Builder::new().spawn(move || child.wait());
+            let _ = child.wait();
             return Err(Lost);
         };
         let response: AgentResponse = serde_json::from_slice(&bytes).map_err(|_| Lost)?;
-        if response.protocol != JOBS_AGENT_PROTOCOL || response.request_id != request.request_id {
+        if response.protocol != JOBS_AGENT_PROTOCOL || response.request_id != request_id {
             return Err(Lost);
         }
         Ok(response)
@@ -151,6 +162,56 @@ impl Worker for ProcessWorker {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn deadline_terminates_descendants_and_reaps_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent");
+        fs::write(
+            &script,
+            r#"import os,time
+if os.fork()==0:
+    print(os.getpid(),flush=True)
+time.sleep(60)
+"#,
+        )
+        .unwrap();
+        let worker = ProcessWorker {
+            executable: "/usr/bin/python3".into(),
+            script: Some(script),
+        };
+        let mut child = worker.command().spawn().unwrap();
+        let leader = child.id();
+        let mut line = String::new();
+        use std::io::BufRead;
+        io::BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid = line.trim().parse::<u32>().unwrap();
+        assert_eq!(
+            worker.receive(
+                child,
+                b"{}\n",
+                Instant::now() + Duration::from_millis(10),
+                0
+            ),
+            Err(TransportError::Lost)
+        );
+        assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
+        while let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+            if status.contains("State:\tZ") || status.contains("State:\tX") {
+                break;
+            }
+            // A surviving descendant would still have the sleep syscall.
+            assert!(
+                !status.contains("State:\tS")
+                    || status
+                        .lines()
+                        .any(|l| l.starts_with("ShdPnd:") && l.ends_with("0100"))
+            );
+            thread::yield_now();
+        }
+    }
 
     #[test]
     fn only_one_complete_bounded_response_and_a_clean_exit_count() {
@@ -175,7 +236,6 @@ mod tests {
             "print(reply); print(reply)",
             "print(reply); sys.exit(1)",
             "print(reply.replace('5','6'))",
-            "print(reply, flush=True); open(sys.argv[0]+'.expired','w'); time.sleep(600)",
             "print(reply)",
         ] {
             let script = format!(
@@ -193,7 +253,6 @@ reply='{{"protocol":1,"request_id":5,"reply":"enrolled"}}'
             } else {
                 assert_eq!(result, Err(TransportError::Lost), "{body}");
             }
-            let _ = fs::remove_file(dir.path().join("agent.expired"));
         }
         req.controller_id = "a".repeat(MAX_FRAME_BYTES);
         assert_eq!(agent.call(req), Err(TransportError::InvalidFrame));
@@ -213,6 +272,29 @@ mod recovery {
         fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
             if matches!(req.command, AgentCommand::Launch(_)) {
                 self.0.call(req.clone())?;
+                if fs::read_to_string(self.1.script.as_ref().unwrap())
+                    .unwrap()
+                    .contains("ready")
+                {
+                    let mut child = self.1.command().spawn().unwrap();
+                    let input = serde_json::to_vec(&req).unwrap();
+                    child.stdin.as_mut().unwrap().write_all(&input).unwrap();
+                    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+                    let mut ready = [0; 6];
+                    child
+                        .stdout
+                        .as_mut()
+                        .unwrap()
+                        .read_exact(&mut ready)
+                        .unwrap();
+                    assert_eq!(&ready, b"ready\n");
+                    return self.1.receive(
+                        child,
+                        &[],
+                        Instant::now() + Duration::from_millis(10),
+                        req.request_id,
+                    );
+                }
                 return self.1.call(req);
             }
             self.0.call(req)
@@ -225,7 +307,7 @@ mod recovery {
             "print('oops')",
             "sys.stdout.write('{')",
             "print('x'*1048577)",
-            "open(sys.argv[0]+'.expired','w'); time.sleep(600)",
+            "print('ready',flush=True); time.sleep(600)",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("agent");
@@ -234,7 +316,7 @@ mod recovery {
                 format!(
                     r#"#!/usr/bin/python3
 import os,sys,time
-sys.stdin.read()
+sys.stdin.readline()
 with open(sys.argv[0]+'.fds','w') as out:
     for fd in os.listdir('/proc/self/fd'):
         try: print(os.readlink('/proc/self/fd/'+fd),file=out)

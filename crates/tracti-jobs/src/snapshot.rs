@@ -6,10 +6,11 @@ use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
 
@@ -34,8 +35,9 @@ pub fn job_file(path: &Path) -> Result<String> {
 }
 
 fn git(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new("/usr/bin/git");
     cmd.current_dir(root)
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -47,10 +49,41 @@ fn git(root: &Path) -> Command {
     cmd
 }
 
+fn metadata(root: &Path, args: &[&str]) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let limit = if matches!(args.first(), Some(&"ls-files" | &"ls-tree")) {
+        8 << 20
+    } else {
+        16384
+    };
+    crate::docker::process::output(
+        git(root).args(args),
+        Instant::now() + Duration::from_secs(60),
+        limit,
+    )
+    .context("Git metadata unavailable or exceeds time or output limit")
+}
+
+// Explicit outside-Git packaging is allowed only when discovery found
+// no repository marker, including a broken worktree link.
+fn outside_git(directory: &Path) -> Result<bool> {
+    let ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES").unwrap_or_default();
+    for parent in directory.ancestors() {
+        if parent != directory && std::env::split_paths(&ceiling).any(|p| p == parent) {
+            break;
+        }
+        match parent.join(".git").symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 fn query(root: &Path, args: &[&str]) -> Result<String> {
-    let out = git(root).args(args).output()?;
-    ensure!(out.status.success(), "cannot read Git snapshot metadata");
-    String::from_utf8(out.stdout).context("Git paths must be UTF-8")
+    let (status, out) = metadata(root, args)?;
+    ensure!(status.success(), "cannot read Git snapshot metadata");
+    String::from_utf8(out).context("Git paths must be UTF-8")
 }
 
 #[derive(PartialEq, Eq)]
@@ -147,7 +180,21 @@ fn working(root: &File, tracked: &str, include: &[String]) -> Result<Entries> {
 
 // One batch reader avoids a process per file and never passes a pathname
 // or a blob on argv. Pin every read to the original commit's object ids.
-struct Blobs(Child, BufReader<ChildStdout>);
+struct TimedReader(ChildStdout, Instant);
+impl Read for TimedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while Instant::now() < self.1 {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                r => return r,
+            }
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+struct Blobs(Child, BufReader<TimedReader>);
 impl Blobs {
     fn new(root: &Path) -> Result<Self> {
         let mut child = git(root)
@@ -156,14 +203,33 @@ impl Blobs {
             .stdout(Stdio::piped())
             .spawn()?;
         let stdout = child.stdout.take().unwrap();
-        Ok(Self(child, BufReader::new(stdout)))
+        let batch = Self(
+            child,
+            BufReader::new(TimedReader(
+                stdout,
+                Instant::now() + Duration::from_secs(120),
+            )),
+        );
+        use rustix::fs::fcntl_setfl;
+        fcntl_setfl(&batch.1.get_ref().0, OFlags::NONBLOCK)?;
+        fcntl_setfl(batch.0.stdin.as_ref().unwrap(), OFlags::NONBLOCK)?;
+        Ok(batch)
     }
     fn read(&mut self, oid: &str, n: u64) -> Result<Vec<u8>> {
-        writeln!(self.0.stdin.as_mut().unwrap(), "{oid}")?;
-        let mut header = String::new();
-        self.1.read_line(&mut header)?;
         ensure!(
-            header == format!("{oid} blob {n}\n"),
+            oid.len() <= 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid Git object id"
+        );
+        self.0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{oid}\n").as_bytes())?;
+        let expected = format!("{oid} blob {n}\n");
+        let mut header = vec![0; expected.len()];
+        self.1.read_exact(&mut header)?;
+        ensure!(
+            header == expected.as_bytes(),
             "missing or inconsistent Git blob"
         );
         let mut bytes = vec![0; n as usize];
@@ -249,11 +315,9 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
         .context("missing job file directory")?
         .to_owned();
     let head = source.mode == SourceMode::Head;
-    let location = git(&directory)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    let (root, commit, tracked) = if location.status.success() {
-        let path = String::from_utf8(location.stdout)?;
+    let (status, location) = metadata(&directory, &["rev-parse", "--show-toplevel"])?;
+    let (root, commit, tracked) = if status.success() {
+        let path = String::from_utf8(location)?;
         let root = Path::new(path.strip_suffix('\n').context("invalid Git root")?).to_owned();
         ensure!(directory.starts_with(&root), "job file outside repository");
         let commit = match query(&root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
@@ -261,10 +325,12 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
             Err(_)
                 if !head
                     && query(&root, &["symbolic-ref", "-q", "HEAD"]).is_ok()
-                    && git(&root)
-                        .args(["show-ref", "--head", "--verify", "--quiet", "HEAD"])
-                        .status()?
-                        .code()
+                    && metadata(
+                        &root,
+                        &["show-ref", "--head", "--verify", "--quiet", "HEAD"],
+                    )?
+                    .0
+                    .code()
                         == Some(1) =>
             {
                 "unborn".into()
@@ -278,6 +344,10 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
         };
         (root, commit.trim().to_owned(), tracked)
     } else {
+        ensure!(
+            status.code() == Some(128) && outside_git(&directory)?,
+            "Git repository discovery failed"
+        );
         ensure!(
             !head && !source.include.is_empty(),
             "outside Git, specify source.include files or use source.mode: none"
@@ -390,6 +460,20 @@ mod tests {
         run(&["commit", "-qm", "initial"]);
         fs::write(dir.path().join("job.yaml"), "ignored").unwrap();
         dir
+    }
+
+    #[test]
+    fn broken_git_discovery_and_excessive_metadata_fail_closed() {
+        let dir = repo();
+        let output = "x".repeat(20000);
+        assert!(metadata(dir.path(), &["rev-parse", "--", &output]).is_err());
+        fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: broken").unwrap();
+        let source = Source {
+            include: vec!["one".into()],
+            ..Default::default()
+        };
+        assert!(package(&dir.path().join("job.yaml"), &source).is_err());
     }
 
     #[test]
