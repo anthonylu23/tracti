@@ -25,7 +25,7 @@ struct Agent {
 
 impl Agent {
     fn new(real: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let docker = dir.path().join("docker");
         fs::write(&docker, FAKE).unwrap();
         fs::set_permissions(docker, fs::Permissions::from_mode(0o700)).unwrap();
