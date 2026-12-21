@@ -164,35 +164,56 @@ pub async fn serve_on(
             .with_graceful_shutdown(stopped)
             .await;
     };
-    let mut active = jobs.activation();
-    if *active.borrow() {
-        return crate::jobs::serve(listener, router(state), stopped).await;
-    }
-    // While the companion opens its DB, run the same usage-only Axum
-    // service as a disabled installation. Never publish jobs to a socket
-    // accepted without the connection budget and HTTP header timer.
     let mut usage = state.clone();
     usage.jobs = None;
     let app = router(usage).into_make_service_with_connect_info::<SocketAddr>();
-    let socket = listener.into_std()?;
-    let previous = tokio::net::TcpListener::from_std(socket.try_clone()?)?;
-    let mut switching = active.clone();
-    let shutdown = state.stopped();
-    let original = axum::serve(previous, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! { _=shutdown=>(), _=switching.wait_for(|v|*v)=>() }
-        })
+    // Hand over the listener, never an accepted connection. Existing usage
+    // connections drain normally and cannot enter jobs without ingress limits.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let startup = StartupListener {
+        listener: Some(listener),
+        enabled: jobs.activation(),
+        send: Some(send),
+    };
+    // TapIo supplies Axum's standard SocketAddr ConnectInfo implementation.
+    use axum::serve::ListenerExt;
+    let original = axum::serve(startup.tap_io(|_| {}), app)
+        .with_graceful_shutdown(stopped)
         .into_future();
     let enabled = async move {
-        tokio::select! {
-            _=state.stopped()=>return Ok(()),
-            _=active.wait_for(|v| *v)=>(),
+        if let Ok(listener) = receive.await {
+            crate::jobs::serve(listener, router(state.clone()), state.stopped()).await?;
         }
-        let listener = tokio::net::TcpListener::from_std(socket)?;
-        crate::jobs::serve(listener, router(state), stopped).await
+        Ok(())
     };
     let (old, new) = tokio::join!(original, enabled);
     old.and(new)
+}
+
+struct StartupListener {
+    listener: Option<tokio::net::TcpListener>,
+    enabled: watch::Receiver<bool>,
+    send: Option<tokio::sync::oneshot::Sender<tokio::net::TcpListener>>,
+}
+impl axum::serve::Listener for StartupListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener
+            .as_ref()
+            .ok_or(std::io::ErrorKind::NotConnected)?
+            .local_addr()
+    }
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        tokio::select! {
+            biased;
+            _=self.enabled.wait_for(|v|*v)=>{
+                let _=self.send.take().unwrap().send(self.listener.take().unwrap());
+            }
+            pair=axum::serve::Listener::accept(self.listener.as_mut().unwrap())=>return pair,
+        }
+        std::future::pending().await
+    }
 }
 
 /// An [`ApiError`] with its HTTP status.
