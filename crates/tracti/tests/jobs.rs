@@ -1692,3 +1692,41 @@ fn create_verification_and_start_timeouts_preserve_acceptance() {
         );
     }
 }
+
+#[test]
+fn absent_container_stays_charged_after_a_lost_removal_reply() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    a.write("fault", "exit:0");
+    run_job(&a, &l);
+    a.write("fault", "lost-remove");
+    assert_eq!(
+        a.call(collect(&l)),
+        AgentReply::Refused(PendingReason::Unreachable)
+    );
+    assert!(
+        matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i) if i.containers.is_empty())
+    );
+    assert_eq!(a.launch(2, ""), AgentReply::Refused(PendingReason::CpuPool));
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    assert!(matches!(a.launch(3, ""), AgentReply::Launched { .. }));
+}
+
+#[test]
+fn oversized_secret_store_fails_before_create() {
+    let a = Agent::enrolled();
+    let mut text = String::from("HF_TOKEN='private-test-value'\n#");
+    text.push_str(&"x".repeat(MAX_FRAME_BYTES + 1 - text.len()));
+    store(&a, &text);
+    assert_eq!(
+        a.launch(1, "secrets: [HF_TOKEN]"),
+        AgentReply::Refused(PendingReason::Policy)
+    );
+    assert!(!a.calls().iter().any(|args| args[2] == "create"));
+    text.pop();
+    store(&a, &text);
+    assert!(matches!(
+        a.launch(2, "secrets: [HF_TOKEN]"),
+        AgentReply::Launched { .. }
+    ));
+}
