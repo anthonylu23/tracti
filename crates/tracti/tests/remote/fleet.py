@@ -864,9 +864,9 @@ def start_server(bind_port):
 
 serving = start_server(0)
 try:
-    deadline = time.monotonic() + 15
+    startup_deadline = time.monotonic() + 15
     while True:
-        assert serving.poll() is None and time.monotonic() < deadline
+        assert serving.poll() is None and time.monotonic() < startup_deadline
         m = re.search(rb'jobs: listening on 127\.0\.0\.1:(\d+)', (server / 'log').read_bytes())
         if m:
             break
