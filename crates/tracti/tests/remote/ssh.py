@@ -47,10 +47,19 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e
             (host / 'held').touch()
             while (host / 'hold').exists():
                 time.sleep(.02)
+        stall = host / ('stall-' + name)
+        if stall.exists():
+            (host / ('waiting-' + name + '-' + str(os.getpid()))).touch()
+            while stall.exists():
+                time.sleep(.02)
         agent.stdin.write(line)
         agent.stdin.flush()
         result = agent.stdout.readline()
         assert result
+        if name == 'inspect' and (host / 'old').exists():
+            (host / 'old').rename(host / 'captured')
+            while (host / 'captured').exists():
+                time.sleep(.02)
         if name == 'launch' and (host / 'failure').exists():
             fault = (host / 'failure').read_text()
             (host / 'hold').touch()
@@ -64,6 +73,11 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e
         marker = host / ('drop-' + name)
         if offset == 65536 and marker.exists():
             marker.unlink()
+            if name == 'logs':
+                # A complete but mismatched reply cannot advance the cursor.
+                data = json.loads(result)
+                data['request_id'] += 1
+                print(json.dumps(data), flush=True)
             break
         if name == 'read_output' and (host / 'corrupt').exists():
             r = json.loads(result)

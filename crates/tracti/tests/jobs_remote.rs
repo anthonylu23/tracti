@@ -43,3 +43,16 @@ fn real_docker_remote_cli() {
 fn prewrite_failure_queues_a_fresh_attempt_without_a_duplicate() {
     run("prewrite");
 }
+
+#[test]
+fn stalled_stops_collections_and_staging_leave_other_nodes_live() {
+    run("stalls");
+}
+#[test]
+fn replacing_a_route_discards_stale_inventory_and_staging() {
+    run("replace");
+}
+#[test]
+fn ssh_launch_expires_and_fresh_force_probe_preserves_fence() {
+    run("deadline");
+}

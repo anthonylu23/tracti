@@ -65,6 +65,8 @@ code.mkdir()
 enabled=true
 controller_id='{controller}'
 tick_ms=150
+max_queued_per_submitter={1 if scenario=="fake" else 32}
+retention_secs={0 if scenario=='stalls' else 604800}
 """)
 payload = b'payload, not a credential\n' * (12 if real else 10000)
 (code / 'data').write_bytes(payload)
@@ -87,7 +89,7 @@ def environment(host):
                 PATH='/usr/bin:/bin', TRACTI_SSH=str(ssh), TRACTI_TAILSCALE='/usr/bin/false',
                 GIT_CEILING_DIRECTORIES=str(client), TMPDIR=str(root),
                 TRACTI_JOBS_STATE=str(host / 'state'), TRACTI_JOBS_CONFIG=str(host / 'jobs.toml'),
-                TRACTI_DOCKER='/usr/bin/false', TOKIO_WORKER_THREADS='2')
+                TRACTI_TEST_SSH_EXPIRY=str(root/'deadline'), TRACTI_DOCKER='/usr/bin/false', TOKIO_WORKER_THREADS='2')
 
 
 def call(*args, host=client, status=0, trace=False, stdin=None):
@@ -173,11 +175,14 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
     dropped = set()
     offsets = []
     keys = []
+    fault = None
+    received = 0
 
     def log_message(self, *args):
         pass
 
     def forward(self):
+        type(self).received += 1
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         conn = http.client.HTTPConnection('127.0.0.1', port)
         conn.request(self.command, self.path, body, {
@@ -200,11 +205,34 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             self.dropped.add(tag)
             self.close_connection = True
             return
-        self.send_response(response.status)
+        fault = self.fault
+        if fault == 'interrupt' and self.path.endswith('/drain'):
+            assert response.status == 200
+            self.close_connection = True
+            return
+        if fault == 'error':
+            data = json.dumps(dict(kind='internal', message='agent\x1b[2J\r\x07')).encode()
+        elif fault == 'node' and self.path.endswith('/nodes'):
+            nodes = json.loads(data)
+            nodes[0]['name'] = 'main\x1b[2J\r\x07'
+            data = json.dumps(nodes).encode()
+        elif fault in ('job', 'attempt', 'digest') and self.path == '/v1/jobs/1':
+            detail = json.loads(data)
+            if fault == 'job':
+                detail['job']['id'] = 2
+            elif fault == 'attempt':
+                detail['attempts'][0]['id']['job'] = 2
+            else:
+                detail['attempts'][0]['digest'] = '0' * 64
+            data = json.dumps(detail).encode()
+        self.send_response(500 if fault == 'error' else response.status)
         for key in ('x-tracti-job', 'x-tracti-attempt'):
             if value := response.getheader(key):
+                if fault == 'number' and key == 'x-tracti-attempt' and '/output?' in self.path:
+                    value = '99'
                 self.send_header(key, value)
-        self.send_header('Content-Length', str(len(data)))
+        size = 131073 if fault == 'oversize' and '/output?' in self.path else len(data)
+        self.send_header('Content-Length', str(size))
         self.end_headers()
         self.wfile.write(data)
 
@@ -231,6 +259,7 @@ def lifecycle():
         via = ['--remote', f'http://127.0.0.1:{proxy.server_port}']
         try:
             call('list', *via, status=1)
+            assert LoseReplies.received == 0
             call('remote', 'add', via[-1], stdin=token)
             job = api('submit', '-f', 'job.yaml', *via)
             assert job['id'] == 1 and job['context']['submitter'] == 'owner' and job['context']['transport'] == 'loopback'
@@ -248,6 +277,24 @@ def lifecycle():
             manifest = api('fetch', '1', '--to', 'verified', *via)
             assert manifest['files'][0]['sha256']
             assert (code / 'verified/result').read_bytes() == payload
+            if not real:
+                for fault in ('job', 'attempt', 'digest', 'number', 'oversize'):
+                    LoseReplies.fault = fault
+                    err = call('fetch', '1', '--to', fault, *via, status=1).stderr
+                    expected = {'number': b'framing', 'oversize': b'too large'}.get(fault, b'identity mismatch')
+                    assert expected in err, err
+                    assert not (code / fault / 'result').exists()
+                for fault in ('node', 'error'):
+                    LoseReplies.fault = fault
+                    result = call('nodes', *via, status=int(fault == 'error'))
+                    text = result.stderr + result.stdout
+                    assert b'[2J' in text and not any(x in text for x in [b'\x1b', b'\x07', b'\r'])
+                LoseReplies.fault = 'interrupt'
+                msg = call('drain', 'main', *via, status=1).stderr
+                assert b'outcome pending or unknown' in msg
+                assert api('nodes')[0]['draining']
+                api('resume', 'main')
+                LoseReplies.fault = None
         finally:
             proxy.shutdown()
             thread.join()
@@ -282,7 +329,11 @@ def lifecycle():
     call('wait', '2', status=130)
     api('rm', '2')
     assert api('drain', 'main')['draining']
-    job = api('submit', '-f', 'sleep.yaml')
+    job = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner')
+    if not real:
+        local = api('submit', '-f', 'sleep.yaml', '--key', 'shared-owner', host=server)
+        assert local == job
+        assert b'queue limit' in call('submit', '-f', 'sleep.yaml', host=server, status=1).stderr
     assert api('cancel', str(job['id']))['state'] == 'cancelled'
     assert not api('resume', 'main')['draining']
     api('rm', str(job['id']))
@@ -355,6 +406,149 @@ def prewrite():
     assert sum(args[2] == 'create' for args in calls) == 1
 
 
+def waiting(op, count=1):
+    while len(list(one.glob('waiting-' + op + '-*'))) < count:
+        assert serving.poll() is None
+        time.sleep(.02)
+
+
+def healthy():
+    job = str(api('submit','-f','sleep.yaml','--node','other')['id'])
+    assert len(until(job,['running'])['attempts']) == 1
+    assert api('cancel',job)['state'] == 'cancelled'
+    call('wait',job,status=130)
+
+
+def stalls():
+    api('nodes','add','other','--ssh','user@two')
+    job = str(api('submit','-f','sleep.yaml')['id'])
+    until(job,['running'])
+    (one / 'stall-stop').touch()
+    (one / 'stall-collect').touch()
+    cancel = subprocess.Popen([exe,'jobs','cancel',job,'--json'],env=environment(client),
+                              cwd=code,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        # Both the foreground call and the scheduler retry must be pending.
+        waiting('stop',2)
+        assert api('show',job)['job']['state'] == 'cancel_requested'
+        healthy()
+        assert cancel.poll() is None
+        (one / 'stall-stop').unlink()
+        out, _ = cancel.communicate()
+        assert cancel.returncode == 0 and json.loads(out)['state'] == 'cancelled'
+    finally:
+        (one / 'stall-stop').unlink(missing_ok=True)
+        if cancel.poll() is None:
+            cancel.terminate()
+            cancel.wait()
+    waiting('collect')
+    healthy()
+    assert api('show',job)['collection'] == 'retained'
+    (one / 'stall-collect').unlink()
+    (one / 'stall-put_artifact').touch()
+    j = str(api('submit','-f','job.yaml')['id'])
+    waiting('put_artifact')
+    healthy()
+    assert not api('show',j)['attempts']
+    assert api('cancel',j)['state'] == 'cancelled'
+    (one / 'stall-put_artifact').unlink()
+
+
+def replace():
+    marker(one/'captured')
+    # Same ssh destination and worker, different enrollment. Do not use
+    # the sampled inventory even if every worker field still matches.
+    original=api('nodes')[0]['generation']
+    api('nodes','remove','main')
+    (one/'hold').touch()
+    new=api('nodes','add','main','--ssh','user@one')
+    assert original != new['generation']
+    marker(one/'held')
+    job=str(api('submit','-f','sleep.yaml')['id'])
+    (one/'captured').unlink()
+    api('nodes','add','other','--ssh','user@two')
+    healthy()
+    assert not api('show',job)['attempts']
+    api('cancel',job)
+    (one/'stall-put_artifact').touch()
+    (one/'hold').unlink()
+    j=str(api('submit','-f','job.yaml')['id'])
+    waiting('put_artifact')
+    api('nodes','remove','main')
+    api('nodes','remove','other')
+    (two/'hold').touch()
+    api('nodes','add','main','--ssh','user@two')
+    marker(two/'held')
+    (one/'stall-put_artifact').unlink()
+    api('nodes','add','timer','--ssh','user@one')
+    # Progress on timer proves that we crossed scheduler ticks.
+    timer=str(api('submit','-f','sleep.yaml','--node','timer')['id'])
+    until(timer,['running'])
+    assert not api('show',j)['attempts']
+    assert 'put_artifact' not in (two/'requests').read_text()
+    assert (one/'requests').read_text().count(' put_artifact ') == 1
+    api('cancel',timer)
+    api('cancel',j)
+    (two/'hold').unlink()
+
+
+def deadline():
+    api('nodes','add','other','--ssh','user@two')
+    (one/'failure').write_text('hang')
+    job=str(api('submit','-f','sleep.yaml')['id'])
+    marker(one/'hung')
+    healthy()
+    assert api('show',job)['job']['state']=='dispatching'
+    # Expire the still-open launch, without releasing its reply.
+    (root/'deadline').touch()
+    until(job,['uncertain'])
+    (root/'deadline').unlink()
+    (one/'failure').unlink()
+    assert len((state/'starts').read_text().splitlines())==1
+    args=['resolve-lost',job+'.1','--force']
+    prompt=call(*args,status=1,stdin=b'n\n').stderr
+    assert all(x in prompt for x in (b'connection failure',b'timeout',b'host-key failure',b'may still be running'))
+    call(*args,'--yes',status=1)
+    (one/'bad-key').touch()
+    assert api(*args,'--yes')['state']=='forced_lost'
+    assert api('show',job)['attempts'][0]['fence_pending']
+    api('nodes','remove','main')
+    (one/'bad-key').unlink()
+    (one/'hold').unlink()
+    api('nodes','add','main','--ssh','user@one')
+    while api('show',job)['attempts'][0]['fence_pending']:
+        time.sleep(.05)
+    api('rm',job)
+
+
+def locked_defaults():
+    # No request, so no default job state or configuration is opened.
+    poison = str(root / 'untrusted')
+    env = dict.fromkeys(['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+                         'TRACTI_JOBS_CONFIG', 'TRACTI_JOBS_STATE', 'TRACTI_DOCKER'], poison)
+    with (root / 'inherited').open('wb') as inherited:
+        proc = subprocess.Popen([exe, 'jobs', 'agent', '--forced'], cwd=root, umask=0,
+                                env=env, pass_fds=(inherited.fileno(),), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        info = Path('/proc') / str(proc.pid)
+        try:
+            while (info / 'environ').read_bytes():
+                assert proc.poll() is None
+                time.sleep(.01)
+            assert (info / 'cwd').readlink() == Path('/')
+            assert 'Umask:\t0077' in (info / 'status').read_text()
+            for fd in (info / 'fd').iterdir():
+                try:
+                    assert fd.readlink() != root / 'inherited'
+                except FileNotFoundError:
+                    pass
+        finally:
+            stdout, stderr = proc.communicate()
+        assert not stdout and not stderr and proc.returncode == 0
+
+
+if scenario == 'fake':
+    locked_defaults()
 setup()
 if real:
     assert not containers()
@@ -415,13 +609,25 @@ try:
         call('nodes', 'add', 'box', '--ssh=' + bad, status=1)
     if scenario == 'prewrite':
         (one / 'hold').touch()
+    if scenario == 'replace':
+        (one / 'old').touch()
     api('nodes', 'add', 'main', '--ssh', 'user@one')
+    hello = lambda: (one / 'requests').read_text().count(' hello ')
+    before = hello()
     assert 'probe' not in api('nodes')[0]
+    assert hello() == before
     probe = api('nodes', 'probe')[0]['probe']
+    assert hello() == before + 1
     assert probe['enabled'] and probe['enrolled'] and probe['docker'] and probe['protocol'] == 1
     assert not (root / 'untrusted').exists()
     if scenario == 'faults':
         faults()
+    elif scenario == 'replace':
+        replace()
+    elif scenario == 'stalls':
+        stalls()
+    elif scenario == 'deadline':
+        deadline()
     elif scenario == 'prewrite':
         prewrite()
     else:
@@ -431,7 +637,9 @@ try:
     assert not real or not containers()
 finally:
     for host in (one, two):
-        for flag in ('hold', 'hung'):
+        for file in host.glob('stall-*'):
+            file.unlink(missing_ok=True)
+        for flag in ('hold', 'hung','captured'):
             (host / flag).unlink(missing_ok=True)
     serving.terminate()
     serving.wait()
