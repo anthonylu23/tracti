@@ -157,6 +157,20 @@ pub async fn serve_on(
     listener: tokio::net::TcpListener,
     state: ServerState,
 ) -> std::io::Result<()> {
+    // Both accept loops must share one drain budget. A connection can
+    // outlive handoff, and HTTP graceful shutdown waits indefinitely for
+    // a peer that never finishes a request body or reads a response.
+    let stopped = state.stopped();
+    tokio::select! {
+        result = serve_listeners(listener, state) => result,
+        _ = async { stopped.await; tokio::time::sleep(crate::DRAIN).await } => Ok(()),
+    }
+}
+
+async fn serve_listeners(
+    listener: tokio::net::TcpListener,
+    state: ServerState,
+) -> std::io::Result<()> {
     let stopped = state.stopped();
     let Some(jobs) = state.jobs.as_ref() else {
         let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -181,8 +195,14 @@ pub async fn serve_on(
         .with_graceful_shutdown(stopped)
         .into_future();
     let enabled = async move {
-        if let Ok(listener) = receive.await {
-            crate::jobs::serve(listener, router(state.clone()), state.stopped()).await?;
+        tokio::select! {
+            biased;
+            _ = state.stopped() => {}
+            listener = receive => {
+                if let Ok(listener) = listener {
+                    crate::jobs::serve(listener, router(state.clone()), state.stopped()).await?;
+                }
+            }
         }
         Ok(())
     };

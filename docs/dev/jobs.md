@@ -42,7 +42,16 @@ Failed ticks log a fixed diagnostic and back off from 250 ms to 30 seconds.
 
 At server shutdown the HTTP runtime signals the jobs companion while
 connections drain. It waits at most two seconds for the companion,
-including startup. The companion and scheduler share a stop flag with
+including startup. Shutdown also interrupts the wait for listener
+handoff. The original usage listener and the published listener share
+one two-second drain budget. Missing credentials deny requests on an
+already published listener. They do not prevent publication. After the
+companion stops, allow at most two seconds in total for listener and
+background task joins, then two seconds for runtime shutdown. This
+bounds the CLI shutdown waits at six seconds plus scheduling overhead,
+even with an idle socket or an unfinished request. Dropping the owned
+runtime closes remaining connections. An accepted operation may already
+have committed. The companion and scheduler share a stop flag with
 the scheduler's process transport. CLI hosts wake the scheduler and
 allow up to one second for its thread to finish. A detached scheduler
 retains the queue lock while its thread or background worker operations remain

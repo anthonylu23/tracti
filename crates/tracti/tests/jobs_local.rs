@@ -588,6 +588,12 @@ fn serve_stops_a_stalled_jobs_exchange_on_shutdown() {
     serve_case("stalled");
 }
 
+#[test]
+fn serve_exits_on_sigterm_with_an_enrolled_node_before_token_creation() {
+    serve_case("no-token");
+    serve_case("no-token-body");
+}
+
 fn await_stall(f: &Fixture) -> u32 {
     loop {
         if let Ok(pid) = fs::read_to_string(f.path("stall"))
@@ -701,6 +707,7 @@ fn serve_case(case: &str) {
         _ => None,
     };
     match case {
+        "no-token" | "no-token-body" => f.enroll(),
         "stalled" => {
             f.enroll();
             f.write("fault", "stall-inventory");
@@ -721,6 +728,7 @@ fn serve_case(case: &str) {
             "serve",
             "--listen",
             "127.0.0.1:0",
+            "--no-scan",
             "--no-poll",
             "--no-pull",
             "--machine",
@@ -742,7 +750,8 @@ fn serve_case(case: &str) {
         .split_whitespace()
         .next()
         .unwrap();
-    let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{addr}")).unwrap();
+    let addr = format!("127.0.0.1:{addr}");
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
     s.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut reply = String::new();
@@ -759,6 +768,32 @@ fn serve_case(case: &str) {
         f.call(&["wait", "1"], 19);
         f.call(&["rm", "1"], 0);
     }
+    let no_token = case.starts_with("no-token");
+    if no_token {
+        // Routes are published before token creation. Wait for the
+        // handoff instead of relying on a particular startup delay.
+        loop {
+            let mut probe = std::net::TcpStream::connect(&addr).unwrap();
+            probe
+                .write_all(b"GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut reply = String::new();
+            probe.read_to_string(&mut reply).unwrap();
+            if reply.starts_with("HTTP/1.1 403") {
+                break;
+            }
+            assert!(reply.starts_with("HTTP/1.1 404"));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!f.path("state/orchestrator/jobs.token").exists());
+        if case == "no-token-body" {
+            s = std::net::TcpStream::connect(&addr).unwrap();
+            s.write_all(b"PUT /v1/allocations HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n").unwrap();
+            let mut ready = [0; 25];
+            s.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+    }
     let status = format!("/proc/{}/status", child.id());
     while !fs::read_to_string(&status).unwrap().lines().any(|l| {
         l.strip_prefix("SigCgt:")
@@ -771,12 +806,26 @@ fn serve_case(case: &str) {
     if let Some(pid) = stalled {
         wait_for_shutdown(&f, &mut child, pid);
     }
+    if no_token {
+        // Guard a hung child independently of startup and CI load. The
+        // listener unit test checks the precise budget in virtual time.
+        let guard = std::time::Instant::now() + Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= guard {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("server hung in {case}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(s);
+    }
     reader.read_to_string(&mut log).unwrap();
     assert!(child.wait().unwrap().success(), "{case} {log}");
     if case != "stalled" {
         assert_eq!(
             log.matches("tracti jobs:").count(),
-            usize::from(case != "disabled"),
+            usize::from(case != "disabled" && !no_token),
             "{case} {log}"
         );
     }

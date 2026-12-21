@@ -612,3 +612,101 @@ async fn dispatch_timeout_reports_uncertainty_and_retains_the_permit() {
     assert_eq!(routes.0.permits.available_permits(), 31);
     release.send(()).unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_bounds_every_listener_state() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    for case in [
+        "disabled",
+        "unpublished",
+        "no-token",
+        "published",
+        "idle",
+        "handoff",
+        "in-flight",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let engine = Engine::open(EngineOptions {
+            db: Some(home.join("usage.db")),
+            config: Some(home.join("usage.toml")),
+            roots: Some(Roots::under(home)),
+            machine: Some("fixture".into()),
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jobs = JobRoutes::production(&[addr], "local".into());
+        let mut state = ServerState::new(
+            SharedEngine::new(engine),
+            Gate::new(Arc::new(|_| None), vec![]),
+        );
+        if case != "disabled" {
+            state = state.with_jobs(jobs.clone());
+        }
+        let enable = |token| assert!(jobs.enable(Arc::new(Stub::default()), move || token, false));
+        match case {
+            "disabled" | "unpublished" | "handoff" => {}
+            "no-token" => enable(None),
+            _ => enable(Some(TOKEN)),
+        }
+        let task = tokio::spawn(crate::serve_on(listener, state.clone()));
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        match case {
+            "handoff" | "in-flight" | "no-token" => {
+                // Withhold the body after the handler has started reading.
+                // A usage request can also straddle publication.
+                let headers = if case == "in-flight" {
+                    format!("POST /v1/jobs/probe-nodes HTTP/1.1\r\n{}", auth())
+                } else {
+                    "PUT /v1/allocations HTTP/1.1\r\n".to_owned()
+                };
+                conn.write_all(format!("{headers}Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").as_bytes()).await.unwrap();
+                let mut ready = [0; 25];
+                conn.read_exact(&mut ready).await.unwrap();
+                assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+                if case == "handoff" {
+                    enable(Some(TOKEN));
+                }
+            }
+            _ => {
+                conn.write_all(
+                    b"GET /v1/jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut bytes = Vec::new();
+                conn.read_to_end(&mut bytes).await.unwrap();
+                let status = if matches!(case, "disabled" | "unpublished") {
+                    b"404"
+                } else {
+                    b"403"
+                };
+                assert_eq!(&bytes[9..12], status, "{case}");
+                if case == "idle" {
+                    conn = TcpStream::connect(addr).await.unwrap();
+                    // Prove the connection was accepted, then leave it idle.
+                    conn.write_all(b"HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        headers.push(conn.read_u8().await.unwrap());
+                    }
+                    assert!(headers.starts_with(b"HTTP/1.1 403"));
+                }
+            }
+        }
+        // Virtual time covers the shutdown budget only, never startup or network I/O.
+        tokio::time::pause();
+        state.shutdown();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap_or_else(|_| panic!("listener hung on shutdown in {case}"))
+            .unwrap()
+            .unwrap();
+        tokio::time::resume();
+        drop(conn);
+    }
+}

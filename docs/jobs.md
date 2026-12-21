@@ -63,6 +63,9 @@ usage settings. For a loopback-only usage server you can run
 Enabling the scheduler also publishes job routes on eligible listeners.
 Without a token file they deny access. See the [network and credential
 requirements](#more-than-one-machine) before creating one.
+On SIGTERM or Ctrl-C the server allows up to six seconds for shutdown,
+plus scheduling overhead, even with an unfinished request. Check job
+state before retrying an interrupted operation.
 A missing, unreadable or invalid jobs configuration produces one jobs
 diagnostic. Usage stays available. If a foreground run owns the queue,
 the server keeps trying

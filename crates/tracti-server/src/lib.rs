@@ -31,6 +31,8 @@ use tracti_model::api::routes;
 use tracti_model::{DataSource, UpdateEvent, UpdateKind};
 use tracti_sync::PeerConfig;
 
+const DRAIN: Duration = Duration::from_secs(2);
+
 /// How to run the server.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -197,22 +199,29 @@ pub fn serve_with_jobs<G>(
             result
         };
         tokio::pin!(serving);
-        let result = tokio::select! {
-            _ = state.stopped() => {
-                drop(background);
-                serving.await
-            }
-            result = &mut serving => {
-                drop(background);
-                result
-            }
+        let served = tokio::select! {
+            _ = state.stopped() => None,
+            result = &mut serving => Some(result),
         };
         state.shutdown();
-        let _ = scanner.await;
-        let _ = sampler.await;
-        if let Some(p) = pulls {
-            let _ = p.await;
-        }
+        drop(background);
+        // Stop waiting for all listeners and background tasks together.
+        // Dropping the owned runtime closes any remaining connections.
+        let deadline = tokio::time::Instant::now() + DRAIN;
+        let result = match served {
+            Some(result) => result,
+            None => tokio::time::timeout_at(deadline, serving)
+                .await
+                .unwrap_or(Ok(())),
+        };
+        let _ = tokio::time::timeout_at(deadline, async {
+            let _ = scanner.await;
+            let _ = sampler.await;
+            if let Some(p) = pulls {
+                let _ = p.await;
+            }
+        })
+        .await;
         result
     });
     // The file watcher may be mid-wait on a blocking thread; don't wait for it.
