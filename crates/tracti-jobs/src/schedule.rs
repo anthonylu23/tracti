@@ -284,6 +284,9 @@ pub(crate) fn schedule<'a>(
             // missed staging. Leave it queued until the next inspection.
             let staged = fleet[&node.name].artifacts.get(&artifact.sha256);
             if !matches!(staged, Some(Ok(()))) {
+                for (candidate, _) in &candidates.fits {
+                    waiting.entry(candidate.name.clone()).or_default().push(i);
+                }
                 records[i].job.pending = Some(
                     staged
                         .copied()

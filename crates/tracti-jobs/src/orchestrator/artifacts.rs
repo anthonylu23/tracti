@@ -81,6 +81,9 @@ impl Orchestrator {
         }
         let mut offset = 0;
         while offset < size {
+            if self.stopping() {
+                return Err(PendingReason::AwaitingTick);
+            }
             let n = (size - offset).min(MAX_CHUNK_BYTES.into());
             let mut bytes = vec![0; n as usize];
             file.read_exact(&mut bytes).map_err(|_| ArtifactMissing)?;
@@ -103,6 +106,9 @@ impl Orchestrator {
     pub(super) fn stage_queued(&self, fleet: &mut Fleet) -> ApiResult<()> {
         let (records, nodes) = self.store.read(|db| Ok((db.records()?, db.nodes()?)))?;
         for record in &records {
+            if self.stopping() {
+                break;
+            }
             if record.job.state != JobState::Queued {
                 continue;
             }

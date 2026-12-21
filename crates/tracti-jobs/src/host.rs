@@ -284,7 +284,7 @@ impl SchedulerHost {
         drop(queue.acquire()?);
         let directory = queue.directory.clone();
         let socket = listen(&directory, interval).ok();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = queue.shutdown.clone();
         let stopped = stop.clone();
         let handle = thread::Builder::new()
             .name("jobs-scheduler".into())
@@ -301,14 +301,20 @@ impl SchedulerHost {
             handle: Some(handle),
         })
     }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        wake(&self.directory);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
+    }
 }
 
 impl Drop for SchedulerHost {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        wake(&self.directory);
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
             if handle.join().is_err() {
                 eprintln!("tracti jobs: scheduler thread interrupted");
             }

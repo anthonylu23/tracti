@@ -89,7 +89,7 @@ impl Orchestrator {
                 digest: a.digest.clone(),
             };
             match self.retained_call(a.id, cmd)? {
-                AgentReply::Collected | AgentReply::NotFound => (),
+                AgentReply::Collected => (),
                 AgentReply::OutputCleanupFailed { attempt, errno } if attempt == a.id => {
                     result = Collection::OutputCleanupFailed { errno }
                 }
@@ -113,6 +113,9 @@ impl Orchestrator {
             .timestamp_millis()
             .saturating_sub(i64::from(retention) * 1000);
         for id in self.store.read(|db| db.expired(cutoff))? {
+            if self.stopping() {
+                break;
+            }
             // A disconnected worker or an ongoing cleanup cannot prevent
             // reconciliation and dispatch of other jobs.
             if self.collect_job(id).is_err() {

@@ -10,6 +10,9 @@ use tracti_model::jobs::*;
 
 #[derive(Default)]
 struct Faults {
+    pause: std::sync::Mutex<Option<Pause>>,
+    chunks: AtomicU32,
+    missing: AtomicBool,
     fail_upload: AtomicBool,
     uploads: AtomicU32,
     unconfirmed: AtomicBool,
@@ -20,8 +23,22 @@ struct Observed(Arc<TestWorker>, Arc<Faults>);
 
 impl Worker for Observed {
     fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let kind = match &req.command {
+            AgentCommand::PutArtifact { .. } => "put",
+            AgentCommand::Launch(_) => "launch",
+            AgentCommand::Inspect => "inspect",
+            AgentCommand::Collect { .. } if self.1.missing.load(SeqCst) => {
+                return Ok(AgentResponse {
+                    protocol: req.protocol,
+                    request_id: req.request_id,
+                    reply: AgentReply::NotFound,
+                });
+            }
+            _ => "",
+        };
         match &req.command {
             AgentCommand::PutArtifact { bytes, last, .. } => {
+                self.1.chunks.fetch_add(1, SeqCst);
                 assert!(bytes.len() <= MAX_CHUNK_BYTES as usize);
                 if self.1.fail_upload.swap(false, SeqCst) {
                     return Err(TransportError::Lost);
@@ -43,6 +60,11 @@ impl Worker for Observed {
             _ => (),
         }
         let mut response = self.0.call(req)?;
+        let pause = self.1.pause.lock().unwrap().take_if(|p| p.kind == kind);
+        if let Some(pause) = pause {
+            pause.ready.send(()).unwrap();
+            pause.resume.recv().unwrap();
+        }
         if self.1.unconfirmed.load(SeqCst) {
             match &mut response.reply {
                 AgentReply::Launched { container, .. } => {
@@ -326,4 +348,182 @@ fn foreground_follows_then_assumes_ownership_after_another_host_stops() {
     );
     drop(follower);
     drop(local.start().unwrap());
+}
+
+struct Pause {
+    kind: &'static str,
+    ready: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+fn pause(
+    f: &Faults,
+    kind: &'static str,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (resume, go) = std::sync::mpsc::channel();
+    *f.pause.lock().unwrap() = Some(Pause {
+        kind,
+        ready: tx,
+        resume: go,
+    });
+    (rx, resume)
+}
+
+fn snapshot(q: &Orchestrator, key: &str) -> SubmitJob {
+    let mut r = request(key);
+    let data = vec![7; MAX_CHUNK_BYTES as usize + 1];
+    let sha256 = format!("{:x}", Sha256::digest(&data));
+    r.spec.source.mode = SourceMode::Worktree;
+    r.artifact = Some(SourceArtifact {
+        sha256: sha256.clone(),
+        git_commit: "test".into(),
+        dirty: false,
+    });
+    for (i, chunk) in data.chunks(MAX_CHUNK_BYTES as usize).enumerate() {
+        q.put_artifact(&ArtifactChunk {
+            sha256: sha256.clone(),
+            offset: i as u64 * u64::from(MAX_CHUNK_BYTES),
+            bytes: chunk.into(),
+            last: i == 1,
+        })
+        .unwrap();
+    }
+    r
+}
+
+#[test]
+fn completed_slot_goes_to_the_earlier_snapshot_and_failed_staging_counts_bypasses() {
+    let (_dir, w, f, q) = setup();
+    let full = |mut r: SubmitJob| {
+        r.spec.resources.cpus = 4;
+        r
+    };
+    let first = q.submit(&full(request("first"))).unwrap().id;
+    q.tick().unwrap();
+    let second = q.submit(&full(snapshot(&q, "second"))).unwrap().id;
+    let third = q.submit(&full(request("third"))).unwrap().id;
+    w.finish(
+        AttemptId {
+            job: first,
+            number: 1,
+        },
+        0,
+    );
+    q.tick().unwrap();
+    assert_eq!(q.get(second).unwrap().job.state, JobState::Running);
+    w.finish(
+        AttemptId {
+            job: second,
+            number: 1,
+        },
+        0,
+    );
+    q.tick().unwrap();
+    assert_eq!(q.get(third).unwrap().job.state, JobState::Running);
+    let mut missing = full(snapshot(&q, "missing"));
+    missing.artifact.as_mut().unwrap().sha256 = "a".repeat(64);
+    let blocked = q.submit(&missing).unwrap().id;
+    let mut active = third;
+    for i in 1..=3 {
+        let later = q.submit(&full(request(&format!("later{i}")))).unwrap().id;
+        w.finish(
+            AttemptId {
+                job: active,
+                number: 1,
+            },
+            0,
+        );
+        q.tick().unwrap();
+        assert_eq!(q.get(blocked).unwrap().job.bypasses, i.min(2));
+        assert_eq!(
+            q.get(later).unwrap().job.state,
+            if i < 3 {
+                JobState::Running
+            } else {
+                JobState::Queued
+            }
+        );
+        active = later;
+    }
+    assert_eq!(f.uploads.load(SeqCst), 1);
+}
+
+#[test]
+fn a_concurrent_removal_cannot_publish_a_spurious_inventory_conflict() {
+    let (_dir, w, f, q) = setup();
+    let q = q.with_retention(3600);
+    let id = q.submit(&request("retired")).unwrap().id;
+    let other = q.submit(&request("other")).unwrap().id;
+    q.tick().unwrap();
+    w.finish(AttemptId { job: id, number: 1 }, 0);
+    q.tick().unwrap();
+    let (rx, tx) = pause(&f, "inspect");
+    std::thread::scope(|scope| {
+        let tick = scope.spawn(|| q.tick());
+        rx.recv().unwrap();
+        q.remove(id).unwrap();
+        tx.send(()).unwrap();
+        tick.join().unwrap().unwrap();
+    });
+    assert_eq!(q.get(other).unwrap().job.state, JobState::Running);
+    assert_eq!(q.nodes().unwrap()[0].blocked, None);
+}
+
+#[test]
+fn not_found_cannot_acknowledge_cleanup() {
+    let (_dir, w, f, q) = setup();
+    let id = q.submit(&request("cleanup")).unwrap().id;
+    q.tick().unwrap();
+    w.finish(AttemptId { job: id, number: 1 }, 0);
+    q.tick().unwrap();
+    f.missing.store(true, SeqCst);
+    assert!(q.remove(id).is_err());
+    assert_eq!(q.get(id).unwrap().collection, Collection::Retained);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shutdown_stops_between_chunks_and_releases_only_unsent_dispatches() {
+    for kind in ["put", "launch"] {
+        let (dir, w, f, q) = setup();
+        let first = if kind == "put" {
+            snapshot(&q, "a")
+        } else {
+            request("a")
+        };
+        let id = q.submit(&first).unwrap().id;
+        let second = q.submit(&request("b")).unwrap().id;
+        let (rx, tx) = pause(&f, kind);
+        let host = SchedulerHost::start(q, std::time::Duration::from_secs(3600)).unwrap();
+        rx.recv().unwrap();
+        host.request_stop();
+        tx.send(()).unwrap();
+        drop(host);
+        let api = Orchestrator::open(
+            dir.path(),
+            OrchestratorSettings {
+                controller_id: "test".into(),
+                max_queued_per_submitter: 8,
+                max_running_per_submitter: 4,
+                bypass_limit: 2,
+                max_launch_refusals: 1,
+            },
+            Default::default(),
+            clock(),
+        )
+        .unwrap();
+        let other = api.get(second).unwrap();
+        assert_eq!(other.job.state, JobState::Queued);
+        if kind == "put" {
+            assert!(other.attempts.is_empty());
+            assert!(api.get(id).unwrap().attempts.is_empty());
+            assert_eq!(f.chunks.load(SeqCst), 1);
+            assert_eq!(w.starts(), 0);
+        } else {
+            assert_eq!(other.attempts[0].state, AttemptState::NotSent);
+            assert_eq!(api.get(id).unwrap().job.state, JobState::Running);
+            assert_eq!(w.starts(), 1);
+        }
+    }
 }

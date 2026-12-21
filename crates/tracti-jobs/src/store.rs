@@ -109,6 +109,14 @@ impl Store {
 }
 
 impl Db<'_> {
+    pub fn removals(&self) -> Result<i64> {
+        Ok(self
+            .0
+            .query_one("SELECT count(*) FROM jobs WHERE removed=1", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     pub fn event_sequence(&self) -> Result<i64> {
         Ok(self
             .0

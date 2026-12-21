@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
@@ -30,6 +30,7 @@ pub struct Orchestrator {
     next_request: AtomicU64,
     tick_guard: Mutex<bool>,
     scheduler: File,
+    pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) directory: std::path::PathBuf,
     pub(crate) retention_secs: Option<u32>,
     pub(crate) local: Option<Arc<dyn Worker>>,
@@ -85,6 +86,7 @@ impl Orchestrator {
             clock,
             tick_guard: Mutex::new(false),
             scheduler,
+            shutdown: Arc::default(),
             directory: directory.canonicalize().map_err(ApiError::internal)?,
             retention_secs: None,
             local: None,
@@ -117,6 +119,10 @@ impl Orchestrator {
         resolve(request)
     }
 
+    fn stopping(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
     fn worker(&self, node: &str) -> Option<&Arc<dyn Worker>> {
         self.local.as_ref().or_else(|| self.workers.get(node))
     }
@@ -127,6 +133,9 @@ impl Orchestrator {
         worker_id: Option<&str>,
         command: AgentCommand,
     ) -> Result<AgentReply, PendingReason> {
+        if self.stopping() {
+            return Err(PendingReason::AwaitingTick);
+        }
         let worker = self.worker(node).ok_or(PendingReason::Unreachable)?;
         Self::exchange(worker.as_ref(), self.prepare(worker_id, command)?)
     }
@@ -240,14 +249,28 @@ impl Orchestrator {
             Ok(cancellations)
         })?;
         for record in cancellations {
+            if self.stopping() {
+                return Ok(());
+            }
             self.stop(record)?;
         }
         self.expire()?;
+        if self.stopping() {
+            return Ok(());
+        }
+        let removals = self.store.read(|db| db.removals())?;
         let mut fleet = self.inspect()?;
         self.recover_forced(&mut fleet)?;
-        self.stage_queued(&mut fleet)?;
+        if self.stopping() {
+            return Ok(());
+        }
         let now = (self.clock)();
-        let launches = self.store.tx(|db| {
+        let reconciled = self.store.tx(|db| {
+            // rm can delete an attempt after Docker sampled its container.
+            // Discard this sample. The wake or next tick takes a fresh one.
+            if db.removals()? != removals {
+                return Ok(false);
+            }
             let mut nodes = db.nodes()?;
             let mut records = db.records()?;
             for node in &mut nodes {
@@ -286,6 +309,27 @@ impl Orchestrator {
                 // manual resolution clears this block in the same transaction.
                 if schedule::blocked_by_attempt(&node.worker_id, &records)
                     && sample.usable().is_ok()
+                {
+                    sample.blocked = Some(PendingReason::InventoryConflict);
+                }
+            }
+            Ok(true)
+        })?;
+        if !reconciled || self.stopping() {
+            return Ok(());
+        }
+        self.stage_queued(&mut fleet)?;
+        if self.stopping() {
+            return Ok(());
+        }
+        let now = (self.clock)();
+        let launches = self.store.tx(|db| {
+            // Re-read capacity, queue order, draining and identities after I/O.
+            let nodes = db.nodes()?;
+            let mut records = db.records()?;
+            for node in &nodes {
+                if schedule::blocked_by_attempt(&node.worker_id, &records)
+                    && let Some(sample) = fleet.get_mut(&node.name)
                 {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
@@ -352,6 +396,19 @@ impl Orchestrator {
                 Ok(true)
             })?;
             if !send {
+                continue;
+            }
+            // Last cancellation point. Once delivery begins the usual
+            // reconciliation rules apply even during shutdown.
+            if self.stopping() {
+                self.store.tx(|db| {
+                    let mut record = db.get(id)?;
+                    if dispatching(&record, attempt) {
+                        record.not_sent(PendingReason::AwaitingTick)?;
+                        db.save(&record, (self.clock)(), record.job.pending)?;
+                    }
+                    Ok(())
+                })?;
                 continue;
             }
             let reply = Self::exchange(worker, request);
@@ -549,6 +606,9 @@ impl Orchestrator {
         })?;
         let mut refresh = BTreeSet::new();
         for record in forced {
+            if self.stopping() {
+                return Ok(());
+            }
             let a = record.attempts.last().unwrap();
             // The original name is historical. After a confirmed fence
             // the same worker can be enrolled again under a new route.
