@@ -6,36 +6,10 @@
 //! installed or not running, so callers can fall back gracefully.
 
 use serde::Deserialize;
-use std::path::PathBuf;
-use std::process::Command;
-
-/// The `tailscale` CLI, if installed.
-pub fn tailscale_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("TRACTI_TAILSCALE") {
-        return Some(PathBuf::from(p));
-    }
-    let candidates = [
-        "/usr/bin/tailscale",
-        "/usr/local/bin/tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ];
-    if let Some(p) = candidates.iter().map(PathBuf::from).find(|p| p.exists()) {
-        return Some(p);
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join("tailscale"))
-            .find(|p| p.is_file())
-    })
-}
+pub use tracti_tailnet::tailscale_bin;
 
 fn run_json(args: &[&str]) -> Option<serde_json::Value> {
-    let out = Command::new(tailscale_bin()?).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
+    tracti_tailnet::read(&tailscale_bin()?, args, tracti_tailnet::deadline())
 }
 
 /// First label of a MagicDNS name: `box1.tail1234.ts.net.` → `box1`.

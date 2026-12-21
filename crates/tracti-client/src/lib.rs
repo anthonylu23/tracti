@@ -494,8 +494,6 @@ mod tests {
 }
 
 #[cfg(unix)]
-pub mod jobs_identity;
-#[cfg(unix)]
 mod token;
 #[cfg(unix)]
 pub use token::JobToken;

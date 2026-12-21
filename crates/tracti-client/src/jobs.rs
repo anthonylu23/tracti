@@ -72,7 +72,7 @@ fn checked_ip(host: &str, allow: bool, program: Option<&Path>) -> ApiResult<IpAd
     }
     if !allow {
         return program
-            .and_then(|p| super::jobs_identity::destination(p, host))
+            .and_then(|p| tracti_tailnet::destination(p, host))
             .ok_or_else(refused);
     }
     // Only an explicit, exact endpoint exception can invoke DNS.
@@ -122,7 +122,7 @@ impl JobsClient {
         Ok(config.with_file_name(format!("jobs-{key:x}.token")))
     }
     pub fn new(url: &str, config: &Path) -> ApiResult<Self> {
-        Self::configured(url, config, &[], None)
+        Self::configured(url, config, &[], tracti_tailnet::tailscale_bin().as_deref())
     }
     pub fn configured(
         url: &str,
@@ -193,7 +193,9 @@ impl JobsClient {
                 .message
                 .chars()
                 .flat_map(|c| {
-                    if c.is_control() {
+                    if c.is_control()
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    {
                         c.escape_default().collect::<Vec<_>>()
                     } else {
                         vec![c]
@@ -334,5 +336,27 @@ impl JobsApi for JobsClient {
             self.request(Method::POST, &node(routes::RESUME, name)?, b"null")?,
             name,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_exception_and_endpoint_credentials() {
+        let cfg = Path::new("jobs.toml");
+        let token = |u| JobsClient::token_path(u, cfg).unwrap();
+        assert_eq!(token("http://PEER"), token("http://peer:80"));
+        for url in ["https://peer", "http://peer:81", "http://another"] {
+            assert_ne!(token("http://peer"), token(url));
+        }
+        assert!(checked_ip("192.0.2.1", false, None).is_err());
+        assert_eq!(
+            checked_ip("192.0.2.1", true, None).unwrap(),
+            IpAddr::from([192, 0, 2, 1])
+        );
+        assert!(checked_ip("unverified.example", false, None).is_err());
+        assert!(checked_ip("::1", false, None).unwrap().is_loopback());
     }
 }

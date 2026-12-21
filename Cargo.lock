@@ -2971,6 +2971,7 @@ dependencies = [
  "tracing",
  "tracti-model",
  "tracti-release",
+ "tracti-tailnet",
  "ureq",
  "webpki-roots",
 ]
@@ -3017,6 +3018,7 @@ dependencies = [
  "tracti-model",
  "tracti-release",
  "tracti-store",
+ "tracti-tailnet",
  "ureq",
  "zstd",
 ]
@@ -3089,6 +3091,7 @@ dependencies = [
  "tracti-engine",
  "tracti-model",
  "tracti-sync",
+ "tracti-tailnet",
 ]
 
 [[package]]
@@ -3117,6 +3120,15 @@ dependencies = [
  "tracti-engine",
  "tracti-model",
  "tracti-store",
+]
+
+[[package]]
+name = "tracti-tailnet"
+version = "0.1.7"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

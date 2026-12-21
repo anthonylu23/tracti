@@ -1,5 +1,7 @@
-//! Direct peer verification for jobs. The usage allow list is never consulted.
+//! Bounded local daemon queries. Jobs use stricter identity rules than usage.
+#[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_setfl};
+use std::path::PathBuf;
 use std::{
     io::Read,
     net::IpAddr,
@@ -8,6 +10,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The `tailscale` CLI, if installed.
+pub fn tailscale_bin() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("TRACTI_TAILSCALE") {
+        return Some(PathBuf::from(p));
+    }
+    let candidates = [
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ];
+    if let Some(p) = candidates.iter().map(PathBuf::from).find(|p| p.exists()) {
+        return Some(p);
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("tailscale"))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Limit stdout and elapsed time even when a daemon or a CLI gets stuck.
+#[cfg(unix)]
 pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_json::Value> {
     use std::os::unix::process::CommandExt;
     if Instant::now() >= deadline {
@@ -62,6 +87,48 @@ pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_js
     });
     None
 }
+
+#[cfg(not(unix))]
+pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_json::Value> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let stdout = child.stdout.take()?;
+        let reader = std::thread::Builder::new()
+            .spawn(move || {
+                let mut data = Vec::new();
+                stdout
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                (data.len() <= 4 * 1024 * 1024).then_some(data)
+            })
+            .ok()?;
+        while Instant::now() < deadline && !reader.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if reader.is_finished() {
+            let data = reader.join().ok()??;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait().ok()? {
+                    return status.success().then_some(data);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        None
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+    }
+    serde_json::from_slice(&result?).ok()
+}
+
 pub fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
 }
@@ -132,4 +199,61 @@ pub fn owner(
         login.into(),
         name.split('.').next().filter(|s| !s.is_empty())?.into(),
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn direct_peer_pins_status_address_and_checks_whois() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("synthetic");
+        let script = r#"#!/bin/sh
+case "$*" in
+"status --json") echo '{"Self":{"UserID":7},"User":{"7":{"LoginName":"owner"}},"Peer":{"a":{"DNSName":"peer.test.","UserID":7,"TailscaleIPs":["100.64.1.2"]}}}' ;;
+"whois --json 100.64.1.2") echo '{"Node":{"Name":"peer.test.","User":7},"UserProfile":{"ID":7,"LoginName":"owner"}}' ;;
+*) exit 1 ;;
+esac
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["peer", "peer.test", "100.64.1.2"] {
+            assert_eq!(destination(&cli, name), Some("100.64.1.2".parse().unwrap()));
+        }
+        for name in ["peer.foreign", "100.64.1.3"] {
+            assert_eq!(destination(&cli, name), None);
+        }
+        std::fs::write(&cli, script.replace(r#""ID":7"#, r#""ID":8"#)).unwrap();
+        assert_eq!(destination(&cli, "peer"), None);
+    }
+
+    #[test]
+    fn even_valid_json_must_fit_in_output_and_time_limits() {
+        let sh = Path::new("/bin/sh");
+        assert_eq!(
+            read(sh, &["-c", "echo true"], deadline()),
+            Some(true.into())
+        );
+        assert!(
+            read(
+                sh,
+                &[
+                    "-c",
+                    "echo true; head -c 4194304 /dev/zero | tr '\\000' ' '"
+                ],
+                deadline()
+            )
+            .is_none()
+        );
+        assert!(
+            read(
+                sh,
+                &["-c", "echo true; sleep 1"],
+                Instant::now() + Duration::from_millis(50)
+            )
+            .is_none()
+        );
+    }
 }

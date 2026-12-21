@@ -80,6 +80,7 @@ desktop app, agents through the CLI).
 | `tracti-jobs` | [Compute jobs](jobs.md), a local queue and scheduler host, local and SSH transports, a fake worker and a Linux Docker worker. |
 | `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
+| `tracti-tailnet` | Bounded local Tailscale CLI calls and direct same-owner checks for jobs. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |

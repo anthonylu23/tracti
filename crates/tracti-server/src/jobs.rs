@@ -437,7 +437,7 @@ fn dispatch(
 
 #[cfg(unix)]
 fn identify_owner(ip: IpAddr) -> Option<Caller> {
-    use tracti_client::jobs_identity::{deadline, read};
+    use tracti_tailnet::{deadline, read};
     let program = tailnet::tailscale_bin()?;
     let end = deadline();
     owner(
@@ -448,7 +448,7 @@ fn identify_owner(ip: IpAddr) -> Option<Caller> {
 }
 #[cfg(unix)]
 fn owner(ip: IpAddr, status: &serde_json::Value, who: &serde_json::Value) -> Option<Caller> {
-    let (login, machine) = tracti_client::jobs_identity::owner(ip, status, who)?;
+    let (login, machine) = tracti_tailnet::owner(ip, status, who)?;
     Some(Caller {
         login: Some(login),
         machine,

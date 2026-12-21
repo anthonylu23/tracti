@@ -89,7 +89,11 @@ pub(super) fn budget(method: &Method, path: &str) -> Duration {
         || path == routes::PROBE
     {
         Duration::from_secs(165)
-    } else if path.contains("/logs?") || path.contains("/output?") || path.ends_with("/outputs") {
+    } else if path == routes::PLAN
+        || path.contains("/logs?")
+        || path.contains("/output?")
+        || path.ends_with("/outputs")
+    {
         Duration::from_secs(150)
     } else {
         DEFAULT_TIMEOUT
@@ -120,7 +124,13 @@ impl JobsClient {
             return Err(ApiError::invalid("invalid job path"));
         }
         let mut socket = self.peer.dial(end).map_err(interrupted)?;
-        let mut head=format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAuthorization: Bearer ",self.peer.authority,body.len()).into_bytes();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\nAuthorization: Bearer ",
+            self.peer.authority,
+            body.len(),
+        )
+        .into_bytes();
         head.extend_from_slice(self.token.as_bytes());
         head.extend_from_slice(b"\r\n\r\n");
         socket
@@ -205,5 +215,25 @@ impl JobsClient {
             .read_exact(&mut data[n - used..])
             .map_err(interrupted)?;
         Ok((status, data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mutation_budgets_include_agent_and_authentication() {
+        for path in [
+            routes::CANCEL,
+            routes::RESOLVE_LOST,
+            routes::FORCE_RESOLVE_LOST,
+        ] {
+            assert!(
+                budget(&Method::POST, path).as_secs() >= 120 + u64::from(MAX_GRACE_SECONDS) + 13
+            );
+        }
+        assert!(budget(&Method::DELETE, routes::JOB).as_secs() >= 120 + 13);
+        assert!(budget(&Method::POST, routes::DRAIN).as_secs() >= 13);
+        assert_eq!(limit(&Method::GET, routes::OUTPUT), 128 * 1024);
     }
 }
