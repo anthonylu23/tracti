@@ -11,9 +11,9 @@ and stops containers on its own machine, within its policy. A worker that
 has joined a queue appears in it as a *node*. Start on one machine and
 run every step as the same Unix user. GPU launches are not available.
 
-Jobs can also run on other machines. Remote workers are implemented and
-reviewed, but so far they have been tested only against stand-ins for
-SSH and Tailscale, not on a real second machine. See
+Remote workers are implemented. Review covered the previous transport.
+The new jobs listener uses pinned TLS and awaits its own review. Tests
+so far for this change use a local stand-in for a second machine. See
 [More than one machine](#more-than-one-machine).
 
 ## Set up
@@ -78,19 +78,16 @@ still accepts management requests from the controller it is enrolled
 with.
 
 For unattended dispatch, start or restart `tracti serve` with your usual
-usage settings. If you want a usage server that listens on loopback
-only, you can run `tracti serve --listen 127.0.0.1:7878`; it still runs
-the usage service. When the scheduler is enabled, the server also
-publishes the job HTTP routes on every eligible listener. Until you
-create a token file, those routes deny every request. Read the [network
-and credential requirements](#more-than-one-machine) before you create
-one.
+usage settings. For example, `tracti serve --listen 127.0.0.1:7878` keeps
+the usage service on loopback. The usage port never serves job requests.
+The configuration above runs the scheduler without opening a jobs port.
+The local CLI opens the queue directly. To use the desktop app or a
+remote client, see [More than one machine](#more-than-one-machine).
 
 When the server receives SIGTERM or Ctrl-C, it gives the jobs companion
 (the part of the server that opens the queue and runs the scheduler) up
-to two seconds to stop. If job routes are published, it also gives open
-connections up to two seconds to drain. If they are not, usage requests
-drain to completion. In both cases the server finishes ongoing usage
+to two seconds to stop. The jobs listeners have up to two seconds to
+drain. Usage requests drain to completion. The server finishes usage
 work before the runtime's own two-second shutdown wait. The first scan of
 a large log history can make this take longer, and that scan runs even
 when you start `serve` with `--no-scan`.
@@ -312,8 +309,8 @@ evidence, `show` reports `OOM unknown`. In JSON, `oom_evidence` is
 confirmed OOM; false is inconclusive.
 
 Every command except the protocol endpoint (`jobs agent`) supports
-`--json`, and the CLI prints the API response. The token, the public key
-and the authorization line print as JSON strings. `logs` emits one
+`--json`, and the CLI prints the API response. The registration line,
+public key and authorization line print as JSON strings. `logs` emits one
 compact JSON object per chunk, with the bytes in base64. Its optional
 `total` gives the log length seen by one worker read, for a bounded tail
 request, and a session can reuse that read. Rotation can change the bytes
@@ -462,22 +459,23 @@ Prefix each command in this section with `tracti jobs`.
 
 ## More than one machine
 
-Remote workers are implemented and reviewed. They have been tested only
-against stand-ins for SSH and Tailscale and have not yet run on a real
-second machine. **Keep remote execution disabled pending a decision on
-listener authentication**, described below. These instructions describe
-the setup for Linux CPU jobs. The orchestrator owns the queue. A client
-packages files locally and talks to the orchestrator over HTTP. Only the
-orchestrator connects to workers, over SSH. None of these roles needs a
-usage sync peer.
+**Keep remote execution disabled pending review of the new TLS listener
+and qualification on a real second machine.** The previous review
+covered remote workers with the earlier transport. The tests for this
+change use loopback and stand-ins for SSH and Tailscale.
 
-**Plain HTTP cannot verify which process holds the port.** The tailnet
-encrypts the connection and authenticates the machine, but the client has
-no proof that `tracti serve` accepted it. While the service is down,
-another local account can bind the port, capture the bearer token and the
-submitted data, and reuse the token against the real service when it
-returns. Loopback has the same risk. The endpoint checks and the examples
-below do not prevent this. Keep remote credentials off such a listener.
+The orchestrator owns the queue. A client packages files locally and
+connects directly to the orchestrator over HTTPS. Only the orchestrator
+connects to workers, over SSH. None of these roles needs a usage sync
+peer. The jobs certificate identifies the service even when another
+process takes its port. The client checks the certificate and proof of
+the private key before sending credentials or job data.
+
+Check which SSH server handles the worker connection. Tailscale SSH
+ignores the worker's `authorized_keys` entry. In that case the dedicated
+key and forced command below provide no confinement. The login shell
+looks up `tracti jobs agent --forced` on its `PATH` and the agent uses
+the default paths.
 
 Use only machines and accounts that you trust with your Docker access and
 the data you send. **Exactly-once launch and fencing rely on honest
@@ -491,46 +489,75 @@ outputs after the queue has released its capacity.
 Use the `[orchestrator]` settings shown above on one machine. Enable
 `[worker]` there only if you also want to run containers on it. Protect
 its state directory and keep it out of your source repositories. Install
-the same build of Tracti on all three machines: the orchestrator, the
-worker and the client.
+the same build of Tracti on the orchestrator, worker and client.
 
-On the orchestrator, generate the HTTP credential (a bearer token) and
-the separate SSH key that the orchestrator uses to reach workers. Run the
-first command where no one else can see its output. Combined with an
-admitted network identity, the token grants access to job submission,
-logs, outputs and worker administration.
+Add a `listen` line to the existing `[orchestrator]` table in `jobs.toml`.
+Include only addresses the clients need. For example, replace the second
+address below with the orchestrator's actual tailnet IP. For a desktop
+on this machine alone, keep just the loopback address.
+
+```toml
+listen = ["127.0.0.1:7879", "100.100.10.20:7879"]
+```
+
+Use literal IP addresses. A bare address uses port 7879, next to the
+usual usage port 7878. Put brackets around IPv6 addresses with an
+explicit port, as in `[::1]:7879`. Allow the jobs port in the tailnet
+policy only for the intended clients. A missing or empty list opens no
+jobs port. The server skips malformed addresses and refuses wildcards
+such as `0.0.0.0` and `::` unless you set `allow_unspecified_listen = true`.
+A wildcard exposes the service on other networks too.
+
+Run the following command privately on the orchestrator before starting
+or restarting `tracti serve`.
 
 ```sh
 tracti jobs token
-tracti jobs key
 ```
 
-Both commands reuse their existing files in the orchestrator's private
-state. `jobs key` prints only the public SSH key; keep the private key on
-the orchestrator. Share the token **only with trusted submitting
-clients**. Keep it out of job files, mounted data, snapshots, worker
-secret stores, shell arguments and logs. To replace it, run
-`tracti jobs token --rotate`, then repeat `jobs remote add` on each
-trusted client. The server rereads its token about every 100 ms and stops
-accepting a cached copy once it is one second old. Work it has already
-accepted can finish. Rotate any credential that has appeared in a trace.
+The command creates a bearer token, a private key and a self-signed
+certificate on first use. It prints one registration line containing
+the bearer and the SHA-256 fingerprint of the entire certificate (the
+*pin*). Further runs reuse the same files. Share the line **only with
+trusted submitting clients** through a private channel where they can
+verify the sender. With an admitted network identity, the bearer grants
+access to job submission, logs, outputs and worker administration.
+Keep the line out of job files, mounted data, snapshots, worker secret
+stores, shell arguments and logs.
 
-Once the listener question is settled and reviewed, run `tracti serve`
-on the orchestrator with the default tailnet and loopback addresses. If
-you bind beyond these networks, the job routes are exposed on those
-networks too. HTTP itself is unencrypted, so connect directly over the
-tailnet or loopback, never through a proxy. A wildcard listen address
-(`0.0.0.0` or `::`) disables job routes on **all** listeners unless you
-set `[orchestrator] allow_unspecified_listen = true`. Usage and
-scheduling continue either way.
+For a remote worker, also run `tracti jobs key` on the orchestrator.
+It creates or reuses a separate SSH key and prints only its public part.
+Keep both private keys on the orchestrator.
 
-On each listener that publishes job routes, the server accepts at most
-256 concurrent connections, and at most 32 from one peer address. All
-loopback addresses share one allowance. Each new request has ten seconds
-to send its headers, counting idle time after the previous response on
-the same connection, and then ten seconds to send its body. These limits
-also apply to new usage connections on that listener. Where job routes
-are disabled, the usual usage listener applies.
+When you start `tracti serve`, it opens each available jobs address and
+retries a busy or unavailable address every 30 seconds. It reports the
+first failure and the eventual bind. If the TLS files are missing or
+invalid, it reports the problem once and leaves the jobs ports closed.
+Usage and scheduling continue. The server never generates keys.
+
+Each jobs listener accepts TLS 1.3 only and allows 256 simultaneous
+connections, up to 32 from one peer address. All loopback addresses
+share one allowance. The handshake counts against both limits and has
+five seconds to finish. Each request has ten seconds for headers,
+including idle time since the previous response, and another ten seconds
+for the body. A denial closes the connection.
+
+To replace a disclosed bearer, run `tracti jobs token --rotate` and
+register the new line on each trusted client. The pin stays the same.
+The server rereads the bearer about every 100 ms and stops accepting a
+cached copy once it is one second old. Work already accepted can finish.
+
+The certificate names the fixed service `tracti-jobs.invalid` and lasts
+about ten years. The ECDSA P-256 key and certificate are private files
+(mode 0600) in `orchestrator/tls/` under the jobs state directory. If
+the certificate expires or the pair is lost or needs replacing, stop
+`serve`, check the state directory and its permissions, then run
+`tracti jobs token --rotate-tls`. Restart `serve` and register the new
+line on every client. Rotation is refused while a listener holds the
+identity. It changes the pin and keeps the bearer. If the bearer may
+also have leaked, replace it too. Clients with an old pin report a TLS
+authentication failure. Investigate any unexpected change with the owner
+before registering again.
 
 Job routes require the token, even over direct loopback. For a request
 that does not come over loopback, the calling tailnet device must also
@@ -608,16 +635,16 @@ the attempt by hand. A failed launch alone never permits a forced loss.
 
 ### Client
 
-Send the one-line token to the client through a private channel. On the
-client, register the exact orchestrator URL, reading the token from a
-private file or a pipe. Run the same command again to replace the stored
-credential.
+On the client, register the exact HTTPS URL. Read the full registration
+line from a private file or pipe. Include the jobs port explicitly.
+An HTTPS URL without a port uses 443. Repeat the command to replace a
+saved credential.
 
 ```sh
-tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
+tracti jobs remote add https://queue.example.ts.net:7879 < /private/queue.registration
 ```
 
-This stores the token in a file with mode 0600 beside `jobs.toml`, one
+This stores the registration in a file with mode 0600 beside `jobs.toml`, one
 file per scheme, host and port. Equivalent spellings of an IPv6 address
 share one file. Leave the final dot off DNS names. Keep the directory
 private. A crash, or a filesystem that refuses cleanup during a save, can
@@ -625,8 +652,12 @@ leave a private `.tracti-jobs-credential-<random>.tmp` file there, and
 later saves leave that file alone. If syncing the directory fails after
 the file is replaced, the command reports that the new credential is in
 place, but a crash could still undo the change. The old shared
-`jobs.token` file is ignored. Never paste a token into a command-line
-argument.
+`jobs.token` file is ignored. Never put the registration line in an argument.
+
+Old HTTP URLs, bare tokens and missing pins fail before the client
+connects. Update the URL and register the full line again. Each request
+uses a fresh TLS connection and verifies the same pin, even when
+resuming an upload, following logs or retrying a download.
 
 Set `[client] orchestrator` in `jobs.toml` on **client machines**. Leave
 it unset on the orchestrator itself, so that you can administer the
@@ -635,7 +666,7 @@ local queue there. If you set it on the orchestrator, even
 
 ```toml
 [client]
-orchestrator = "http://queue.example.ts.net:7878"
+orchestrator = "https://queue.example.ts.net:7879"
 ```
 
 ```sh
@@ -663,17 +694,17 @@ and the saved credentials. It takes the orchestrator from its `--jobs
 URL` flag first, then from Settings › Jobs, then from `[client]
 orchestrator`. If all three are empty, the Jobs view stays unconfigured.
 
-If you have secured another endpoint yourself, you can add
-`allow_unverified = ["https://queue.example.org:8443"]` under `[client]`.
-This exception skips the same-owner network check for that exact URL and
-allows ordinary name resolution. You still have to register its token.
-The endpoint receives that credential and all submitted data, and plain
-HTTP on an untrusted network exposes both to anyone who can intercept the
-traffic.
+Even on the orchestrator, the desktop needs a registered TLS endpoint.
+For example, configure `https://127.0.0.1:7879` and paste the whole line
+in Settings › Jobs › Credential. You can also register it locally with
+`tracti jobs token | tracti jobs remote add https://127.0.0.1:7879`.
 
-The server must accept that exact host name. In this example its local
-host name would have to be `queue.example.org`, and the endpoint would
-need separate TLS support; plain `tracti serve` does not provide TLS.
+An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
+under `[client]` lets the client use ordinary DNS and skips the client's
+same-owner network check for that exact URL. TLS, the registered pin,
+the bearer and the server's checks still apply. The server must accept
+that host name.
+
 Job routes accept a request only with a single Host header naming an IP
 literal, `localhost`, the server's host name, its MagicDNS label or the
 full name that Tailscale reports. If the full name is unknown when the

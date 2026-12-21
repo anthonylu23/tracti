@@ -2,7 +2,10 @@
 
 [CPU jobs](../jobs.md) support local execution and an opt-in remote
 candidate on Linux. The worker and scheduler are independently opt-in.
-GPU launches and a jobs UI remain out of scope. `tracti_model::jobs`
+Remote workers were implemented and reviewed through the previous
+transport. The dedicated TLS listener awaits independent review and
+qualification on a real second machine. Keep remote execution disabled.
+GPU launches remain out of scope. `tracti_model::jobs`
 owns the API types and paths. `tracti schema` includes job, output, artifact
 and protocol types. Job interfaces use `JobsApi`, independently of
 `TractiApi`, usage sync and the usage engine.
@@ -11,9 +14,10 @@ and protocol types. Job interfaces use `JobsApi`, independently of
 
 Local queue commands open `LocalJobs`. Both sides parse the same
 strict `jobs.toml`. The `[orchestrator]` table supplies `OrchestratorSettings`
-plus `enabled`, `tick_ms`, `retention_secs` and `allow_unspecified_listen`.
-A queue needs an explicit controller id. `enabled` controls scheduling
-and HTTP publication. Opening a client, reading and enqueueing never
+plus `enabled`, `tick_ms`, `retention_secs`, `listen` and
+`allow_unspecified_listen`. A queue needs an explicit controller id.
+`enabled` controls scheduling. Publication also needs jobs addresses
+and a valid TLS identity. Opening a client, reading and enqueueing never
 acquire the scheduling lock. A route with `ssh = "local"` and no command
 represents the local worker. Production also accepts validated SSH
 destinations on TCP port 22. Custom commands are refused.
@@ -40,16 +44,16 @@ socket, drains a bounded batch of hints at once and falls back to periodic
 ticks when binding fails. No hint carries job data or authority.
 Failed ticks log a fixed diagnostic and back off from 250 ms to 30 seconds.
 
-At server shutdown the HTTP runtime signals the jobs companion while
-connections drain. It waits at most two seconds for the companion,
-including startup. Shutdown also interrupts the wait for listener
-handoff. Without published job routes, drain all accepted usage requests
-without a deadline. Once jobs are published, the original usage listener
-and the published listener share one two-second drain budget. Missing
-credentials deny requests on an already published listener. They do not
-prevent publication. An accepted operation may already have committed.
+On shutdown the jobs runtime stops accepts and bind retries, cancels
+pending handshakes and interrupts body reads. It gives all jobs connections
+one shared two-second drain budget, then drops the task sets. The companion
+receives the same stop signal and has up to two seconds to exit, including
+startup. Stop also closes admission to status and WhoIs lookups and
+terminates their active process groups. A request may already have
+committed when its connection closes.
 
-In either case join the usage scanner, sampler and any pull task before
+Usage always drains to completion. Even with jobs published, join the
+usage scanner, sampler and any pull task before
 the existing two-second runtime shutdown. The jobs deadline applies only
 to connection draining. The server always runs an initial incremental
 scan, even with the CLI's `--no-scan` flag. The scan can hold the engine
@@ -113,34 +117,58 @@ artifact chunks, and 60 for other requests.
 
 ## Job HTTP API
 
-On Linux the enabled companion publishes a separate router after the queue
-opens. Until publication every request follows the original usage router,
-including its responses to unknown paths. If any listener uses an
-unspecified address, including IPv4-mapped zero, publication fails unless
-`[orchestrator] allow_unspecified_listen = true`. Scheduling can still
-run. Any binding outside loopback and the tailnet exposes this interface
-on that network.
+The original Axum usage router and graceful shutdown apply throughout
+startup, scheduling, publication and shutdown. A jobs path on any
+`serve --listen` address gets the ordinary unknown-path response. There
+is no socket handoff. Job clients and the desktop use a separate HTTPS
+endpoint, even on loopback. The local CLI can still open the queue directly.
 
-**Plain HTTP does not authenticate the listener.** Tailscale authenticates
-the machine and encrypts traffic between peers. Neither it nor a loopback
-connection tells the client which process accepted the socket. Another
-local account can occupy the port while `tracti serve` is down, read jobs
-and the bearer, then reuse that token against the restarted service.
-Keep remote execution disabled pending the owner's transport decision
-and independent review.
+On Linux the enabled companion passes the serving handle, TLS identity
+and validated addresses to a separate task over a one-shot channel.
+`[orchestrator] listen` defaults to an empty list. Use literal addresses,
+for example `listen = ["127.0.0.1:7879", "[::1]:7879"]`. A bare IP gets
+7879, an unprivileged port adjacent to the usual usage port 7878. The
+server skips malformed addresses and unspecified addresses (including
+IPv4-mapped zero) individually. `allow_unspecified_listen = true` permits
+the latter. Each distinct address binds independently and retries bind
+failures every 30 seconds until successful or stopped. Report the first
+failure and the successful bind once each. A missing or invalid TLS
+identity produces one diagnostic and no jobs sockets. Usage and scheduling
+continue. A missing bearer denies requests even with a working identity.
 
-With jobs disabled use the original Axum server, usage router and HTTP
-settings. A startup listener delegates accepts to Axum until publication,
-then hands the listening socket to the jobs-enabled HTTP/1 server.
-Previously accepted sockets keep serving usage alone. On each enabled
-listener admit **256 concurrent connections** with **32 per peer IP**.
-Canonicalize IPv4-mapped addresses and pool all loopback addresses together.
-Drop excess sockets before parsing. Hyper's ten-second header timer also
-covers idle keep-alive between responses and the next request. Give the
-body stream ten seconds total from headers without buffering it before
-authentication. Refuse an event stream with an outstanding upload.
-These limits cover new usage connections on this listener too. Independent
-peers can still exhaust the global cap.
+Only the owner's `tracti jobs token` provisions the TLS identity. Generate
+a self-signed ECDSA P-256 certificate with server authentication usage,
+DNS SAN and common name `tracti-jobs.invalid`. Validity starts five minutes
+before generation and ends 3,650 days after generation. The fixed name
+allows one identity to serve several literal addresses and DNS aliases.
+
+Serialize publication with an exclusive lock on the private orchestrator
+directory. Stage `key.der` (PKCS#8) and `cert.der` (leaf DER) together
+in a fresh mode 0700 directory. Require owner-only regular files with
+mode 0600 and one link, disallow symlinks, limit reads to 16 KiB each,
+and validate certificate and key together. Sync both files and the
+directory, atomically rename it to `orchestrator/tls` without replacement
+and sync the parent. Ignore any unpublished directory left by a crash.
+The next explicit token command creates a missing pair. A broken published
+pair requires repair or explicit replacement.
+
+Loading takes a shared parent lock until the reader holds a shared
+lock on the published directory. Keep that second lock for the listener
+lifetime, including retries and drain. `jobs token --rotate-tls` requires
+a nonblocking exclusive lock on the old directory and uses atomic
+directory exchange. Stop serving before rotation, then restart and
+register the new line on every client. This changes the pin independently
+of bearer rotation. Neither the listener nor the scheduler creates keys.
+
+On each jobs listener acquire both slots immediately on TCP accept,
+before spawning. Allow **256 concurrent connections** and **32 per peer
+IP**. Canonicalize IPv4-mapped addresses and pool loopback addresses
+together. Excess sockets close before TLS. Hold the slots throughout the
+five-second handshake deadline and until the connection closes. Pass the
+original TCP peer to the router. Hyper's ten-second header deadline also
+covers idle keep-alive between requests. Give the body ten seconds from
+headers, including time spent on admission. Never buffer it before
+authentication. Independent peers can still exhaust the global cap.
 
 All paths below are relative to `/v1/jobs`. The model owns the constants.
 Responses are the corresponding `JobsApi` results in JSON with the usual
@@ -173,7 +201,7 @@ Responses are the corresponding `JobsApi` results in JSON with the usual
 
 Enabled jobs paths enter a common handler for every verb. HEAD uses
 the GET checks and suppresses the response body. Unsupported methods
-get the usual denial. Other paths still use the original router.
+get the usual denial. Unknown paths on the jobs listener return 404 and close.
 
 ### Queue reads
 
@@ -212,7 +240,7 @@ local MagicDNS label or the full `Self.DNSName`. Read bounded Tailscale
 status at publication. While the name is unknown, the credential thread
 retries at least 30 seconds after the previous lookup finishes. It keeps
 refreshing the token while polling status. Shutdown closes lookup
-admission and kills the active status process group. The first full
+admission and kills active lookup process groups. The first full
 name stays in memory until restart. Host checks read only that cached
 name. Ignore case and allow an optional decimal port.
 A short label alone cannot authorize another tailnet's full name.
@@ -256,8 +284,8 @@ bearer as the sole evidence. Do not expose such a relay. Count failed
 credential attempts by canonical address in 60-second windows, keeping
 at most 4096 records. After 16 failures delay further credential denials
 by 100 ms, with up to 32 delayed responses across addresses. Further
-denials return immediately. All matched job routes close the connection
-on 4xx responses, including early denials. A correct credential
+denials return immediately. Close on every denial, including early
+failures, unknown paths and 5xx responses. A correct credential
 never consumes or depends on that failure budget.
 
 Replace caller-supplied submitter, machine and transport for plan,
@@ -270,7 +298,8 @@ multiple submitters.
 A networked container can appear to be its worker's owner. Keep the token
 off workers and out of all job data. The orchestrator stores 256 random
 bits as 64 lowercase hex characters in `orchestrator/jobs.token`. Only
-`jobs token` prints it. `--rotate` replaces it atomically. Both readers
+`jobs token` prints it as part of the registration line. `--rotate`
+replaces the bearer atomically and retains the pin. Both readers
 require a singly linked regular file owned by the effective user with mode
 0600 and open without following symlinks.
 
@@ -321,21 +350,35 @@ escaping rules re-exported by the client and view.
 `--remote` overrides `[client] orchestrator`. Without either the CLI opens
 the local queue. `run --local` always stays local, as do worker, agent
 and credential commands. Human output names the selected orchestrator.
-`jobs remote add URL` reads redirected stdin and atomically writes
-`jobs-<sha256>.token` beside `jobs.toml`. Hash the canonical endpoint
-(scheme, lowercase host, canonical bracketed IPv6 literals and explicit
-port). Reject trailing dots in host names. Ignore legacy `jobs.token`
-there. Read the matching file before any connection or identity call.
+`jobs remote add URL` reads one private registration line from stdin.
+`jobs token` writes `tj1.<bearer>.<pin>` followed by LF. Both fields
+are 64 lowercase hex digits. The desktop passes the same line to
+`jobs_config::save_remote`. Save it atomically as `jobs-<sha256>.token`
+beside `jobs.toml`. Hash the canonical endpoint including HTTPS scheme,
+lowercase host, canonical bracketed IPv6 literals and explicit port
+(default 443 for URLs). Reject trailing dots. Ignore the old shared
+`jobs.token` there. Reject HTTP, missing pins and old bare credentials
+before connecting or looking up a peer. Report the endpoint and the
+registration command. There is no migration or cleartext fallback.
 
 Resolve `localhost` to loopback directly. Otherwise accept literal loopback
 or match an IP, full DNS name or unique short label in local Tailscale
 status and verify the chosen IP with WhoIs. Pin that address for this
-client. Only an exact `[client] allow_unverified` entry bypasses peer
-verification and permits ordinary DNS (two seconds). This exception
-trusts the endpoint with both jobs and credentials. No queue fallback,
-proxy, redirect or second resolution. HTTPS uses rustls with the
-`webpki-roots` public trust anchors. Verify the original URL host, using
-SNI for DNS names and IP certificate matching for literal addresses.
+client. Only an exact `[client] allow_unverified` entry bypasses the
+client's same-owner check and permits ordinary DNS (two seconds). Server
+admission and TLS verification always apply. No queue fallback, proxy,
+redirect or second resolution.
+
+Require TLS 1.3 with rustls and AWS-LC. Compare SHA-256 of the full
+leaf DER against the endpoint pin. Reissuing a certificate with the same
+key changes its identity because the pin covers names, validity and
+extensions too. Refuse intermediates. Use that one leaf as the only
+WebPKI trust anchor, checking current validity, server use and the fixed
+service name. Delegate TLS CertificateVerify to rustls with the leaf key
+and ECDSA P-256/SHA-256. A certificate alone cannot prove key possession.
+Disable resumption, session storage, tickets and early data. Finish the
+handshake within five seconds and the operation budget before writing
+any HTTP bytes, including on retries, resumed chunks and log polling.
 
 Write HTTP/1.1 directly to a fresh pinned connection per request, keeping
 authorization outside wire-tracing serializers even at trace level.
@@ -493,20 +536,19 @@ individual screening path.
 
 ### Qualification boundary
 
-Hermetic tests use ephemeral loopback HTTP, injected identities, a
-fault-injecting SSH substitute, the real forced agent and fake Docker.
-They exercise authorization, interrupted replies, chunk replay, worker
-failures, stalled maintenance, enrollment replacement, injected SSH
-deadline expiry, classified loss evidence, locked process state, terminal
-rendering and queue recovery. A Linux client test uses OpenSSL to generate
-a disposable certificate, then checks the pinned socket and the URL name
-with rustls. This exercises existing HTTPS client support. It provides no
-server authentication for the plain HTTP listener. The opt-in BusyBox
-path uses local Docker
-with the same loopback and SSH substitute. This does not qualify live
-tailnet identities, SSH servers, remote host keys, large-transfer
-throughput, GPU execution or deployment. Keep the feature disabled
-pending independent adversarial review.
+Hermetic tests use ephemeral loopback TLS, injected identities, an SSH
+substitute, the real forced agent and fake Docker. Raw HTTP fixtures use
+a rustls adapter for each end of the interrupted-reply tests. Cases
+include certificate replacement, failed proof of key possession, silent
+peers, capacity and shutdown, authorization, interrupted replies, chunk
+replay, worker failures, stalled maintenance, enrollment replacement,
+SSH deadline expiry, classified loss evidence and queue recovery. The
+opt-in BusyBox path uses local Docker with the same loopback and SSH
+substitute. Live tailnet identities, host keys, worker confinement,
+large transfers and deployment need separate qualification. In particular,
+Tailscale SSH ignores `authorized_keys` and may resolve the remote command
+through the login shell's `PATH`. Keep remote execution disabled pending
+independent review.
 
 ## Inputs and identity
 

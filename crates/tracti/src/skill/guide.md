@@ -29,6 +29,19 @@ installed `tracti` version.
 
 ## Compute jobs (Linux)
 
+Remote workers were implemented and reviewed through the previous
+transport. Keep remote execution disabled pending review of the new
+pinned TLS listener and qualification on a real second machine.
+
+The local CLI can open the queue directly. A jobs URL must use HTTPS,
+including on loopback. The owner sets `listen` under `[orchestrator]`
+in `jobs.toml` (default port 7879 per address) and runs `tracti jobs token`
+there before starting `serve`. The usage port has no job routes.
+`tracti jobs remote add https://HOST:7879` reads the complete private
+registration line from stdin. Never put it in arguments, chat or logs.
+Report a failed TLS check to the owner. Verify any replacement independently
+before registering again. `allow_unverified` cannot bypass the pin.
+
 Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
 queue instead of ad hoc SSH and tmux. If it fails, report the error.
 Never put secrets in a job file.
