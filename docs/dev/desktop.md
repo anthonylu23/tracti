@@ -14,15 +14,18 @@ desktop/                     a Cargo workspace of its own (Rune needs Rust 1.99)
   Cargo.toml                 Rune at one git rev, and its [patch.crates-io]
   tracti-desktop/src/
     main.rs                  app spec, worker threads, keys, headless scenes
-    backend.rs               flags; a local engine or a remote `tracti serve`
+    backend.rs               flags; a local engine or a remote `tracti serve`;
+                             the jobs client (jobs_opener)
     settings.rs              the app's preferences (desktop.toml)
     state.rs                 app state; requests through tracti_view::worker
+    jobs.rs                  the Jobs view's state and its own worker
     theme.rs                 roles (ui.md tokens) from Rune's system theme
     ui/                      one module per view, widgets.rs for components
     tests.rs                 headless tests on a synthetic engine
 crates/tracti-view/          what the TUI and desktop share: plan cards,
                              usage shares, compute readings, ranges,
-                             formatting, the worker
+                             formatting, the worker; jobs.rs: the jobs
+                             worker, queue grouping, wording, log escaping
 scripts/bundle-mac.sh        tracti.app
 ```
 
@@ -48,7 +51,9 @@ Use `tracti-desktop --version` to check a package without opening the UI.
 Both `--version` and `--install` run before the single-instance check.
 
 Flags: `--remote HOST`, `--db PATH`, `--config PATH`, `--no-scan`,
-`--no-pull`, `--no-poll`. Locally the app does what `tracti tui` does: scans
+`--no-pull`, `--no-poll`, `--jobs URL`. `tracti-desktop jobs …` prints an
+error and exits 2 before anything else: the desktop is never a jobs
+command or a worker agent. Locally the app does what `tracti tui` does: scans
 before each refresh, pulls peers and polls plan meters in the background
 (`tracti_sync::background`), on a database connection of its own. A
 second launch with the same identity brings the first forward. Closing the
@@ -91,6 +96,41 @@ pass (`PeerSource::File`), and an add runs a pass at once. The `peers`
 scene shows the section with synthetic candidates, so its snapshot needs
 no tailnet or SSH.
 
+## Jobs
+
+The Jobs view is a client of an orchestrator, on every platform, through
+`tracti_client::JobsClient` ([jobs.md](jobs.md)). The desktop does not
+depend on `tracti-jobs`, never opens `jobs.db` and never starts an agent.
+The orchestrator is `--jobs URL`, else `jobs_orchestrator` in
+`desktop.toml` (Settings › Jobs); empty means not configured. `--remote`
+does not choose it.
+
+`backend::jobs_opener` is the one place the client is built:
+`JobsClient::configured(url, jobs_config, &[], tailscale_bin)`, with
+`jobs_config` found as the CLI does (`$TRACTI_JOBS_CONFIG`, else
+`jobs.toml` beside the default config). A missing credential file is told
+apart (`Problem::NoCredential`) so the view can show the command that saves
+one; the app never enters, shows or stores the token.
+
+Requests go to a second worker thread (`tracti-jobs`,
+`tracti_view::jobs::serve`), separate from the usage worker, so a slow or
+failing orchestrator never delays a usage view. It builds the client on
+its thread when first asked, and again after a refused credential. Slots
+are `Board`, `Detail`, `Log` and `Cancel`; replies carry a generation and
+stale ones are dropped. A board is the nodes, the list, and details for
+active non-queued jobs plus the 20 newest finished ones (finished details
+are cached). The board reloads every 5 s while the view is shown; the open
+job's log is read every 2 s while it runs, even on another view, from the
+last offset, and kept to 256 KiB. Job output is untrusted:
+`tracti_view::jobs::LogTail` (logs) and `clean` (every other remote
+string) escape control characters except newline and tab, every format
+character (Unicode category Cf: bidi controls, zero-width characters,
+U+FEFF, tag characters, …), and line and paragraph separators before
+anything is drawn.
+
+Cancel is the only change, and only after confirmation (`Jobs::confirm`
+must name the selected job).
+
 ## Headless snapshots and tests
 
 Debug builds take Rune's tooling flags. Scenes (in `main.rs`) load data
@@ -109,7 +149,12 @@ the app migrates and scans the database it opens. `cargo test` in
 synthetic logs (`src/tests.rs`).
 
 The `compute` scene shows the resource cards and `machines` shows sync status,
-usage and accounts. The `update` scene shows a synthetic newer release in the sidebar.
+usage and accounts. The jobs scenes run over a synthetic `JobsApi`
+(`tracti_view::jobs::sample`), never an orchestrator: `jobs`, `jobs-detail`
+(a running job and its log, with a hostile line), `jobs-cancel` (the
+confirmation), `jobs-empty`, `jobs-error` (an orchestrator that stopped
+answering), `jobs-unconfigured` and `jobs-credential`. Snapshot them with
+`TRACTI_JOBS_CONFIG` pointing into a temporary directory. The `update` scene shows a synthetic newer release in the sidebar.
 Interactive runs poll the [shared release checker](architecture.md#versions-and-releases)
 on the regular UI tick. Settings persists `auto_update` in `desktop.toml`.
 The desktop download worker stages the selected packages. The UI commits

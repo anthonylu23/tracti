@@ -83,7 +83,8 @@ pub fn view(s: &State, c: Ctx) -> El {
         .child(group(p, "General", general))
         .child(group(p, "Sync", sync))
         .child(group(p, "Updates", update_rows(s, p)))
-        .child(group(p, "Machines", machine_rows(s, p)));
+        .child(group(p, "Machines", machine_rows(s, p)))
+        .child(group(p, "Jobs", jobs_rows(s, p)));
     groups.child(group(p, "Data", data_rows(s, p)))
 }
 
@@ -425,6 +426,44 @@ fn machine_rows(s: &State, p: Paint) -> Vec<El> {
         );
     }
     rows
+}
+
+/// The Jobs view's orchestrator: an address saved here; its credential
+/// is saved by `tracti jobs remote add` and never shown.
+fn jobs_rows(s: &State, p: Paint) -> Vec<El> {
+    let j = &s.jobs;
+    let field = row()
+        .key("jobs-orchestrator-field")
+        .w(230.0)
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(p.control_track)
+        .child(
+            text_input(&j.field, theme::BODY)
+                .key("jobs-orchestrator-input")
+                .label("Orchestrator")
+                .placeholder("http://host:7878", p.muted)
+                .single_line()
+                .color(p.text)
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.jobs.field)
+                .on_submit(|s: &mut State, _| s.save_jobs_orchestrator()),
+        );
+    let controls = row().gap(8.0).items_center().child(field).child(button(
+        p,
+        "jobs-orchestrator-save",
+        "Save",
+        |s| s.save_jobs_orchestrator(),
+    ));
+    let detail = match &j.flag {
+        Some(f) => format!("This run uses {} (--jobs).", tracti_view::jobs::clean(f)),
+        None => "A tracti serve that runs the queue. Save its credential on this \
+                 machine with tracti jobs remote add."
+            .to_string(),
+    };
+    vec![two_line(p, "Orchestrator", &detail, p.muted, controls)]
 }
 
 /// A name over a line of detail, and its actions on the right.
