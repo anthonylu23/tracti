@@ -37,6 +37,7 @@ pub(crate) struct Settings {
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ClientSettings {
+    allow_unverified: Vec<String>,
     orchestrator: Option<String>,
 }
 
@@ -137,6 +138,9 @@ impl LocalJobs {
         })
     }
 
+    pub fn allow_unverified(&self) -> &[String] {
+        &self.client.allow_unverified
+    }
     pub fn remote(&self) -> Option<&str> {
         self.client.orchestrator.as_deref()
     }
@@ -202,6 +206,7 @@ impl LocalJobs {
         }) {
             return Err(ApiError::invalid("invalid stored jobs route"));
         }
+        q.store.1 = true;
         q.shutdown = shutdown;
         q.local = Some(Arc::new(
             ProcessWorker::local(std::env::current_exe().map_err(ApiError::internal)?)

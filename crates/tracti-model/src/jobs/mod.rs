@@ -34,6 +34,8 @@ impl AttemptId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<SubmissionTransport>,
     pub submitter: String,
     pub machine: String,
     pub project: String,
@@ -195,6 +197,9 @@ pub struct JobNodeInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobNode {
+    /// Changes on every new enrollment, even for an identical destination.
+    #[serde(default)]
+    pub generation: i64,
     /// Live diagnostics on a production nodes() read. Never persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<NodeProbe>,
@@ -244,7 +249,26 @@ pub struct OutputQuery {
     pub limit: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionTransport {
+    Local,
+    Loopback,
+    Tailnet,
+}
+
+pub const OWNER: &str = "owner";
+
 pub trait JobsApi {
+    /// Require complete-archive screening at the point of publication.
+    fn put_screened(&self, _: &ArtifactChunk, _: &dyn Fn(&[u8]) -> bool) -> ApiResult<()> {
+        Err(crate::ApiError::unavailable("screened uploads unavailable"))
+    }
+    /// Live probes may initialize worker state. Never do this on a listing.
+    fn probe_nodes(&self) -> ApiResult<Vec<JobNode>> {
+        self.nodes()
+    }
+
     /// Check admission before uploading bytes. A matching retry returns its job.
     /// Submission repeats the checks atomically.
     fn preflight(&self, request: &SubmitJob) -> ApiResult<Option<Job>>;
@@ -295,6 +319,7 @@ pub mod routes {
     /// POST, owner only.
     pub const FORCE_RESOLVE_LOST: &str = "/v1/jobs/{id}/attempts/{number}/force-resolve-lost";
     pub const LOGS: &str = "/v1/jobs/{id}/logs";
+    pub const PROBE: &str = "/v1/jobs/probe-nodes";
     pub const NODES: &str = "/v1/jobs/nodes";
     /// PUT add, DELETE remove.
     pub const NODE: &str = "/v1/jobs/nodes/{name}";

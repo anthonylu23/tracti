@@ -8,7 +8,11 @@ use std::{
 };
 
 impl Orchestrator {
-    pub(super) fn upload(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
+    pub(super) fn upload(
+        &self,
+        chunk: &ArtifactChunk,
+        check: &dyn Fn(&[u8]) -> bool,
+    ) -> ApiResult<()> {
         let ArtifactChunk {
             sha256,
             offset,
@@ -48,7 +52,26 @@ impl Orchestrator {
             if *last {
                 file.rewind()?;
                 let mut hash = Sha256::new();
-                io::copy(&mut file, &mut hash)?;
+                // Retain 63 bytes between reads to cover every 64-byte bearer
+                // across both transport and file buffer boundaries.
+                let mut window = vec![0; MAX_CHUNK_BYTES as usize + 63];
+                let mut carry = 0;
+                loop {
+                    let n = file.read(&mut window[carry..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    let end = carry + n;
+                    if !check(&window[..end]) {
+                        fs::remove_file(partial)?;
+                        return Err(
+                            ApiError::invalid("archive contains a private credential").into()
+                        );
+                    }
+                    hash.update(&window[carry..end]);
+                    carry = end.min(63);
+                    window.copy_within(end - carry..end, 0);
+                }
                 if format!("{:x}", hash.finalize()) != *sha256 {
                     fs::remove_file(partial)?;
                     return Err(ApiError::invalid("artifact SHA-256 mismatch").into());

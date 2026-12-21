@@ -461,7 +461,7 @@ with open(sys.argv[0]+'.fds','w') as out:
             let request=SubmitJob{
                 spec:parse_yaml("name: test\nimage: img\ncommand: [test]\nresources: {cpus: 1, memory: 8MiB}\nsource: {mode: none}").unwrap(),
                 artifact:None,idempotency_key:"test".into(),
-                context:SubmissionContext{submitter:"test".into(),machine:"here".into(),project:"test".into(),
+                context:SubmissionContext {transport:None,submitter:"test".into(),machine:"here".into(),project:"test".into(),
                     tags:vec![],session:None,rex_pane:None},
             };
             let id = q.submit(&request).unwrap().id;

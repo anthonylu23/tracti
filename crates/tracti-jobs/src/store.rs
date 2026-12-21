@@ -44,10 +44,16 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     // A reservation remains here until the scheduler commits intent to
     // deliver this particular attempt. Only the scheduler owner consumes it.
     "CREATE TABLE unsent (job INTEGER PRIMARY KEY REFERENCES jobs(id), number INTEGER NOT NULL);",
+    // A monotonically increasing enrollment id survives delete and re-add.
+    "CREATE INDEX job_keys ON jobs(idem);
+     ALTER TABLE nodes ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
+     UPDATE nodes SET generation=rowid;
+     ALTER TABLE queue ADD COLUMN enrollment INTEGER NOT NULL DEFAULT 0;
+     UPDATE queue SET enrollment=coalesce((SELECT max(generation) FROM nodes),0);",
 ];
 
-pub(crate) struct Store(Mutex<Connection>);
-pub(crate) struct Db<'a>(&'a Connection);
+pub(crate) struct Store(Mutex<Connection>, pub(crate) bool);
+pub(crate) struct Db<'a>(&'a Connection, bool);
 pub(crate) type Cursors = BTreeMap<Priority, String>;
 
 fn json(data: &impl Serialize) -> Result<String> {
@@ -80,7 +86,7 @@ impl Store {
         let owner: String = tx.query_one("SELECT controller FROM queue", [], |r| r.get(0))?;
         ensure!(owner == controller, "controller mismatch");
         tx.commit()?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self(Mutex::new(db), false))
     }
 
     pub fn tx<T>(&self, f: impl FnOnce(Db<'_>) -> Result<T>) -> ApiResult<T> {
@@ -103,7 +109,7 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(mode)
             .map_err(ApiError::internal)?;
-        let result = f(Db(&tx)).map_err(|err| {
+        let result = f(Db(&tx, self.1)).map_err(|err| {
             err.downcast::<ApiError>()
                 .unwrap_or_else(ApiError::internal)
         })?;
@@ -157,13 +163,27 @@ impl Db<'_> {
         resolved: &ResolvedJob,
         limit: u32,
     ) -> Result<Option<Job>> {
-        let user = &request.context.submitter;
+        let user = if self.1 {
+            OWNER
+        } else {
+            &request.context.submitter
+        };
         let key = &request.idempotency_key;
+        if self.1
+            && self
+                .0
+                .query_row("SELECT count(*) FROM jobs WHERE idem=?", [key], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                > 1
+        {
+            return Err(ApiError::invalid("ambiguous legacy idempotency key").into());
+        }
         if let Some((id, removed)) = self
             .0
             .query_row(
-                "SELECT id,removed FROM jobs WHERE submitter=? AND idem=?",
-                params![user, key],
+                "SELECT id,removed FROM jobs WHERE (submitter=? OR ?) AND idem=? ORDER BY id LIMIT 1",
+                params![user,self.1,key],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?
@@ -178,9 +198,10 @@ impl Db<'_> {
             return Ok(Some(job));
         }
         let queued: i64 = self.0.query_one(
-            "SELECT count(*) FROM jobs WHERE submitter=? AND state IN (?,?)",
+            "SELECT count(*) FROM jobs WHERE (submitter=? OR ?) AND state IN (?,?)",
             params![
                 user,
+                self.1,
                 json(&JobState::Queued)?,
                 json(&JobState::Dispatching)?
             ],
@@ -202,7 +223,11 @@ impl Db<'_> {
         if let Some(job) = self.preflight(request, &resolved, limit)? {
             return Ok(job);
         }
-        let user = &request.context.submitter;
+        let user = if self.1 {
+            OWNER
+        } else {
+            &request.context.submitter
+        };
         let key = &request.idempotency_key;
         let id = JobId(self.0.query_one(
             "INSERT INTO jobs(submitter,idem,resolved,context,submitted,state,pending,bypasses)
@@ -281,7 +306,7 @@ impl Db<'_> {
     }
 
     fn record(&self, row: &Row<'_>) -> Result<Record> {
-        let job = Job {
+        let mut job = Job {
             id: JobId(row.get::<_, i64>(0)?.try_into()?),
             resolved: field(row, 1)?,
             context: field(row, 2)?,
@@ -290,6 +315,9 @@ impl Db<'_> {
             pending: field(row, 5)?,
             bypasses: row.get(6)?,
         };
+        if self.1 {
+            job.context.submitter = OWNER.into();
+        }
         let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id,oom_evidence FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
         let mut attempts = Vec::new();
@@ -463,13 +491,14 @@ impl Db<'_> {
 
     pub fn nodes(&self) -> Result<Vec<JobNode>> {
         let mut stmt = self.0.prepare(
-            "SELECT name,draining,contact,blocked,ssh,command,worker_id FROM nodes ORDER BY name",
+            "SELECT name,draining,contact,blocked,ssh,command,worker_id,generation FROM nodes ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
         let mut nodes = Vec::new();
         while let Some(r) = rows.next()? {
             nodes.push(JobNode {
                 probe: None,
+                generation: r.get(7)?,
                 name: r.get(0)?,
                 ssh: r.get(4)?,
                 command: r.get(5)?,
@@ -482,10 +511,18 @@ impl Db<'_> {
         Ok(nodes)
     }
 
+    pub fn next_enrollment(&self) -> Result<i64> {
+        Ok(self.0.query_one(
+            "UPDATE queue SET enrollment=enrollment+1 RETURNING enrollment",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn put_node(&self, node: &JobNode) -> Result<()> {
         self.0.execute(
-            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id)
-             VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id,generation)
+             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
              draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked",
             params![
                 node.name,
@@ -494,7 +531,8 @@ impl Db<'_> {
                 json(&node.blocked)?,
                 node.ssh,
                 node.command,
-                node.worker_id
+                node.worker_id,
+                node.generation
             ],
         )?;
         Ok(())

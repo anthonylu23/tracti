@@ -24,7 +24,7 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 /// A single scheduler calls tick. JobsApi calls may race with it. All worker
 /// exchanges happen between short transactions, never inside one.
 pub struct Orchestrator {
-    store: Store,
+    pub(crate) store: Store,
     settings: OrchestratorSettings,
     workers: BTreeMap<String, Arc<dyn Worker>>,
     #[cfg(target_os = "linux")]
@@ -882,6 +882,24 @@ fn observe(
     Ok(Some(observation.err()))
 }
 
+impl Orchestrator {
+    fn list_nodes(&self, probe: bool) -> ApiResult<Vec<JobNode>> {
+        let mut nodes = self.store.read(|db| {
+            let records = db.records()?;
+            Ok(db
+                .nodes()?
+                .into_iter()
+                .map(|node| node_status(node, &records))
+                .collect::<Vec<_>>())
+        })?;
+        if probe && self.local.is_some() {
+            for node in &mut nodes {
+                self.probe(node)?;
+            }
+        }
+        Ok(nodes)
+    }
+}
 impl JobsApi for Orchestrator {
     fn preflight(&self, request: &SubmitJob) -> ApiResult<Option<Job>> {
         if request.idempotency_key.trim().is_empty() {
@@ -893,7 +911,10 @@ impl JobsApi for Orchestrator {
     }
 
     fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
-        self.upload(chunk)
+        self.upload(chunk, &|_| true)
+    }
+    fn put_screened(&self, chunk: &ArtifactChunk, check: &dyn Fn(&[u8]) -> bool) -> ApiResult<()> {
+        self.upload(chunk, check)
     }
     fn output_manifest(&self, attempt: AttemptId) -> ApiResult<OutputManifest> {
         self.manifest(attempt)
@@ -1070,22 +1091,12 @@ impl JobsApi for Orchestrator {
     }
 
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
-        let mut nodes = self.store.read(|db| {
-            let records = db.records()?;
-            Ok(db
-                .nodes()?
-                .into_iter()
-                .map(|node| node_status(node, &records))
-                .collect::<Vec<_>>())
-        })?;
-        if self.local.is_some() {
-            for node in &mut nodes {
-                self.probe(node)?;
-            }
-        }
-        Ok(nodes)
+        self.list_nodes(false)
     }
 
+    fn probe_nodes(&self) -> ApiResult<Vec<JobNode>> {
+        self.list_nodes(true)
+    }
     fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode> {
         if self.local.is_some() && input.command.is_some() {
             return Err(ApiError::invalid("custom worker commands are forbidden"));
@@ -1163,6 +1174,7 @@ impl JobsApi for Orchestrator {
                 );
             }
             let node = JobNode {
+                generation: db.next_enrollment()?,
                 probe: self.local.as_ref().map(|_| NodeProbe {
                     reachable: true,
                     protocol: Some(JOBS_AGENT_PROTOCOL),

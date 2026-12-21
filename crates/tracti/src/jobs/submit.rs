@@ -95,7 +95,8 @@ impl Input {
                 .into_owned()
         });
         let context = SubmissionContext {
-            submitter: format!("uid:{}", rustix::process::geteuid().as_raw()),
+            transport: Some(SubmissionTransport::Local),
+            submitter: OWNER.into(),
             machine: std::fs::read_to_string("/proc/sys/kernel/hostname")?
                 .trim()
                 .into(),

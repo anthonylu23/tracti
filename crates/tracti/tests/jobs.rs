@@ -182,6 +182,7 @@ fn launch(job: u64, script: &str, artifact: Option<String>, extra: &str) -> Laun
             dirty: false,
         }),
         context: SubmissionContext {
+            transport: None,
             submitter: "worker-test".into(),
             machine: "here".into(),
             project: "test".into(),

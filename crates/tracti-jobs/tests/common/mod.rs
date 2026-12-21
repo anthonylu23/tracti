@@ -32,7 +32,7 @@ pub fn request(key: &str) -> SubmitJob {
     SubmitJob {
         spec: parse_yaml("name: hello\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 4GiB}").unwrap(),
         artifact: None,
-        context: SubmissionContext {submitter: "caller".into(), machine: "here".into(), project: "alpha".into(),
+        context: SubmissionContext {transport:None,submitter: "caller".into(), machine: "here".into(), project: "alpha".into(),
             tags: vec![], session: None, rex_pane: None},
         idempotency_key: key.into(),
     }
