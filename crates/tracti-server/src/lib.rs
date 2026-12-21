@@ -204,25 +204,26 @@ pub fn serve_with_jobs<G>(
             result = &mut serving => Some(result),
         };
         state.shutdown();
+        let published = state.jobs_published();
         drop(background);
-        // Stop waiting for all listeners and background tasks together.
-        // Dropping the owned runtime closes any remaining connections.
-        let deadline = tokio::time::Instant::now() + DRAIN;
-        let result = match served {
-            Some(result) => result,
-            None => tokio::time::timeout_at(deadline, serving)
-                .await
-                .unwrap_or(Ok(())),
-        };
-        let _ = tokio::time::timeout_at(deadline, async {
+        let finish = async {
+            let result = match served {
+                Some(result) => result,
+                None => serving.await,
+            };
             let _ = scanner.await;
             let _ = sampler.await;
             if let Some(p) = pulls {
                 let _ = p.await;
             }
-        })
-        .await;
-        result
+            result
+        };
+        if published {
+            // Closing the owned runtime drops connections still in flight.
+            tokio::time::timeout(DRAIN, finish).await.unwrap_or(Ok(()))
+        } else {
+            finish.await
+        }
     });
     // The file watcher may be mid-wait on a blocking thread; don't wait for it.
     rt.shutdown_timeout(Duration::from_secs(2));

@@ -43,10 +43,13 @@ Failed ticks log a fixed diagnostic and back off from 250 ms to 30 seconds.
 At server shutdown the HTTP runtime signals the jobs companion while
 connections drain. It waits at most two seconds for the companion,
 including startup. Shutdown also interrupts the wait for listener
-handoff. The original usage listener and the published listener share
-one two-second drain budget. Missing credentials deny requests on an
+handoff. Without published job routes, drain all accepted usage requests
+and join scan, sample and pull tasks without a deadline, as in usage-only
+service. The existing runtime shutdown timeout remains two seconds.
+Once jobs are published, the original usage listener and the published
+listener share one two-second drain budget. Missing credentials deny requests on an
 already published listener. They do not prevent publication. After the
-companion stops, allow at most two seconds in total for listener and
+companion stops with routes published, allow at most two seconds in total for listener and
 background task joins, then two seconds for runtime shutdown. This
 bounds the CLI shutdown waits at six seconds plus scheduling overhead,
 even with an idle socket or an unfinished request. Dropping the owned

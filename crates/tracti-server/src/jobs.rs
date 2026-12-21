@@ -117,6 +117,10 @@ impl JobRoutes {
         true
     }
 
+    pub(crate) fn published(&self) -> bool {
+        self.0.service.get().is_some()
+    }
+
     pub(crate) fn activation(&self) -> tokio::sync::watch::Receiver<bool> {
         self.0.enabled.subscribe()
     }

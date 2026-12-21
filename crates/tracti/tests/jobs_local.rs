@@ -768,6 +768,15 @@ fn serve_case(case: &str) {
         f.call(&["wait", "1"], 19);
         f.call(&["rm", "1"], 0);
     }
+    let allocation = br#"{"node":"machine:fixture","window":"day","limit":{"usd":7.0}}"#;
+    if case == "disabled" {
+        s = std::net::TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(s,"PUT /v1/allocations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",allocation.len()).unwrap();
+        let mut ready = [0; 25];
+        s.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
     let no_token = case.starts_with("no-token");
     if no_token {
         // Routes are published before token creation. Wait for the
@@ -802,7 +811,19 @@ fn serve_case(case: &str) {
         std::thread::yield_now();
     }
     let stalled = (case == "stalled").then(|| await_stall(&f));
+    let started = std::time::Instant::now();
     kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    if case == "disabled" {
+        while !log.contains("shutting down") {
+            assert_ne!(reader.read_line(&mut log).unwrap(), 0, "{log}");
+        }
+        std::thread::sleep(Duration::from_millis(2300));
+        s.write_all(allocation).unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("machine:fixture"));
+    }
     if let Some(pid) = stalled {
         wait_for_shutdown(&f, &mut child, pid);
     }
@@ -822,6 +843,15 @@ fn serve_case(case: &str) {
     }
     reader.read_to_string(&mut log).unwrap();
     assert!(child.wait().unwrap().success(), "{case} {log}");
+    if case == "no-token" {
+        // Allow the existing runtime wait for the usage watcher. Neither
+        // the companion nor the HTTP drain should consume another deadline.
+        assert!(
+            started.elapsed() < Duration::from_millis(2700),
+            "idle shutdown took {:?}",
+            started.elapsed()
+        );
+    }
     if case != "stalled" {
         assert_eq!(
             log.matches("tracti jobs:").count(),

@@ -620,6 +620,7 @@ async fn shutdown_bounds_every_listener_state() {
     for case in [
         "disabled",
         "unpublished",
+        "usage-slow",
         "no-token",
         "published",
         "idle",
@@ -647,13 +648,35 @@ async fn shutdown_bounds_every_listener_state() {
         }
         let enable = |token| assert!(jobs.enable(Arc::new(Stub::default()), move || token, false));
         match case {
-            "disabled" | "unpublished" | "handoff" => {}
+            "disabled" | "unpublished" | "usage-slow" | "handoff" => {}
             "no-token" => enable(None),
             _ => enable(Some(TOKEN)),
         }
         let task = tokio::spawn(crate::serve_on(listener, state.clone()));
         let mut conn = TcpStream::connect(addr).await.unwrap();
         match case {
+            "usage-slow" => {
+                // The CLI installs a publication slot even with jobs disabled.
+                let body = br#"{"node":"machine:fixture","window":"day","limit":{"usd":7.0}}"#;
+                conn.write_all(format!("PUT /v1/allocations HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+                let mut ready = [0; 25];
+                conn.read_exact(&mut ready).await.unwrap();
+                assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+                tokio::time::pause();
+                state.shutdown();
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_secs(3)).await;
+                tokio::task::yield_now().await;
+                assert!(!task.is_finished(), "usage drain was cut short");
+                tokio::time::resume();
+                conn.write_all(body).await.unwrap();
+                let mut response = String::new();
+                conn.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(response.contains("machine:fixture"));
+                task.await.unwrap().unwrap();
+                continue;
+            }
             "handoff" | "in-flight" | "no-token" => {
                 // Withhold the body after the handler has started reading.
                 // A usage request can also straddle publication.
@@ -700,12 +723,19 @@ async fn shutdown_bounds_every_listener_state() {
         }
         // Virtual time covers the shutdown budget only, never startup or network I/O.
         tokio::time::pause();
+        let before = tokio::time::Instant::now();
         state.shutdown();
         tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .unwrap_or_else(|_| panic!("listener hung on shutdown in {case}"))
             .unwrap()
             .unwrap();
+        if matches!(case, "idle" | "published" | "unpublished" | "disabled") {
+            assert!(
+                before.elapsed() < Duration::from_millis(250),
+                "idle drain consumed a timeout in {case}"
+            );
+        }
         tokio::time::resume();
         drop(conn);
     }

@@ -72,6 +72,10 @@ impl ServerState {
         self
     }
 
+    pub(crate) fn jobs_published(&self) -> bool {
+        self.jobs.as_ref().is_some_and(crate::JobRoutes::published)
+    }
+
     pub fn engine(&self) -> &SharedEngine {
         &self.engine
     }
@@ -157,20 +161,6 @@ pub async fn serve_on(
     listener: tokio::net::TcpListener,
     state: ServerState,
 ) -> std::io::Result<()> {
-    // Both accept loops must share one drain budget. A connection can
-    // outlive handoff, and HTTP graceful shutdown waits indefinitely for
-    // a peer that never finishes a request body or reads a response.
-    let stopped = state.stopped();
-    tokio::select! {
-        result = serve_listeners(listener, state) => result,
-        _ = async { stopped.await; tokio::time::sleep(crate::DRAIN).await } => Ok(()),
-    }
-}
-
-async fn serve_listeners(
-    listener: tokio::net::TcpListener,
-    state: ServerState,
-) -> std::io::Result<()> {
     let stopped = state.stopped();
     let Some(jobs) = state.jobs.as_ref() else {
         let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -178,6 +168,29 @@ async fn serve_listeners(
             .with_graceful_shutdown(stopped)
             .await;
     };
+    let listeners = serve_listeners(listener, state.clone(), jobs.activation());
+    tokio::pin!(listeners);
+    tokio::select! {
+        result = &mut listeners => return result,
+        _ = stopped => {}
+    }
+    // A slot exists even for disabled jobs. Limit both accept loops
+    // together only once the companion has actually published routes.
+    if state.jobs_published() {
+        tokio::time::timeout(crate::DRAIN, listeners)
+            .await
+            .unwrap_or(Ok(()))
+    } else {
+        listeners.await
+    }
+}
+
+async fn serve_listeners(
+    listener: tokio::net::TcpListener,
+    state: ServerState,
+    activation: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let stopped = state.stopped();
     let mut usage = state.clone();
     usage.jobs = None;
     let app = router(usage).into_make_service_with_connect_info::<SocketAddr>();
@@ -186,7 +199,7 @@ async fn serve_listeners(
     let (send, receive) = tokio::sync::oneshot::channel();
     let startup = StartupListener {
         listener: Some(listener),
-        enabled: jobs.activation(),
+        enabled: activation,
         send: Some(send),
     };
     // TapIo supplies Axum's standard SocketAddr ConnectInfo implementation.
