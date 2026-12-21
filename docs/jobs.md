@@ -183,6 +183,10 @@ reconcile any jobs that finished in the meantime.
 `list` shows state, node, exit code and pending reason. `show ID` adds
 attempts, recent events, inputs and collection status. Use `show ID --json`
 for the full detail. `logs ID` reads retained logs.
+On a terminal, printable text, newlines and tabs are preserved. Control
+bytes and invalid text are escaped. Redirection and pipes preserve the
+original bytes. Use `logs ID --raw` only if you trust everything that
+could have written to the log. It allows terminal control sequences.
 Add `--follow` to poll until terminal. Docker rotates logs, so offsets
 can shift. `cancel ID` cancels a queued job immediately or requests a
 fenced stop. `wait ID` polls without driving the queue. Both `wait` and
@@ -240,20 +244,24 @@ disk quota. The fence journal persists.
 
 - `drain NODE` pauses new placements. Existing jobs continue.
   `resume NODE` allows placement again when the node is healthy.
-- `nodes remove NODE` removes the route once reservations and pending fences
-  clear. Fetch or remove finished jobs first. Re-enroll the same worker to
-  manage retained outputs again. Removing a route preserves ownership.
+- `nodes` lists saved state. Use `nodes probe` to contact workers.
+- `nodes remove NODE` requires all active reservations to clear. Fetch or
+  remove finished jobs first if possible. An SSH route can be retired
+  with a pending forced-loss fence. Re-enrolling the same worker restores
+  access to retained data and still requires that fence. Local routes
+  require all fences to clear before removal.
 - A missing, unconfirmed or ambiguous launch blocks placement on the node.
   A matching later observation can restore progress. Use `show ID` to find
   the current attempt, written as `JOB.NUMBER`.
 - `resolve-lost 7.1` asks the worker to stop and permanently fence that
   exact uncertain attempt. An acknowledgement marks the job lost without
-  retry. `resolve-lost 7.1 --force` requires a demonstrably unreachable
-  worker. It gives up proof of termination. Execution and output writes
-  may continue. The job is marked lost and the node stays blocked until
-  a future fence succeeds. A timeout, refusal or invalid response cannot
-  authorize this override. Both variants ask for confirmation unless
-  given `--yes`.
+  retry. Use `resolve-lost 7.1 --force` only if you accept that **the
+  container may still be running** and writing outputs. On SSH, this
+  requires a fresh probe that fails with a connection failure, timeout
+  or host-key failure. Investigate key changes independently. Any answer
+  prevents this override. The job is marked lost without retry. The node
+  takes no placements until it confirms the fence or you remove the
+  route. Both variants ask for confirmation unless given `--yes`.
 
 Prefix each command above with `tracti jobs`.
 
@@ -264,6 +272,13 @@ setup instructions describe the candidate for Linux CPU jobs. The
 orchestrator owns the queue. A client packages files locally and talks
 to the orchestrator over HTTP. The orchestrator alone connects to workers
 over SSH. None of these roles needs a usage sync peer.
+
+Use only machines and accounts you trust with your Docker access and
+the data you send. **Exactly-once launch and fencing rely on honest
+workers.** A lying worker could start a job, claim it refused the launch
+and hide the container. Another worker could then run a duplicate. A false
+stop or fence acknowledgement could leave a job writing outputs after
+the queue has released its capacity.
 
 ### Orchestrator
 
@@ -287,7 +302,8 @@ The key command prints only the public SSH key. Keep the private key on
 the orchestrator. Share the token **only with trusted submitting clients**.
 Keep it out of job files, mounted data, snapshots, worker secret stores,
 shell arguments and logs. Use `tracti jobs token --rotate` to replace it.
-Update each trusted client's file. The next request uses the new token.
+Repeat `jobs remote add` on each trusted client after rotation. The next
+request needs the new token. Rotate any credential exposed in a trace.
 
 After review, run `tracti serve` on the orchestrator. Use the default
 tailnet and loopback addresses. Binding beyond these networks exposes
@@ -302,6 +318,9 @@ calling tailnet device must belong to the same login as the orchestrator.
 Shared and tagged devices are refused. Usage `--allow-login` and
 `allow_logins` grant no job rights. Networked containers may reach the
 port under the host's identity. Protect the second credential accordingly.
+A local relay that strips proxy headers leaves the token as the only
+evidence of who sent the request. A wrong token skips the identity query
+and may get a faster denial than a valid token from an ineligible peer.
 
 ### Worker
 
@@ -320,10 +339,25 @@ If you keep policy or state elsewhere, supply absolute paths with
 prints. It starts with `restrict,command=` and pins this installation's
 absolute path to `jobs agent --forced`. The worker owner adds that line
 to the intended account's `~/.ssh/authorized_keys` after review. Tracti
-never edits it. Keep the executable, login shell startup files and
-directories under trusted control. Use an OpenSSH server that enforces
-the forced command and key restrictions. Keep this key separate from
-sync and interactive access.
+never edits it. Keep this key separate from sync and interactive access.
+
+Before authorizing the key, check the worker account.
+
+- Use an OpenSSH server that enforces the forced command and `restrict`.
+  Disable user-supplied environments (`PermitUserEnvironment no`) and
+  limit `AcceptEnv` to harmless values. Never accept shell, loader,
+  search path or program overrides.
+- Check the login shell and its startup files, including any system
+  hooks that run before the forced command. They must be trusted, quiet
+  and independent of client input.
+- Only the owner or a trusted administrator may control the executable,
+  its installation path and every parent directory. Apply the same rule
+  to shell startup files, policy, state and SSH configuration. Keep them
+  outside writable job mounts.
+
+The agent clears its environment, uses `/` as its working directory,
+sets umask `077` and closes inherited descriptors above standard error.
+These precautions start only after the shell launches the agent.
 
 ### Enrollment and submission
 
@@ -334,7 +368,7 @@ From the orchestrator, enroll and probe the worker.
 
 ```sh
 tracti jobs nodes add build --ssh user@worker.example.ts.net
-tracti jobs nodes
+tracti jobs nodes probe
 ```
 
 Check reachability, enrollment, protocol, worker policy and Docker.
@@ -342,12 +376,22 @@ NVIDIA runtime registration is diagnostic only. An incompatible
 protocol cannot run jobs. On a lost launch reply, the queue holds the
 reservation and pauses placements on that node. Wait for inspection
 to confirm the original container before considering manual resolution.
-An SSH error alone cannot authorize forced loss.
+A failed launch alone never permits forced loss.
 
-On the client, put the token's one line in `jobs.token` beside
-`jobs.toml`. Transfer it privately into a file owned by you with
-mode 0600. Links and broader permissions are refused. Set the
-orchestrator in that client's `jobs.toml`.
+### Client
+
+Transfer the one-line token through a private channel. On the client,
+register the exact destination from a private file or pipe. Run this
+command again to replace its credential.
+
+```sh
+tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
+```
+
+This stores a mode 0600 file beside `jobs.toml`, keyed by scheme, host
+and port. Keep the directory private. The old shared `jobs.token` file
+is ignored. Never paste a token into an argument. Set the default
+orchestrator in the client's `jobs.toml`.
 
 ```toml
 [client]
@@ -360,11 +404,24 @@ tracti jobs submit -f job.yaml --node build --idempotency-key example-001
 tracti jobs list
 ```
 
-`--remote URL` on a jobs command overrides that setting and sends the
-token to the specified server. Verify the destination first. Without
-either setting the CLI opens the local queue. Human output names the
-orchestrator on stderr. Foreground `run --local`, worker, agent, token
+`--remote URL` overrides this setting. Without either setting the CLI
+opens the local queue. An unregistered URL fails before a request.
+The client connects directly to loopback or to an address that local
+Tailscale reports for another device of the same owner. It checks the
+exact address it will dial. Human output names the orchestrator on
+stderr. Foreground `run --local`, worker, agent, token, remote registration
 and key commands always use local state.
+
+If you have independently secured another endpoint, you can add
+`allow_unverified = ["https://queue.example.org:8443"]` under `[client]`.
+This bypasses the same-owner network check for that exact URL and allows
+ordinary name resolution. You still have to register its token. The
+endpoint receives that credential and all submitted data. Plain HTTP on
+an untrusted network exposes both to anyone who can intercept traffic.
+
+Local, loopback and tailnet submissions share one owner, queue limits
+and idempotency keys. The submitting machine and connection type are
+recorded for attribution.
 
 An interrupted submission retries with the same key. After a persistent
 failure use the same explicit key and unchanged inputs to retry by hand.
@@ -372,6 +429,16 @@ Chunk transfers retry the current offset in the same invocation. A new
 fetch starts over and still verifies sizes and available digests. Reads
 of running jobs can change while downloading. Use stable completed
 outputs for reproducible results.
+
+Each remote cancel or resolution call waits up to 465 seconds, allowing
+for the worker's stop or fence and the job's grace period. Remove, node
+changes and probes allow 165 seconds. Planning and individual log or
+output requests allow 150 seconds. Other requests allow ten seconds.
+These limits apply per HTTP operation, including any automatic retry.
+Polling and multi-chunk transfers can take longer. Cancellation intent is
+saved before stop. If a reply is interrupted, the change may still take
+effect. Check `jobs show ID`, `jobs list` or `jobs nodes` before retrying.
+A `cancel_requested` job is waiting for stop confirmation.
 
 ## Locations
 
