@@ -29,9 +29,9 @@ installed `tracti` version.
 
 ## Compute jobs (Linux)
 
-Remote workers were implemented and reviewed through the previous
-transport. Keep remote execution disabled pending review of the new
-pinned TLS listener and qualification on a real second machine.
+The previous transport was reviewed and used once on a second machine
+through Tailscale SSH. The pinned TLS listener has been reviewed.
+Keep remote execution disabled pending its real-machine qualification.
 
 The local CLI can open the queue directly. A jobs URL must use HTTPS,
 including on loopback. The owner sets `listen` under `[orchestrator]`
@@ -44,15 +44,24 @@ before registering again. `allow_unverified` cannot bypass the pin.
 
 Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
 queue instead of ad hoc SSH and tmux. If it fails, report the error.
+A node's `probe.observed_at` marks the scheduler's last successful
+inventory. Use `tracti jobs nodes probe --json` for a fresh check and read
+`probe.diagnostic` on failure. When `probe.tailscale_ssh` is true, the
+tailnet's SSH rules govern access. The dedicated key and the forced
+command in `authorized_keys` do not apply. The login shell finds `tracti`
+on `PATH` and the agent uses the default paths. A short name may resolve
+outside the tailnet. Use a verified full name with a matching host key.
 Never put secrets in a job file.
 
 Run `tracti jobs plan -f job.yaml --json` first. Check the inputs, resources
 and eligible nodes. Use `--node NAME` to query only that worker. A busy
 or unreachable worker can appear as `unreachable` in `excluded` while
-other workers remain eligible. Check `tracti jobs nodes probe --json`
-for individual reachability. Then use `tracti jobs submit -f job.yaml --json` and the
+other workers remain eligible. Then use `tracti jobs submit -f job.yaml --json` and the
 returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
 (base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
+Report a literal secret refusal as withheld data. Fetch stops at a
+refusal and can leave earlier verified files in place. A confirmed OOM
+can fail a job even at exit zero, in which case `wait` returns 137.
 Check consumption with `tracti jobs stats --since 7d --json`.
 
 Ask the user before submitting at `high` priority, cancelling or removing

@@ -106,7 +106,7 @@ User guides:
 
 - [Install](docs/install.md): building from source, the desktop app, upgrading
 - [Usage](docs/usage.md): the CLI, node ids, plans, forecasts, allocations, tags
-- [CPU jobs](docs/jobs.md) use Docker on Linux. Remote workers were implemented and reviewed through the previous transport. The new pinned TLS listener awaits review and qualification on a real second machine.
+- [CPU jobs](docs/jobs.md) use Docker on Linux. The previous transport ran once on a second machine through Tailscale SSH. The reviewed pinned TLS listener still needs real-machine qualification.
 - [Terminal UI](docs/tui.md): views, keys, editing allocations
 - [Desktop app](docs/desktop.md): running it, settings, keys
 - [Several machines](docs/multi-machine.md): peers over SSH, `tracti serve`

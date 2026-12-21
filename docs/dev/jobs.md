@@ -2,9 +2,10 @@
 
 [CPU jobs](../jobs.md) support local execution and an opt-in remote
 candidate on Linux. The worker and scheduler are independently opt-in.
-Remote workers were implemented and reviewed through the previous
-transport. The dedicated TLS listener awaits independent review and
-qualification on a real second machine. Keep remote execution disabled.
+The previous transport was reviewed and used once on a real second
+machine through Tailscale SSH. The dedicated TLS listener has been
+reviewed but has yet to run on a real second machine. Keep remote
+execution disabled pending that qualification.
 GPU launches remain out of scope. `tracti_model::jobs`
 owns the API types and paths. `tracti schema` includes job, output, artifact
 and protocol types. Job interfaces use `JobsApi`, independently of
@@ -130,7 +131,9 @@ for example `listen = ["127.0.0.1:7879", "[::1]:7879"]`. A bare IP gets
 7879, an unprivileged port adjacent to the usual usage port 7878. The
 server skips malformed addresses and unspecified addresses (including
 IPv4-mapped zero) individually. `allow_unspecified_listen = true` permits
-the latter. Each distinct address binds independently and retries bind
+the latter. Convert IPv4-mapped IPv6 addresses to IPv4 before dropping
+duplicates. Preserve native IPv6 scope and distinct loopback addresses.
+Each distinct address binds independently and retries bind
 failures every 30 seconds until successful or stopped. Report the first
 failure and the successful bind once each. A missing or invalid TLS
 identity produces one diagnostic and no jobs sockets. Usage and scheduling
@@ -146,7 +149,8 @@ Serialize publication with an exclusive lock on the private orchestrator
 directory. Stage `key.der` (PKCS#8) and `cert.der` (leaf DER) together
 in a fresh mode 0700 directory. Require owner-only regular files with
 mode 0600 and one link, disallow symlinks, limit reads to 16 KiB each,
-and validate certificate and key together. Sync both files and the
+and validate certificate and key together. The signing key must support
+the ECDSA P-256/SHA-256 scheme. Sync both files and the
 directory, atomically rename it to `orchestrator/tls` without replacement
 and sync the parent. Ignore any unpublished directory left by a crash.
 The next explicit token command creates a missing pair. A broken published
@@ -154,7 +158,8 @@ pair requires repair or explicit replacement.
 
 Loading takes a shared parent lock until the reader holds a shared
 lock on the published directory. Keep that second lock for the listener
-lifetime, including retries and drain. `jobs token --rotate-tls` requires
+lifetime, including retries and drain. `jobs token --rotate-tls` first
+reads and validates the existing bearer, even with `--rotate`. It requires
 a nonblocking exclusive lock on the old directory and uses atomic
 directory exchange. Stop serving before rotation, then restart and
 register the new line on every client. This changes the pin independently
@@ -240,9 +245,11 @@ local MagicDNS label or the full `Self.DNSName`. Read bounded Tailscale
 status at publication. While the name is unknown, the credential thread
 retries at least 30 seconds after the previous lookup finishes. It keeps
 refreshing the token while polling status. Shutdown closes lookup
-admission and kills active lookup process groups. The first full
-name stays in memory until restart. Host checks read only that cached
-name. Ignore case and allow an optional decimal port.
+admission and kills active lookup process groups. On Linux and macOS,
+even a normal exit triggers group cleanup before reaping the leader.
+Keep the first full name in memory until restart. Match both that name
+and its first label, including when learned on a retry. Host checks
+never perform a lookup. Ignore case and allow an optional decimal port.
 A short label alone cannot authorize another tailnet's full name.
 The usage browser guard retains its original rules. Require exactly one
 `Authorization: Bearer …` header. The companion loads the token before
@@ -281,10 +288,11 @@ Access failures share a generic 403. A wrong bearer skips WhoIs, so a
 correct bearer from an ineligible peer can have a longer response time.
 A relay that appears on loopback and strips proxy headers leaves the
 bearer as the sole evidence. Do not expose such a relay. Count failed
-credential attempts by canonical address in 60-second windows, keeping
-at most 4096 records. After 16 failures delay further credential denials
-by 100 ms, with up to 32 delayed responses across addresses. Further
-denials return immediately. Close on every denial, including early
+credential attempts by the same canonical address as the connection
+limit, including a single key for all loopback peers. Use 60-second
+windows, keeping at most 4096 records. After 16 failures delay further
+credential denials by 100 ms, with up to 32 delayed responses across
+addresses. Further denials return immediately. Close on every denial, including early
 failures, unknown paths and 5xx responses. A correct credential
 never consumes or depends on that failure budget.
 
@@ -301,7 +309,10 @@ bits as 64 lowercase hex characters in `orchestrator/jobs.token`. Only
 `jobs token` prints it as part of the registration line. `--rotate`
 replaces the bearer atomically and retains the pin. Both readers
 require a singly linked regular file owned by the effective user with mode
-0600 and open without following symlinks.
+0600 and open without following symlinks. Require exactly 0700 on the
+private state, orchestrator and TLS directories. Set 0600 on the open
+staged token file before writing. On failure before publication, unlink
+only that staging name. TLS and bearer publication are separate operations.
 
 The CLI checks job files and archives before upload. The server checks
 decoded metadata, path parameters, output queries and each decoded 64 KiB
@@ -374,8 +385,9 @@ leaf DER against the endpoint pin. Reissuing a certificate with the same
 key changes its identity because the pin covers names, validity and
 extensions too. Refuse intermediates. Use that one leaf as the only
 WebPKI trust anchor, checking current validity, server use and the fixed
-service name. Delegate TLS CertificateVerify to rustls with the leaf key
-and ECDSA P-256/SHA-256. A certificate alone cannot prove key possession.
+service name. Accept only ECDSA P-256/SHA-256 for TLS CertificateVerify,
+then delegate verification to rustls with the leaf key. A certificate
+alone cannot prove key possession.
 Disable resumption, session storage, tickets and early data. Finish the
 handshake within five seconds and the operation budget before writing
 any HTTP bytes, including on retries, resumed chunks and log polling.
@@ -452,7 +464,12 @@ the comment and prints a `restrict,command=` entry for the worker's
 absolute executable and `jobs agent --forced`. Optional `--config` and
 `--state` paths must be absolute. Refuse controls, quotes and backslashes
 that could interfere with the two levels of quoting. Installation and
-host key verification belong to the owner. See [setup](../jobs.md#more-than-one-machine).
+host key verification belong to the owner. This restriction works with
+OpenSSH. Tailscale SSH ignores `authorized_keys`. The tailnet's SSH rules
+govern access, the login shell finds `tracti` on `PATH` and the agent
+uses the default paths. A short name can resolve outside the tailnet.
+Use the full tailnet name with a matching verified host key.
+See [setup](../jobs.md#more-than-one-machine).
 
 Forced mode re-execs the Linux binary with an empty environment before
 logging and worker path discovery. Change to `/`, set umask `077` and
@@ -496,6 +513,32 @@ registration. A new enrollment uses its handshake for diagnostics.
 Unknown facts remain absent or unknown. A foreign Hello supplies only
 the protocol number. Never use foreign inventory or launch evidence.
 Registration cannot qualify GPU execution.
+
+For explicit SSH enrollment and probe exchanges, drain stderr alongside
+stdout. Retain up to 16 KiB in memory and discard oversized diagnostics.
+Map recognized OpenSSH exit 255 messages in the C locale to fixed
+classes for DNS, routing, refusal, timeout, unknown or changed host key
+and authentication. Distinguish an unusable agent or incompatible reply.
+Return only a fixed explanation in the enrollment error or the optional
+`probe.diagnostic`. Unknown failures can still report unreachable.
+These messages cannot authorize forced loss.
+
+After Hello or a failed enrollment exchange, allow one second in total
+for destination resolution and local Tailscale status. Classify the
+addresses as a group. The lookup cannot identify which address SSH used.
+Set `probe.tailscale_ssh` only if all resolved stream addresses match
+one peer and that peer advertises `sshHostKeys`. A missing or ambiguous
+lookup supplies no advice. This does not change authentication, issue
+another worker request or affect placement. An identical add can return
+the existing row without a handshake.
+
+Passive `nodes` reads the last successful inventory for each current
+enrollment. The scheduler records the queue receipt time in
+`probe.observed_at` and `last_contact`. The CLI shows the age or flags
+clock skew. Reachability describes that sample even after a later
+failure. Live probes omit `observed_at`, replace the stored facts only
+in the response and never update the cache. Enrollment alone can set
+`last_contact` without supplying a stored inventory.
 
 Each enrollment gets a durable generation. Capture it with the immutable
 name, worker id and destination for every sample and exchange, including
@@ -544,11 +587,10 @@ peers, capacity and shutdown, authorization, interrupted replies, chunk
 replay, worker failures, stalled maintenance, enrollment replacement,
 SSH deadline expiry, classified loss evidence and queue recovery. The
 opt-in BusyBox path uses local Docker with the same loopback and SSH
-substitute. Live tailnet identities, host keys, worker confinement,
-large transfers and deployment need separate qualification. In particular,
-Tailscale SSH ignores `authorized_keys` and may resolve the remote command
-through the login shell's `PATH`. Keep remote execution disabled pending
-independent review.
+substitute. The earlier real-machine run used Tailscale SSH and the
+previous transport. The reviewed TLS listener still needs a real-machine
+run. OpenSSH forced-command confinement, shared or tagged devices,
+an off-network worker and GPU execution remain untested on real machines.
 
 ## Inputs and identity
 
@@ -684,7 +726,11 @@ keyed by (job, number), starting at 1. Each attempt keeps the worker id,
 original node name, immutable reservation and any refusal reason. Only the
 latest attempt of an active job holds capacity. `events` orders observations
 by sequence. `nodes` persists a unique worker id, destination, command,
-drain state and contact metadata.
+drain state and contact metadata. Migration 2 adds nullable
+`nodes.inventory` for the serialized inventory facts in `NodeProbe`.
+It preserves existing capacity and leaves inventory null until the
+scheduler receives a successful sample. Never store SSH diagnostics
+or advisories here. An older binary rejects the newer queue schema.
 Times are UTC milliseconds. Source bytes, log chunks, output files and
 resolved secret values have no storage column.
 
@@ -1183,8 +1229,8 @@ rest or acting on a prefix. A frame that cannot be decoded receives
 delivered launch uncertain. Only fixed diagnostics reach the log filter
 on stderr. Worker and controller checks precede Docker access. Controller
 identity fences an already trusted connection. It provides no transport
-authentication. Require the restricted SSH key for remote access. Keep
-remote execution disabled pending adversarial review.
+authentication. For OpenSSH, restrict the dedicated key to the forced
+agent. For Tailscale SSH, enforce access through the tailnet SSH rules.
 
 ### State and recovery
 
@@ -1391,9 +1437,14 @@ must match every recorded writer version. Replace the store atomically.
 An in-place rewrite in the same filesystem timestamp tick can escape
 detection. Literal matches fail closed when they overlap the requested
 bytes, even across chunk boundaries. Adjacent matches entirely outside
-the requested range leave it readable. A job can still disclose credentials
-through transformed data, the network or Docker's own logs. Trust the
-workload with every secret named in the job.
+the requested range leave it readable. For a literal secret match in
+logs, an output chunk or a manifest path, return the v1 agent reply
+`secret_withheld` without match details. The queue maps it to a
+forbidden error naming only the kind of read. Older workers cannot
+supply that reason. Fetch stops on refusal without publishing the
+partial file. Earlier verified files can remain. A job can still disclose
+credentials through transformed data, the network or Docker's own logs.
+Trust the workload with every secret named in the job.
 
 Every container uses the json-file driver with three 50 MiB log files.
 The worker merges Docker's stdout and stderr, skips to the requested

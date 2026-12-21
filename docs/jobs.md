@@ -11,9 +11,9 @@ and stops containers on its own machine, within its policy. A worker that
 has joined a queue appears in it as a *node*. Start on one machine and
 run every step as the same Unix user. GPU launches are not available.
 
-Remote workers are implemented. Review covered the previous transport.
-The new jobs listener uses pinned TLS and awaits its own review. Tests
-so far for this change use a local stand-in for a second machine. See
+The previous transport was reviewed and used once on a second machine
+through Tailscale SSH. The new jobs listener uses pinned TLS and has
+passed review. It still needs testing on a real second machine. See
 [More than one machine](#more-than-one-machine).
 
 ## Set up
@@ -296,9 +296,11 @@ neither of them drives the queue.
 
 Both `wait` and `run` return the container's exit status. Cancellation
 returns 130, a launch failure without a container exit returns 125, and
-a resolved loss returns 126. An out-of-memory kill with exit code zero
-returns 137. A container can exit with one of these numbers itself, so
-check the job's state to tell the cases apart.
+a resolved loss returns 126. If the system kills a child process for
+lack of memory and Docker confirms it, Tracti marks the job Failed and
+`wait` returns 137 even if the shell exits 0. A container can exit with
+one of these numbers itself, so check the job's state to tell the cases
+apart.
 
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker
@@ -312,12 +314,13 @@ Every command except the protocol endpoint (`jobs agent`) supports
 `--json`, and the CLI prints the API response. The registration line,
 public key and authorization line print as JSON strings. `logs` emits one
 compact JSON object per chunk, with the bytes in base64. Its optional
-`total` gives the log length seen by one worker read, for a bounded tail
-request, and a session can reuse that read. Rotation can change the bytes
-at an offset even if the length stays the same. Jobs with secrets leave
-the length out. `run --json` streams logs on stderr and prints the final
-job detail on stdout. An accepted removal prints JSON `null`, including
-when cleanup on a remote worker is still pending.
+`total` gives the byte length of the log at one worker read. It can
+appear on ordinary chunks too, and a session can reuse the same read
+for several chunks. Rotation can change the bytes at an offset even if
+the length stays the same. Jobs with secrets omit the length and older
+workers may omit it too. `run --json` streams logs on stderr and prints
+the final job detail on stdout. An accepted removal prints JSON `null`,
+including when cleanup on a remote worker is still pending.
 
 ## Compute by project and node
 
@@ -374,6 +377,12 @@ size and its SHA-256 digest, where one is available. A truncated manifest
 in a fetch can leave earlier verified files in place. Large files or
 manifests can exceed the worker's hashing budget.
 
+If a log chunk, output chunk or path in the manifest contains a literal
+secret, the worker withholds it. The error tells you which kind of data
+was withheld without identifying the secret. `fetch` stops at the first
+refusal. It never skips a file to continue the download. `run --local`
+warns you if logs are withheld and still returns the job's exit status.
+
 The last attempt's container, its logs and the shared output tree expire
 together, by default seven days after the scheduler observes that the job
 has completed. Collection, which removes them from the worker, runs while
@@ -414,7 +423,12 @@ Prefix each command in this section with `tracti jobs`.
   pending fence is shown separately from other inventory conflicts. In
   JSON, the output includes device names when the worker reports them and
   `in_pool` for each GPU. A visible GPU alone does not enable GPU jobs.
-  Use `nodes probe` to contact the workers, and check each result
+  The table shows the age of the last successful inventory the scheduler
+  received. In JSON, `probe.observed_at` gives its receipt time. Even a
+  blocked worker can have an old inventory. Until the first inventory,
+  you may see a last contact from enrollment and `unknown` for every
+  check. An individual check stays unknown if the worker omitted it.
+  Use `nodes probe` for a live check, and read each result
   separately. A worker whose two remote request slots are both in use
   reports `unreachable` for that probe.
 - `nodes remove NODE` requires all active reservations on the node to
@@ -459,10 +473,9 @@ Prefix each command in this section with `tracti jobs`.
 
 ## More than one machine
 
-**Keep remote execution disabled pending review of the new TLS listener
-and qualification on a real second machine.** The previous review
-covered remote workers with the earlier transport. The tests for this
-change use loopback and stand-ins for SSH and Tailscale.
+**Keep remote execution disabled until the reviewed TLS listener has
+been qualified on a real second machine.** Tests of this listener use
+loopback and stand-ins for SSH and Tailscale.
 
 The orchestrator owns the queue. A client packages files locally and
 connects directly to the orchestrator over HTTPS. Only the orchestrator
@@ -470,12 +483,6 @@ connects to workers, over SSH. None of these roles needs a usage sync
 peer. The jobs certificate identifies the service even when another
 process takes its port. The client checks the certificate and proof of
 the private key before sending credentials or job data.
-
-Check which SSH server handles the worker connection. Tailscale SSH
-ignores the worker's `authorized_keys` entry. In that case the dedicated
-key and forced command below provide no confinement. The login shell
-looks up `tracti jobs agent --forced` on its `PATH` and the agent uses
-the default paths.
 
 Use only machines and accounts that you trust with your Docker access and
 the data you send. **Exactly-once launch and fencing rely on honest
@@ -552,8 +559,9 @@ about ten years. The ECDSA P-256 key and certificate are private files
 (mode 0600) in `orchestrator/tls/` under the jobs state directory. If
 the certificate expires or the pair is lost or needs replacing, stop
 `serve`, check the state directory and its permissions, then run
-`tracti jobs token --rotate-tls`. Restart `serve` and register the new
-line on every client. Rotation is refused while a listener holds the
+`tracti jobs token --rotate-tls`. The existing bearer must be readable
+and valid, even if you also supply `--rotate`. Restart `serve` and register
+the new line on every client. Rotation is refused while a listener holds the
 identity. It changes the pin and keeps the bearer. If the bearer may
 also have leaked, replace it too. Clients with an old pin report a TLS
 authentication failure. Investigate any unexpected change with the owner
@@ -574,13 +582,15 @@ not eligible.
 ### Worker
 
 Set up the worker policy shown above on the machine that runs Docker.
-When the orchestrator connects over SSH, the worker runs as a *forced
-agent*: the command that SSH runs for the orchestrator's key, whatever
-the connection asks for. The forced agent uses
+Check which SSH server handles the address you will use. Both setups
+run `tracti jobs agent --forced`. By default the agent uses
 `~/.config/tracti/jobs.toml` and `~/.local/share/tracti/worker` under the
-account's home directory, and it uses `/usr/bin/docker`. Run this on the
-worker, replacing the example with the single public-key line that
-`jobs key` printed.
+account's home directory, and it uses `/usr/bin/docker`.
+
+**With OpenSSH**, restrict the orchestrator's dedicated key to the
+agent so that the server runs only that command for the key, whatever
+the connection asks for. Run this on the worker, replacing the example
+with the single public-key line that `jobs key` printed.
 
 ```sh
 tracti jobs worker authorize 'ssh-ed25519 AAAA… tracti-jobs'
@@ -590,16 +600,26 @@ If you keep the policy or state elsewhere, pass their absolute paths to
 that command with `--config` and `--state`. Inspect the one line it
 prints. It starts with `restrict,command=` and pins this installation's
 absolute path to `jobs agent --forced`. The worker's owner reviews that
-line and adds it to the intended account's `~/.ssh/authorized_keys`;
+line and adds it to the intended account's `~/.ssh/authorized_keys`.
 Tracti never edits that file. Keep this key separate from the keys you
 use for sync and interactive access.
 
-Before you authorize the key, check the worker account.
+Use an OpenSSH server that enforces the forced command and `restrict`.
+Disable user-supplied environments (`PermitUserEnvironment no`) and
+limit `AcceptEnv` to harmless values. Never accept variables that
+override the shell, the loader, search paths or programs.
 
-- Use an OpenSSH server that enforces the forced command and `restrict`.
-  Disable user-supplied environments (`PermitUserEnvironment no`) and
-  limit `AcceptEnv` to harmless values. Never accept variables that
-  override the shell, the loader, search paths or programs.
+**With Tailscale SSH**, the tailnet's SSH rules govern access to the
+worker account. Tailscale SSH ignores `authorized_keys`. The orchestrator
+still needs its local `jobs key` files, but the dedicated key and the
+`restrict,command=` line do nothing to confine access here. Check the
+tailnet's SSH rules before granting access to this account. Its login
+shell finds `tracti` on `PATH` to run `tracti jobs agent --forced`. Check
+which installation that selects. The agent uses the default paths above,
+even if you specified other paths in an OpenSSH authorization line.
+
+In either setup, protect the worker account.
+
 - Check the login shell and its startup files, including any system hooks
   that run before the forced command. They must be trusted, print nothing
   and not depend on anything the client sends.
@@ -614,9 +634,11 @@ These precautions take effect only after the shell has started the agent.
 
 ### Enrollment and submission
 
-First, verify the worker's SSH host key independently and pin it in the
-known-hosts file of the orchestrator's account. Use a real host name or
-address. Worker SSH uses TCP port 22. Jobs ignore SSH configuration
+On a tailnet, use the full tailnet name. A bare short name may resolve
+to an address on the local network outside the tailnet. Verify the SSH
+host key independently and pin it under the exact destination name in
+the orchestrator account's `~/.ssh/known_hosts`. Use a real host name
+or address. Worker SSH uses TCP port 22. Jobs ignore SSH configuration
 aliases, forwarding and agent identities. Then, from the orchestrator,
 enroll and probe the worker.
 
@@ -624,6 +646,14 @@ enroll and probe the worker.
 tracti jobs nodes add build --ssh user@worker.example.ts.net
 tracti jobs nodes probe
 ```
+
+During enrollment and live probes, Tracti reports Tailscale SSH when
+all resolved addresses identify one peer advertising SSH host keys.
+If it cannot tell, it says nothing about the SSH server. Check the
+worker setup yourself. When a connection fails, look for an explanation
+of the failure in the command output or in `probe.diagnostic` in the
+probe JSON. The address class comes from a fresh lookup and can be
+ambiguous if the name has several addresses.
 
 Check the probe's results for reachability, enrollment, protocol, worker
 policy and Docker. NVIDIA runtime registration is reported for diagnosis
@@ -708,9 +738,9 @@ that host name.
 Job routes accept a request only with a single Host header naming an IP
 literal, `localhost`, the server's host name, its MagicDNS label or the
 full name that Tailscale reports. If the full name is unknown when the
-job routes open, the server retries about every 30 seconds, and requests
-using that name receive 403 until the server learns it. The server keeps
-the first full name it learns until it restarts, so restart
+job routes open, the server retries about every 30 seconds. It accepts
+both the full name and its short label as soon as it learns them. The
+server keeps the first full name it learns until it restarts, so restart
 `tracti serve` after renaming the machine or the tailnet. A different
 tailnet's full name with the same label does not match.
 
@@ -754,6 +784,7 @@ private, owner-only `worker/` beside `TRACTI_DB`
 (`~/.local/share/tracti/worker`). Keep the state directory at mode 0700
 and its parents under your control. The queue and the archive store live
 in `orchestrator/` inside it, so protect these files together. Deleting
-the state can lose ownership, fences or job history. Usage sync never
+the state can erase the worker identity, its enrollment with the
+controller, fences, credentials and job history. Usage sync never
 transfers job state. See the [developer guide](dev/jobs.md) for recovery
 and protocol details.
