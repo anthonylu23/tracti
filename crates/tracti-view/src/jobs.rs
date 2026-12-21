@@ -45,9 +45,8 @@ pub enum Slot {
     Log,
     /// A cancellation. Never superseded or dropped.
     Cancel,
-    /// Open the client afresh: whether a credential is saved for the
-    /// orchestrator, and that it is usable.
-    Open,
+    /// Whether a credential is saved for the orchestrator.
+    Credential,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +59,10 @@ pub enum Request {
         offset: u64,
     },
     Cancel(JobId),
-    /// Drop the open client and open it again (after a credential was
-    /// saved, or to show in Settings whether one is).
-    Open,
+    /// Whether a credential is saved, from this machine's files alone: no
+    /// name lookup and no connection. Also drops the open client, so the
+    /// next real request uses a credential saved meanwhile.
+    Credential,
 }
 
 impl Request {
@@ -72,7 +72,7 @@ impl Request {
             Request::Detail(_) => Slot::Detail,
             Request::Log { .. } => Slot::Log,
             Request::Cancel(_) => Slot::Cancel,
-            Request::Open => Slot::Open,
+            Request::Credential => Slot::Credential,
         }
     }
 }
@@ -126,8 +126,8 @@ pub enum Payload {
     Detail(Box<JobDetail>),
     Log(LogRead),
     Cancelled(Box<Job>),
-    /// The client opened: a credential is saved and the endpoint accepted.
-    Opened,
+    /// A usable credential is saved. Says nothing of the orchestrator.
+    CredentialSaved,
 }
 
 /// Why a request has no answer.
@@ -154,22 +154,43 @@ pub struct Reply {
     pub result: Result<Payload, Problem>,
 }
 
-/// Builds the API. Runs on the jobs worker thread, and again after a
-/// failed open or a refused credential, so a credential saved meanwhile
-/// is picked up by the next request.
-pub type Opener = Box<dyn FnMut() -> Result<Box<dyn JobsApi>, Problem> + Send>;
+type Open = Box<dyn FnMut() -> Result<Box<dyn JobsApi>, Problem> + Send>;
+type Saved = Box<dyn FnMut() -> Result<(), Problem> + Send>;
+
+/// How the worker reaches an orchestrator. Both parts run on the jobs
+/// worker thread.
+pub struct Access {
+    open: Open,
+    saved: Saved,
+}
+
+impl Access {
+    /// `open` builds the API on the first real request, and again after a
+    /// failed open or a refused credential, so a credential saved meanwhile
+    /// is picked up. It may look the orchestrator up. `saved` says whether
+    /// a credential is saved and must stay offline.
+    pub fn new(
+        open: impl FnMut() -> Result<Box<dyn JobsApi>, Problem> + Send + 'static,
+        saved: impl FnMut() -> Result<(), Problem> + Send + 'static,
+    ) -> Access {
+        Access {
+            open: Box::new(open),
+            saved: Box::new(saved),
+        }
+    }
+}
 
 /// An API opened on demand, and the finished jobs' details already read.
 pub struct Link {
-    open: Opener,
+    access: Access,
     api: Option<Box<dyn JobsApi>>,
     cache: BTreeMap<JobId, JobDetail>,
 }
 
 impl Link {
-    pub fn new(open: Opener) -> Link {
+    pub fn new(access: Access) -> Link {
         Link {
-            open,
+            access,
             api: None,
             cache: BTreeMap::new(),
         }
@@ -177,13 +198,13 @@ impl Link {
 
     /// Answer one request.
     pub fn run(&mut self, req: &Request) -> Result<Payload, Problem> {
-        if *req == Request::Open {
+        if *req == Request::Credential {
             self.api = None;
-            self.api = Some((self.open)()?);
-            return Ok(Payload::Opened);
+            (self.access.saved)()?;
+            return Ok(Payload::CredentialSaved);
         }
         if self.api.is_none() {
-            self.api = Some((self.open)()?);
+            self.api = Some((self.access.open)()?);
         }
         let api = self.api.as_deref().expect("opened above");
         let result = match req {
@@ -195,11 +216,13 @@ impl Link {
                 offset,
             } => read_log(api, *job, *attempt, *offset).map(Payload::Log),
             Request::Cancel(id) => api.cancel(*id).map(|j| Payload::Cancelled(Box::new(j))),
-            Request::Open => unreachable!("answered above"),
+            Request::Credential => unreachable!("answered above"),
         };
         result.map_err(|e| {
-            // A rotated or removed credential: read it again next time.
-            if e.kind == ApiErrorKind::Forbidden {
+            // A rotated or removed credential: read it again next time. A
+            // log read is also forbidden when the worker withholds a secret
+            // value. If the credential is refused, the next board says so.
+            if e.kind == ApiErrorKind::Forbidden && req.slot() != Slot::Log {
                 self.api = None;
             }
             Problem::failed(&e)
@@ -395,14 +418,14 @@ impl Queue {
         self.cancels.is_empty() && self.rest.is_empty()
     }
 
-    /// Cancellations first, then a reopen (so what follows uses a newly
-    /// saved credential), the detail and log (small, and what the user is
+    /// Cancellations first, then the credential check (so what follows uses
+    /// a newly saved one), the detail and log (small, and what the user is
     /// looking at), then the board.
     pub fn pop(&mut self) -> Option<(u64, Request)> {
         if !self.cancels.is_empty() {
             return Some(self.cancels.remove(0));
         }
-        for slot in [Slot::Open, Slot::Detail, Slot::Log, Slot::Board] {
+        for slot in [Slot::Credential, Slot::Detail, Slot::Log, Slot::Board] {
             if let Some(r) = self.rest.remove(&slot) {
                 return Some(r);
             }
@@ -421,16 +444,16 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// The jobs worker loop: opens the API on this thread (through `open`),
+/// The jobs worker loop: opens the API on this thread (through `access`),
 /// answers requests, and calls `wake` after each reply. Exits when the
 /// client drops its request sender or reply receiver.
 pub fn serve(
-    open: Opener,
+    access: Access,
     requests: Receiver<(u64, Request)>,
     replies: Sender<Reply>,
     wake: impl Fn(),
 ) {
-    let mut link = Link::new(open);
+    let mut link = Link::new(access);
     let mut queue = Queue::default();
     loop {
         if queue.is_empty() {
@@ -623,6 +646,50 @@ impl Capacity {
     }
 }
 
+/// How current the orchestrator's facts about a node are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facts {
+    /// None yet, or an older orchestrator.
+    Unknown,
+    /// From a probe made for this reply.
+    Live,
+    /// Stored when the scheduler last learned them.
+    Stored(DateTime<Utc>),
+}
+
+impl Facts {
+    pub fn of(n: &JobNode) -> Facts {
+        match &n.probe {
+            None => Facts::Unknown,
+            Some(p) => p.observed_at.map_or(Facts::Live, Facts::Stored),
+        }
+    }
+
+    /// Stored later than `now`, even by a millisecond: the clocks disagree
+    /// and no age can be given.
+    fn skewed(self, now: DateTime<Utc>) -> bool {
+        matches!(self, Facts::Stored(at) if (now - at).num_milliseconds() < 0)
+    }
+
+    /// `3s ago`, `4m ago`, `clock skew`, `live`, or `–`.
+    pub fn text(self, now: DateTime<Utc>) -> String {
+        match self {
+            Facts::Unknown => "–".into(),
+            Facts::Live => "live".into(),
+            Facts::Stored(_) if self.skewed(now) => "clock skew".into(),
+            Facts::Stored(at) => format!("{} ago", crate::fmt::span(now - at)),
+        }
+    }
+
+    pub fn tone(self, now: DateTime<Utc>) -> Tone {
+        if self.skewed(now) {
+            Tone::Warn
+        } else {
+            Tone::Faint
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRow {
     pub name: String,
@@ -631,6 +698,11 @@ pub struct NodeRow {
     pub reserved: Reserved,
     /// None from an older orchestrator, or before the node reported.
     pub capacity: Option<Capacity>,
+    pub facts: Facts,
+    /// Why its enrollment or probe failed (escaped text).
+    pub diagnostic: Option<String>,
+    /// What Tailscale SSH changes, for a worker reached through it.
+    pub notice: Option<&'static str>,
 }
 
 /// One row per enrolled node (in the API's order): what it reserves, as
@@ -668,6 +740,18 @@ pub fn nodes(board: &Board) -> Vec<NodeRow> {
                 last_contact: n.last_contact,
                 reserved: r,
                 capacity: n.capacity.as_ref().map(Capacity::of),
+                facts: Facts::of(n),
+                diagnostic: n
+                    .probe
+                    .as_ref()
+                    .and_then(|p| p.diagnostic.as_deref())
+                    .map(|d| clean(&crate::fmt::one_line(d)))
+                    .filter(|d| !d.is_empty()),
+                notice: n
+                    .probe
+                    .as_ref()
+                    .is_some_and(|p| p.tailscale_ssh)
+                    .then_some(NodeProbe::TAILSCALE_NOTICE),
             }
         })
         .collect()
@@ -935,6 +1019,19 @@ pub fn collection_text(c: Collection) -> String {
     }
 }
 
+/// Prints the registration line. Run on the orchestrator.
+pub const REGISTRATION_COMMAND: &str = "tracti jobs token";
+
+/// The command that saves a registration line, read from its standard
+/// input, for the orchestrator `url`. The address is one word to a POSIX
+/// shell whatever it contains (brackets, quotes, `$`).
+pub fn register_command(url: &str) -> String {
+    format!(
+        "tracti jobs remote add '{}'",
+        clean(url).replace('\'', r"'\''")
+    )
+}
+
 /// The project a job is listed under, as the CLI shows it.
 pub fn project(job: &Job) -> String {
     clean(
@@ -1061,12 +1158,22 @@ impl LogTail {
 mod tests {
     use super::sample::SampleJobs;
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     fn opened(s: &SampleJobs) -> Link {
-        let s = s.clone();
-        Link::new(Box::new(
-            move || Ok(Box::new(s.clone()) as Box<dyn JobsApi>),
-        ))
+        Link::new(s.access())
+    }
+
+    /// Access to `s`, counting how often its client is opened.
+    fn counted(s: &SampleJobs) -> (Access, Arc<AtomicUsize>) {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (s, n) = (s.clone(), opens.clone());
+        let open = move || {
+            n.fetch_add(1, SeqCst);
+            Ok(Box::new(s.clone()) as Box<dyn JobsApi>)
+        };
+        (Access::new(open, || Ok(())), opens)
     }
 
     fn board_of(link: &mut Link) -> Board {
@@ -1251,34 +1358,154 @@ mod tests {
     }
 
     #[test]
-    fn open_drops_the_client_and_reports_a_missing_credential() {
-        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (sv, op) = (saved.clone(), opens.clone());
-        let s = SampleJobs::new(Utc::now());
-        let mut link = Link::new(Box::new(move || {
-            op.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if sv.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(Box::new(s.clone()) as Box<dyn JobsApi>)
+    fn a_credential_check_never_opens_the_client_but_the_next_request_reopens_it() {
+        let saved = Arc::new(AtomicBool::new(false));
+        let (mut access, opens) = counted(&SampleJobs::new(Utc::now()));
+        let sv = saved.clone();
+        access.saved = Box::new(move || {
+            if sv.load(SeqCst) {
+                Ok(())
             } else {
                 Err(Problem::NoCredential {
-                    url: "http://q:7878".into(),
+                    url: "https://q:7879".into(),
                 })
             }
-        }));
+        });
+        let mut link = Link::new(access);
         assert!(matches!(
-            link.run(&Request::Open),
+            link.run(&Request::Credential),
             Err(Problem::NoCredential { .. })
         ));
-        saved.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(link.run(&Request::Open), Ok(Payload::Opened));
+        saved.store(true, SeqCst);
+        assert_eq!(link.run(&Request::Credential), Ok(Payload::CredentialSaved));
+        assert_eq!(opens.load(SeqCst), 0, "an open may look a host up");
         assert!(link.run(&Request::Board).is_ok());
-        assert_eq!(link.run(&Request::Open), Ok(Payload::Opened));
-        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(link.run(&Request::Board).is_ok());
+        assert_eq!(opens.load(SeqCst), 1, "opened once");
+        // Saved again: the next board uses the new credential.
+        assert!(link.run(&Request::Credential).is_ok());
+        assert_eq!(opens.load(SeqCst), 1);
+        assert!(link.run(&Request::Board).is_ok());
+        assert_eq!(opens.load(SeqCst), 2);
         let mut q = Queue::default();
         q.push(1, Request::Board);
-        q.push(2, Request::Open);
-        assert_eq!(q.pop().map(|(g, _)| g), Some(2), "reopen before the board");
+        q.push(2, Request::Credential);
+        assert_eq!(q.pop().map(|(g, _)| g), Some(2), "before the board");
+    }
+
+    #[test]
+    fn a_withheld_log_says_so_and_is_not_taken_for_a_refused_credential() {
+        let s = SampleJobs::new(Utc::now());
+        let (access, opens) = counted(&s);
+        let mut link = Link::new(access);
+        let log = Request::Log {
+            job: s.running_job(),
+            attempt: 1,
+            offset: 0,
+        };
+        s.fail_logs(Some(ApiError::forbidden(
+            "worker withheld logs containing a literal secret\u{202e}",
+        )));
+        assert_eq!(
+            link.run(&log),
+            Err(Problem::Failed(
+                r"worker withheld logs containing a literal secret\u{202e}".into()
+            ))
+        );
+        assert!(link.run(&Request::Board).is_ok());
+        assert_eq!(opens.load(SeqCst), 1, "the client stays open");
+        // A refused board is about the credential: open a new client.
+        s.fail(Some(ApiError::forbidden("denied")));
+        assert!(link.run(&Request::Board).is_err());
+        s.fail(None);
+        assert!(link.run(&Request::Board).is_ok());
+        assert_eq!(opens.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn facts_say_their_age_and_a_time_in_the_future_is_clock_skew() {
+        let now = Utc::now();
+        let ago = |ms| Facts::Stored(now - Duration::milliseconds(ms));
+        for ms in [-60_000, -1000, -999, -1] {
+            assert_eq!(ago(ms).text(now), "clock skew", "{ms} ms");
+            assert_eq!(ago(ms).tone(now), Tone::Warn);
+        }
+        for (ms, want) in [
+            (0, "0s ago"),
+            (999, "0s ago"),
+            (3000, "3s ago"),
+            (240_000, "4m ago"),
+            (3 * 3_600_000, "3h ago"),
+        ] {
+            assert_eq!(ago(ms).text(now), want);
+            assert_eq!(ago(ms).tone(now), Tone::Faint);
+        }
+        assert_eq!(Facts::Live.text(now), "live");
+        assert_eq!(Facts::Unknown.text(now), "–");
+    }
+
+    #[test]
+    fn nodes_carry_their_facts_diagnostic_and_tailscale_notice() {
+        let now = Utc::now();
+        let s = SampleJobs::new(now);
+        let mut b = board_of(&mut opened(&s));
+        let rows = nodes(&b);
+        let row = |name: &str| rows.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(row("desk").facts.text(now), "3s ago");
+        assert_eq!((&row("desk").diagnostic, row("desk").notice), (&None, None));
+        assert_eq!(row("spare").facts.text(now), "clock skew");
+        let gpu = row("gpu-box");
+        assert_eq!(gpu.facts.text(now), "3h ago");
+        assert_eq!(gpu.diagnostic.as_deref(), Some(NodeProbe::AGENT_ERROR));
+        assert_eq!(gpu.notice, Some(NodeProbe::TAILSCALE_NOTICE));
+        // Whatever a server sends as a diagnostic is one escaped line.
+        let probe = |d: &str| {
+            Some(NodeProbe {
+                diagnostic: Some(d.into()),
+                ..Default::default()
+            })
+        };
+        b.nodes[0].probe = probe("no\nroute \u{1b}[2J\u{202e}");
+        b.nodes[1].probe = probe(" \n");
+        b.nodes[2].probe = None;
+        let rows = nodes(&b);
+        assert_eq!(
+            rows[0].diagnostic.as_deref(),
+            Some(r"no route \u{1b}[2J\u{202e}")
+        );
+        assert_eq!(rows[0].facts, Facts::Live, "a probe with no stored time");
+        assert_eq!(rows[1].diagnostic, None);
+        assert_eq!(rows[2].facts, Facts::Unknown);
+    }
+
+    #[test]
+    fn the_register_command_is_one_quoted_word_for_any_address() {
+        assert_eq!(
+            register_command("https://desk:7879"),
+            "tracti jobs remote add 'https://desk:7879'"
+        );
+        assert_eq!(
+            register_command("https://[::1]:7879"),
+            "tracti jobs remote add 'https://[::1]:7879'"
+        );
+        assert_eq!(register_command("a'b"), r"tracti jobs remote add 'a'\''b'");
+        assert!(!register_command("a\n\u{1b}b").contains(['\n', '\u{1b}']));
+        // As a shell reads it back.
+        #[cfg(unix)]
+        for url in [
+            "https://[::1]:7879",
+            "a'b",
+            "'; echo x; '",
+            "$(id) `id` \"*",
+        ] {
+            let command = register_command(url);
+            let arg = command.strip_prefix("tracti jobs remote add ").unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '<%s>' {arg}")])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{url}>"));
+        }
     }
 
     #[test]
@@ -1448,25 +1675,26 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_open_is_retried_and_a_refused_credential_reopens() {
-        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fn a_failed_open_is_retried() {
+        let tries = Arc::new(AtomicUsize::new(0));
         let s = SampleJobs::new(Utc::now());
         let t = tries.clone();
-        let mut link = Link::new(Box::new(move || {
-            if t.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        let open = move || {
+            if t.fetch_add(1, SeqCst) == 0 {
                 Err(Problem::NoCredential {
-                    url: "http://q:7878".into(),
+                    url: "https://q:7879".into(),
                 })
             } else {
                 Ok(Box::new(s.clone()) as Box<dyn JobsApi>)
             }
-        }));
+        };
+        let mut link = Link::new(Access::new(open, || Ok(())));
         assert!(matches!(
             link.run(&Request::Board),
             Err(Problem::NoCredential { .. })
         ));
         assert!(link.run(&Request::Board).is_ok());
-        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(tries.load(SeqCst), 2);
     }
 
     #[test]

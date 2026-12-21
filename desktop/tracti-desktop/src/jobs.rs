@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tracti_model::jobs::{Job, JobDetail, JobId, JobState};
 use tracti_view::jobs::{
-    self as jv, Board, Link, LogTail, Opener, Payload, Problem, Reply, Request, Slot,
+    self as jv, Access, Board, Link, LogTail, Payload, Problem, Reply, Request, Slot,
 };
 
 /// Lines of log the detail shows.
@@ -57,7 +57,7 @@ pub enum Source {
 }
 
 /// Whether a credential is saved for the orchestrator in use, as the last
-/// attempt to open its client found. The app never reads it back itself.
+/// offline check or board found. The app never reads it back itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Credential {
     #[default]
@@ -65,8 +65,8 @@ pub enum Credential {
     Checking,
     Saved,
     Missing,
-    /// The client did not open for another reason (escaped text): an
-    /// unsafe credential file, an unverified endpoint, …
+    /// It can't be used as saved (escaped text): an unsafe or malformed
+    /// file, an invalid address.
     Problem(String),
 }
 
@@ -184,18 +184,18 @@ impl Jobs {
             Err(jv::Problem::Failed(message)) => self.messages.push((message, true)),
             Err(_) => {}
         }
-        let opener = crate::backend::jobs_opener(self.url.clone());
-        self.start_with(opener, wake);
+        let access = crate::backend::jobs_access(self.url.clone());
+        self.start_with(access, wake);
     }
 
-    /// Start the worker with its own opener (tests).
-    pub fn start_with(&mut self, opener: Opener, wake: Waker) {
+    /// Start the worker with its own access (tests).
+    pub fn start_with(&mut self, access: Access, wake: Waker) {
         let (req_tx, req_rx) = mpsc::channel();
         let (rep_tx, rep_rx) = mpsc::channel();
         let w = wake.clone();
         let spawned = std::thread::Builder::new()
             .name(jv::THREAD_NAME.into())
-            .spawn(move || jv::serve(opener, req_rx, rep_tx, move || w()));
+            .spawn(move || jv::serve(access, req_rx, rep_tx, move || w()));
         match spawned {
             Ok(_) => {
                 self.tx = Some(req_tx);
@@ -226,20 +226,21 @@ impl Jobs {
         self.url = url;
         self.forget();
         if let Some(wake) = self.wake.clone() {
-            let opener = crate::backend::jobs_opener(self.url.clone());
-            self.start_with(opener, wake);
+            let access = crate::backend::jobs_access(self.url.clone());
+            self.start_with(access, wake);
         }
     }
 
-    /// Ask whether a credential is saved for the orchestrator in use (the
-    /// worker opens its client afresh), for Settings.
+    /// Ask whether a credential is saved for the orchestrator in use, for
+    /// Settings. Offline: the worker reads one local file, and opens its
+    /// client afresh only for the next real request.
     pub fn check_credential(&mut self) {
         if self.url.is_none() {
             self.credential_state = Credential::Unknown;
             return;
         }
         self.credential_state = Credential::Checking;
-        self.request(Request::Open);
+        self.request(Request::Credential);
     }
 
     /// Settings › Jobs › Credential › Save: hand what was typed to `save`
@@ -261,7 +262,7 @@ impl Jobs {
                 self.credential_error = None;
                 self.messages
                     .push((format!("Credential saved for {}", jv::clean(&url)), false));
-                // Reopen with it: Settings shows it saved, the board uses it.
+                // Settings shows it saved, and the next board opens with it.
                 self.check_credential();
             }
             Err(p) => self.credential_error = Some(problem_text(&p)),
@@ -486,7 +487,7 @@ impl Jobs {
                 }
                 self.problem = Some(p);
             }
-            (Slot::Open, result) => {
+            (Slot::Credential, result) => {
                 self.credential_state = match result {
                     Ok(_) => Credential::Saved,
                     Err(Problem::NoCredential { .. }) => Credential::Missing,

@@ -16,6 +16,9 @@ use tracti_view::plan::Tone;
 
 /// The table gives the detail room beside it from this body width.
 const SIDE_MIN: f32 = 900.0;
+/// The nodes have room for the age of their stored facts from this width.
+const FACTS_MIN: f32 = 880.0;
+const W_FACTS: f32 = 76.0;
 const W_STATE: f32 = 84.0;
 const W_ID: f32 = 32.0;
 const W_PROJECT: f32 = 96.0;
@@ -73,7 +76,7 @@ fn not_configured(p: Paint) -> El {
         .child(note(
             p,
             "Choose one in Settings › Jobs, the address of a tracti serve that runs \
-             the queue (docs/jobs.md, More than one machine).",
+             the queue, such as https://desk:7879 (docs/jobs.md, More than one machine).",
         ))
         .child(
             row()
@@ -84,18 +87,29 @@ fn not_configured(p: Paint) -> El {
         )
 }
 
-/// Where to save the credential: Settings › Jobs, or the one command
-/// that saves it, run on the orchestrator.
+/// How to save the credential, in two steps: print the registration line
+/// on the orchestrator, then save it here, in Settings › Jobs or with the
+/// command (which reads the line from a pipe or a file, never a terminal).
 fn no_credential(p: Paint, url: &str) -> El {
     col()
         .key("jobs-credential")
         .gap(8.0)
         .child(section(p, "No credential for this orchestrator", None))
+        .child(note(p, "On the orchestrator, print its registration line:"))
+        .child(command(
+            p,
+            "jobs-credential-print",
+            jv::REGISTRATION_COMMAND.into(),
+        ))
         .child(
             row()
+                .mt(8.0)
                 .gap(12.0)
                 .items_center()
-                .child(note(p, "Paste its token in Settings › Jobs › Credential."))
+                .child(note(
+                    p,
+                    "On this machine, paste the line in Settings › Jobs › Credential.",
+                ))
                 .child(button(
                     p,
                     "jobs-credential-settings",
@@ -103,33 +117,36 @@ fn no_credential(p: Paint, url: &str) -> El {
                     |s| s.set_view(View::Settings),
                 )),
         )
+        .child(note(
+            p,
+            "Or run this with the line piped in or redirected from a private file:",
+        ))
+        .child(command(
+            p,
+            "jobs-credential-command",
+            jv::register_command(url),
+        ))
+}
+
+/// A command to copy.
+fn command(p: Paint, key: &'static str, line: String) -> El {
+    row()
+        .key(key)
+        .px(12.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(p.control_track)
         .child(
-            note(
-                p,
-                "Or, on the orchestrator machine, run (for another machine, see \
-                 docs/jobs.md, Client):",
-            )
-            .mt(8.0),
-        )
-        .child(
-            row()
-                .key("jobs-credential-command")
-                .px(12.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(p.control_track)
-                .child(
-                    text(format!("tracti jobs token | tracti jobs remote add {url}"))
-                        .font(theme::BODY.mono())
-                        .color(p.text)
-                        .selectable(true)
-                        .wrap()
-                        .min_w(0.0),
-                ),
+            text(line)
+                .font(theme::BODY.mono())
+                .color(p.text)
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
         )
 }
 
-/// `http://desk:7878 · 2 running · 3 queued`, and how fresh it is.
+/// `https://desk:7879 · 2 running · 3 queued`, and how fresh it is.
 fn headline(p: Paint, url: &str, b: Option<&Board>, stale: bool) -> El {
     let mut left = row().gap(10.0).items_center().min_w(0.0).child(
         text(clean(url))
@@ -222,6 +239,9 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
     // GPUs and the job count give way first when narrow.
     let wide = width >= 760.0;
     let (w_cond, w_seen) = if wide { (130.0, 100.0) } else { (110.0, 90.0) };
+    // The age of the stored facts has a column when the name keeps its
+    // room, else a line under the node.
+    let facts_col = width >= FACTS_MIN;
     // A meter beside each figure when any node reports capacity.
     let metered = rows.iter().any(|n| n.capacity.is_some());
     // Column and figure widths: the figures share a width so the meters
@@ -236,9 +256,12 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
         head("Node", 0.0, p, false).min_w(widgets::NAME_MIN_W),
         head("Condition", w_cond, p, false),
         head("Last contact", w_seen, p, false),
-        head("CPUs", w_cpu.0, p, true),
-        head("Memory", w_mem.0, p, true),
     ];
+    if facts_col {
+        hdr.push(head("Inventory", W_FACTS, p, false));
+    }
+    hdr.push(head("CPUs", w_cpu.0, p, true));
+    hdr.push(head("Memory", w_mem.0, p, true));
     if wide {
         hdr.push(head("GPUs", w_gpu.0, p, true));
         hdr.push(head("Jobs", 44.0, p, true));
@@ -291,9 +314,13 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
                 .color(p.muted)
                 .w(w_seen)
                 .truncate(),
-            resource(p, w_cpu, cpus, shares.0, fill, r.cpus == 0),
-            resource(p, w_mem, memory, shares.1, fill, r.memory == 0),
         ];
+        let facts_color = tone(p, n.facts.tone(now));
+        if facts_col {
+            cells.push(widgets::cell(n.facts.text(now), facts_color).w(W_FACTS));
+        }
+        cells.push(resource(p, w_cpu, cpus, shares.0, fill, r.cpus == 0));
+        cells.push(resource(p, w_mem, memory, shares.1, fill, r.memory == 0));
         if wide {
             // No meter for a node with no GPUs in its pool: nothing to fill.
             let gpu_share = shares.2.filter(|_| n.capacity.is_some_and(|c| c.gpus > 0));
@@ -314,6 +341,32 @@ fn nodes(p: Paint, width: f32, b: &Board, now: DateTime<Utc>) -> El {
             false,
             cells,
         ));
+        let mut lines = Vec::new();
+        if !facts_col && n.facts != jv::Facts::Unknown {
+            let age = format!("Inventory: {}", n.facts.text(now));
+            lines.push(("facts", age, facts_color));
+        }
+        if let Some(d) = &n.diagnostic {
+            lines.push(("diagnostic", d.clone(), p.warn));
+        }
+        if let Some(t) = n.notice {
+            lines.push(("notice", t.to_string(), p.muted));
+        }
+        if !lines.is_empty() {
+            // Under the name: past the dot and its gap.
+            let mut below = col().gap(2.0).pl(20.0).pb(6.0);
+            for (what, line, color) in lines {
+                below = below.child(
+                    text(line)
+                        .key(format!("jobs-node-{i}-{what}"))
+                        .font(theme::SMALL)
+                        .color(color)
+                        .wrap()
+                        .min_w(0.0),
+                );
+            }
+            out = out.child(below);
+        }
     }
     out
 }
@@ -774,7 +827,8 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
             .child(note(p, "No log until the job starts"));
     };
     let mut aside = vec![format!("attempt {}", tail.attempt)];
-    if !jv::is_terminal(d.job.state) {
+    // A failed read stops following until the job is opened again.
+    if !jv::is_terminal(d.job.state) && j.log_problem.is_none() {
         aside.push("following".into());
     }
     if tail.trimmed {
@@ -784,6 +838,7 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
     if let Some(m) = &j.log_problem {
         out = out.child(
             text(format!("Couldn’t read the log: {m}"))
+                .key("job-log-problem")
                 .font(theme::BODY)
                 .color(p.danger)
                 .wrap()
@@ -792,6 +847,10 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
     }
     let lines = tail.last_lines(LOG_LINES);
     if lines.is_empty() {
+        if j.log_problem.is_some() {
+            // The reason above is the answer: nothing more is loading.
+            return out;
+        }
         return out.child(note(
             p,
             if tail.read {

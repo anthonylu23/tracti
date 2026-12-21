@@ -479,7 +479,10 @@ fn jobs_rows(s: &State, p: Paint) -> Vec<El> {
     let (state, color) = match &j.credential_state {
         Credential::Saved => (format!("Saved for {url}."), p.muted),
         Credential::Missing => (
-            format!("None saved for {url} · tracti jobs token prints it"),
+            format!(
+                "None saved for {url} · {} there prints its registration line",
+                tracti_view::jobs::REGISTRATION_COMMAND
+            ),
             p.warn,
         ),
         Credential::Checking => (format!("Checking for {url}…"), p.muted),
@@ -498,7 +501,7 @@ fn jobs_rows(s: &State, p: Paint) -> Vec<El> {
             text_input(&j.credential.0, theme::BODY)
                 .key("jobs-credential-input")
                 .label("Credential")
-                .placeholder("Paste the token", p.muted)
+                .placeholder("Paste the registration line", p.muted)
                 .single_line()
                 .secure()
                 .color(p.text)

@@ -74,7 +74,7 @@ pub struct Settings {
     pub channel: tracti_model::UpdateChannel,
     // An existing desktop-only opt-in must not silently gain CLI writes.
     pub include_cli: Option<bool>,
-    /// The Jobs view's orchestrator (`http://host:7878`); empty: none.
+    /// The Jobs view's orchestrator (`https://host:7879`); empty: none.
     pub jobs_orchestrator: String,
 }
 
@@ -146,7 +146,7 @@ mod tests {
             auto_update: true,
             channel: tracti_model::UpdateChannel::Development,
             include_cli: Some(true),
-            jobs_orchestrator: "http://antpc:7878".into(),
+            jobs_orchestrator: "https://antpc:7879".into(),
         };
         s.save(&path).expect("save");
         assert_eq!(Settings::load(&path), s);

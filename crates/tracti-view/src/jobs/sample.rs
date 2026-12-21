@@ -1,7 +1,8 @@
 //! A synthetic orchestrator for headless scenes and tests: four nodes
-//! (with and without reported capacity, one waiting for a fence),
-//! running, queued and finished jobs, and a log with hostile bytes. Every
-//! name and line here is made up; nothing comes from a real job.
+//! (with and without reported capacity, one waiting for a fence, one with
+//! a diagnostic and reached through Tailscale SSH), running, queued and
+//! finished jobs, and a log with hostile bytes. Every name and line here
+//! is made up; nothing comes from a real job.
 //!
 //! By default it answers as a current orchestrator: listings carry
 //! summaries and honour the query, nodes report capacity and reservations,
@@ -24,6 +25,7 @@ struct State {
     jobs: Vec<JobDetail>,
     logs: BTreeMap<(JobId, u32), Vec<u8>>,
     fail: Option<ApiError>,
+    fail_logs: Option<ApiError>,
     corrupt_logs: bool,
     legacy: bool,
     gets: usize,
@@ -74,7 +76,11 @@ fn node(name: &str, ago_secs: i64, now: DateTime<Utc>) -> JobNode {
         reserved: None,
         fence_pending: false,
         generation: 1,
-        probe: None,
+        probe: Some(NodeProbe {
+            observed_at: Some(now - Duration::seconds(ago_secs)),
+            reachable: true,
+            ..Default::default()
+        }),
         name: name.into(),
         worker_id: format!("worker-{name}"),
         ssh: if name == "desk" {
@@ -229,7 +235,7 @@ impl SampleJobs {
     /// The sample queue as of `now`.
     pub fn new(now: DateTime<Utc>) -> SampleJobs {
         let m = |s: i64| now - Duration::minutes(s);
-        let mut desk = node("desk", 2, now);
+        let mut desk = node("desk", 3, now);
         desk.capacity = Some(NodeCapacity {
             cpus: 16,
             memory: 64 << 30,
@@ -250,9 +256,21 @@ impl SampleJobs {
         let mut gpu = node("gpu-box", 3 * 3600, now);
         gpu.blocked = Some(PendingReason::Unreachable);
         gpu.capacity = None;
+        gpu.probe = Some(NodeProbe {
+            observed_at: gpu.last_contact,
+            diagnostic: Some(NodeProbe::AGENT_ERROR.into()),
+            tailscale_ssh: true,
+            ..Default::default()
+        });
         // A forced loss whose fence the worker has not confirmed yet.
         let mut spare = node("spare", 40, now);
         spare.fence_pending = true;
+        // The orchestrator's clock ran ahead when it stored these facts.
+        spare.probe = Some(NodeProbe {
+            observed_at: Some(now + Duration::minutes(2)),
+            reachable: true,
+            ..Default::default()
+        });
         spare.blocked = Some(PendingReason::InventoryConflict);
         spare.capacity = Some(NodeCapacity {
             cpus: 4,
@@ -412,8 +430,8 @@ impl SampleJobs {
 
     /// Answer as an orchestrator from before summaries, filtered listings,
     /// node capacity and log lengths: listings are whole and bare (the
-    /// client filters them, as `JobsClient` does), nodes report neither
-    /// capacity nor reservations, log chunks no length.
+    /// client filters them, as `JobsClient` does), nodes report no
+    /// capacity, reservations or facts, log chunks no length.
     pub fn legacy(self) -> SampleJobs {
         self.lock().legacy = true;
         self
@@ -426,6 +444,21 @@ impl SampleJobs {
     /// Every call fails with `e` until cleared.
     pub fn fail(&self, e: Option<ApiError>) {
         self.lock().fail = e;
+    }
+
+    /// Every log read fails with `e` until cleared, as when the worker
+    /// withholds a secret value.
+    pub fn fail_logs(&self, e: Option<ApiError>) {
+        self.lock().fail_logs = e;
+    }
+
+    /// Access that opens this orchestrator, with a credential saved.
+    pub fn access(&self) -> super::Access {
+        let api = self.clone();
+        super::Access::new(
+            move || Ok(Box::new(api.clone()) as Box<dyn JobsApi>),
+            || Ok(()),
+        )
     }
 
     /// The first running job.
@@ -646,6 +679,9 @@ impl JobsApi for SampleJobs {
     }
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {
         let mut st = self.check()?;
+        if let Some(e) = &st.fail_logs {
+            return Err(e.clone());
+        }
         let log = st
             .logs
             .get(&(id, query.attempt))
@@ -674,6 +710,7 @@ impl JobsApi for SampleJobs {
             if st.legacy {
                 n.capacity = None;
                 n.reserved = None;
+                n.probe = None;
                 continue;
             }
             if n.capacity.is_none() {

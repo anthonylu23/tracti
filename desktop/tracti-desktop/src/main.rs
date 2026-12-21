@@ -315,13 +315,17 @@ fn scene_compute(s: &mut State) {
 }
 /// The Jobs view over the synthetic orchestrator (`SampleJobs`).
 fn scene_jobs_with(s: &mut State, sample: tracti_view::jobs::sample::SampleJobs) {
-    let api = sample.clone();
-    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.configure(Some("https://desk:7879".into()), "");
     s.jobs
-        .use_link(tracti_view::jobs::Link::new(Box::new(move || {
-            Ok(Box::new(api.clone()) as Box<dyn tracti_model::jobs::JobsApi>)
-        })));
+        .use_link(tracti_view::jobs::Link::new(sample.access()));
     scene(View::Jobs, false, None)(s);
+}
+/// Access to an orchestrator with no credential saved for it.
+fn no_credential() -> tracti_view::jobs::Access {
+    let missing = || tracti_view::jobs::Problem::NoCredential {
+        url: "https://desk:7879".into(),
+    };
+    tracti_view::jobs::Access::new(move || Err(missing()), move || Err(missing()))
 }
 fn scene_jobs(s: &mut State) {
     scene_jobs_with(
@@ -341,6 +345,16 @@ fn scene_jobs_cancel(s: &mut State) {
     scene_jobs_detail(s);
     s.jobs.ask_cancel();
 }
+/// A running job whose log the worker withholds.
+fn scene_jobs_withheld(s: &mut State) {
+    let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
+    sample.fail_logs(Some(tracti_model::ApiError::forbidden(
+        "worker withheld logs containing a literal secret",
+    )));
+    let running = sample.running_job();
+    scene_jobs_with(s, sample);
+    s.select_job(running);
+}
 /// An orchestrator from before summaries and node capacity: one `get` per
 /// active or recent row, plain reserved figures.
 fn scene_jobs_legacy(s: &mut State) {
@@ -358,23 +372,20 @@ fn scene_jobs_error(s: &mut State) {
     let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
     scene_jobs_with(s, sample.clone());
     sample.fail(Some(tracti_model::ApiError::unavailable(
-        "connection refused (desk:7878)",
+        "connection refused (desk:7879)",
     )));
     s.jobs.refresh();
 }
 fn scene_jobs_unconfigured(s: &mut State) {
     s.jobs.configure(None, "");
     s.jobs
-        .use_link(tracti_view::jobs::Link::new(backend::jobs_opener(None)));
+        .use_link(tracti_view::jobs::Link::new(backend::jobs_access(None)));
     scene(View::Jobs, false, None)(s);
 }
 fn scene_jobs_credential(s: &mut State) {
-    s.jobs.configure(Some("http://desk:7878".into()), "");
-    s.jobs.use_link(tracti_view::jobs::Link::new(Box::new(|| {
-        Err(tracti_view::jobs::Problem::NoCredential {
-            url: "http://desk:7878".into(),
-        })
-    })));
+    s.jobs.configure(Some("https://desk:7879".into()), "");
+    s.jobs
+        .use_link(tracti_view::jobs::Link::new(no_credential()));
     scene(View::Jobs, false, None)(s);
 }
 fn scene_settings(s: &mut State) {
@@ -384,12 +395,9 @@ fn scene_settings(s: &mut State) {
 /// no credential saved for it yet.
 fn scene_settings_jobs(s: &mut State) {
     s.jobs.configure(None, "");
-    s.jobs.set_shared(Some("http://desk:7878".into()));
-    s.jobs.use_link(tracti_view::jobs::Link::new(Box::new(|| {
-        Err(tracti_view::jobs::Problem::NoCredential {
-            url: "http://desk:7878".into(),
-        })
-    })));
+    s.jobs.set_shared(Some("https://desk:7879".into()));
+    s.jobs
+        .use_link(tracti_view::jobs::Link::new(no_credential()));
     scene(View::Settings, false, None)(s);
     s.jobs.check_credential();
 }
@@ -498,6 +506,7 @@ const SCENES: &[Scene] = &[
     ("jobs", scene_jobs),
     ("jobs-detail", scene_jobs_detail),
     ("jobs-cancel", scene_jobs_cancel),
+    ("jobs-withheld", scene_jobs_withheld),
     ("jobs-empty", scene_jobs_empty),
     ("jobs-error", scene_jobs_error),
     ("jobs-unconfigured", scene_jobs_unconfigured),

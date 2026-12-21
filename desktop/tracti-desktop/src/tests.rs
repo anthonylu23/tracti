@@ -114,12 +114,16 @@ fn state() -> (tempfile::TempDir, State) {
     (dir, s)
 }
 
-fn runtime(mut s: State) -> Runtime<State> {
+fn runtime(s: State) -> Runtime<State> {
+    runtime_at(s, 1240.0)
+}
+
+fn runtime_at(mut s: State, width: f32) -> Runtime<State> {
     s.refresh(false);
     let mut rt = Runtime::new(
         s,
         ui::view,
-        (1240.0, 820.0),
+        (width, 820.0),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -804,17 +808,18 @@ fn switching_channels_requires_fresh_auto_update_consent() {
 
 use tracti_model::jobs::{JobId, JobsApi};
 use tracti_view::jobs::sample::SampleJobs;
-use tracti_view::jobs::{Link, Problem, Slot};
+use tracti_view::jobs::{Access, Link, Problem, Slot};
 
 /// A state on the Jobs view, answered synchronously by `sample`.
 fn jobs_runtime(sample: &SampleJobs) -> (tempfile::TempDir, Runtime<State>) {
+    jobs_runtime_at(sample, 1240.0)
+}
+
+fn jobs_runtime_at(sample: &SampleJobs, width: f32) -> (tempfile::TempDir, Runtime<State>) {
     let (d, mut s) = state();
-    let api = sample.clone();
-    s.jobs.configure(Some("http://desk:7878".into()), "");
-    s.jobs.use_link(Link::new(Box::new(move || {
-        Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
-    })));
-    let mut rt = runtime(s);
+    s.jobs.configure(Some("https://desk:7879".into()), "");
+    s.jobs.use_link(Link::new(sample.access()));
+    let mut rt = runtime_at(s, width);
     rt.update(|s, _| s.set_view(View::Jobs));
     rt.frame(1.0 / 60.0);
     (d, rt)
@@ -953,7 +958,7 @@ fn a_failed_refresh_keeps_the_last_board_marked_stale() {
     let (_d, mut rt) = jobs_runtime(&sample);
     assert!(rt.find("jobs-stale").is_none() && rt.find("jobs-error").is_none());
     sample.fail(Some(tracti_model::ApiError::unavailable(
-        "connection refused \u{1b}[2J\u{200b}\u{feff}(desk:7878)",
+        "connection refused \u{1b}[2J\u{200b}\u{feff}(desk:7879)",
     )));
     click(&mut rt, "refresh");
     assert!(rt.find("jobs-error").is_some(), "the error line");
@@ -962,7 +967,7 @@ fn a_failed_refresh_keeps_the_last_board_marked_stale() {
     let t = texts(&rt);
     assert!(
         t.iter()
-            .any(|x| x.contains(r"refused \u{1b}[2J\u{200b}\u{feff}(desk:7878)"))
+            .any(|x| x.contains(r"refused \u{1b}[2J\u{200b}\u{feff}(desk:7879)"))
     );
     for c in ['\u{1b}', '\u{200b}', '\u{feff}'] {
         assert!(!t.iter().any(|x| x.contains(c)), "remote text escaped");
@@ -978,7 +983,7 @@ fn no_orchestrator_points_to_settings() {
     let (_d, mut s) = state();
     s.jobs.configure(None, "");
     s.jobs
-        .use_link(Link::new(crate::backend::jobs_opener(None)));
+        .use_link(Link::new(crate::backend::jobs_access(None)));
     let mut rt = runtime(s);
     rt.update(|s, _| s.set_view(View::Jobs));
     rt.frame(1.0 / 60.0);
@@ -990,23 +995,29 @@ fn no_orchestrator_points_to_settings() {
 }
 
 #[test]
-fn a_missing_credential_points_to_settings_and_the_command() {
+fn a_missing_credential_points_to_settings_and_the_two_commands() {
     let (_d, mut s) = state();
-    s.jobs.configure(Some("http://desk:7878".into()), "");
-    s.jobs.use_link(Link::new(Box::new(|| {
-        Err(Problem::NoCredential {
-            url: "http://desk:7878".into(),
-        })
-    })));
+    s.jobs.configure(Some("https://[::1]:7879".into()), "");
+    let missing = || Problem::NoCredential {
+        url: "https://[::1]:7879".into(),
+    };
+    s.jobs.use_link(Link::new(Access::new(
+        move || Err(missing()),
+        move || Err(missing()),
+    )));
     let mut rt = runtime(s);
     rt.update(|s, _| s.set_view(View::Jobs));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("jobs-credential-command").is_some());
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|x| x == "tracti jobs token | tracti jobs remote add http://desk:7878")
-    );
+    // Printed on the orchestrator, then saved here: never one pipe.
+    assert!(y(&rt, "jobs-credential-print") < y(&rt, "jobs-credential-command"));
+    let t = texts(&rt);
+    for want in [
+        "tracti jobs token",
+        "tracti jobs remote add 'https://[::1]:7879'",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    assert!(t.iter().any(|x| x.contains("registration line")));
     assert!(rt.find("jobs-table").is_none() && rt.find("jobs-error").is_none());
     assert_eq!(
         rt.state.jobs.credential_state,
@@ -1029,20 +1040,20 @@ fn settings_choose_the_orchestrator_unless_the_flag_does() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("group-jobs").is_some());
     rt.update(|s, _| {
-        s.jobs.field = rune::TextEdit::new(" http://antpc:7878 ".to_string());
+        s.jobs.field = rune::TextEdit::new(" https://antpc:7879 ".to_string());
         s.save_jobs_orchestrator();
     });
-    assert_eq!(rt.state.settings.jobs_orchestrator, "http://antpc:7878");
-    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://antpc:7878"));
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://antpc:7879");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://antpc:7879"));
     // `--jobs` wins for the run; the setting is still saved.
     rt.update(|s, _| {
         s.jobs
-            .configure(Some("http://desk:7878".into()), "http://antpc:7878");
-        s.jobs.field = rune::TextEdit::new("http://other:7878".to_string());
+            .configure(Some("https://desk:7879".into()), "https://antpc:7879");
+        s.jobs.field = rune::TextEdit::new("https://other:7879".to_string());
         s.save_jobs_orchestrator();
     });
-    assert_eq!(rt.state.settings.jobs_orchestrator, "http://other:7878");
-    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://desk:7878"));
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://other:7879");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://desk:7879"));
 }
 
 #[test]
@@ -1099,12 +1110,15 @@ fn a_blocked_jobs_backend_does_not_hold_up_usage() {
     let (gate_tx, gate_rx) = mpsc::channel::<()>();
     let sample = SampleJobs::new(Utc::now());
     let api = sample.clone();
-    s.jobs.configure(Some("http://desk:7878".into()), "");
+    s.jobs.configure(Some("https://desk:7879".into()), "");
     s.jobs.start_with(
-        Box::new(move || {
-            let _ = gate_rx.recv();
-            Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
-        }),
+        Access::new(
+            move || {
+                let _ = gate_rx.recv();
+                Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
+            },
+            || Ok(()),
+        ),
         Arc::new(|| {}),
     );
     s.set_view(View::Jobs);
@@ -1198,6 +1212,62 @@ fn nodes_show_reserved_against_capacity_or_plain_figures() {
 }
 
 #[test]
+fn nodes_show_the_age_of_their_facts_a_diagnostic_and_one_tailscale_notice() {
+    use tracti_model::jobs::NodeProbe;
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    let count = |t: &[String], want: &str| t.iter().filter(|x| *x == want).count();
+    assert_eq!(count(&t, "Inventory"), 1, "a column at the default size");
+    assert!(count(&t, "3h ago") >= 1);
+    assert_eq!(count(&t, "clock skew"), 1);
+    assert_eq!(count(&t, NodeProbe::AGENT_ERROR), 1);
+    assert_eq!(count(&t, NodeProbe::TAILSCALE_NOTICE), 1, "once per node");
+    // Under gpu-box, above the next node.
+    assert!(y(&rt, "jobs-node-2") < y(&rt, "jobs-node-2-diagnostic"));
+    assert!(y(&rt, "jobs-node-2-diagnostic") < y(&rt, "jobs-node-2-notice"));
+    assert!(y(&rt, "jobs-node-2-notice") < y(&rt, "jobs-node-3"));
+    assert!(rt.find("jobs-node-0-notice").is_none());
+
+    // Too narrow for the column: a line under each node instead.
+    let (_d, rt) = jobs_runtime_at(&sample, 900.0);
+    let t = texts(&rt);
+    assert_eq!(count(&t, "Inventory"), 0);
+    assert!(rt.find("jobs-node-0-facts").is_some());
+    assert_eq!(count(&t, "Inventory: clock skew"), 1);
+
+    // An older orchestrator sends no facts.
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, rt) = jobs_runtime(&old);
+    assert!(rt.find("jobs-node-2-diagnostic").is_none());
+    assert!(rt.find("jobs-node-2-notice").is_none());
+}
+
+#[test]
+fn a_withheld_log_shows_the_workers_reason_and_nothing_about_the_credential() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    sample.fail_logs(Some(tracti_model::ApiError::forbidden(
+        "worker withheld logs containing a literal secret\u{202e}",
+    )));
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    let t = texts(&rt);
+    let reason = r"Couldn’t read the log: worker withheld logs containing a literal secret\u{202e}";
+    assert!(t.iter().any(|x| x == reason), "{t:?}");
+    assert!(
+        !t.iter()
+            .any(|x| x == "Loading…" || x.contains("following") || x.contains("credential")),
+        "it is not still loading, and the credential is fine"
+    );
+    assert!(rt.find("jobs-error").is_none() && rt.find("jobs-stale").is_none());
+    assert_eq!(
+        rt.state.jobs.credential_state,
+        crate::jobs::Credential::Saved
+    );
+}
+
+#[test]
 fn a_long_log_opens_at_its_tail() {
     let sample = SampleJobs::new(Utc::now());
     let running = sample.running_job();
@@ -1221,12 +1291,12 @@ fn settings_show_where_the_orchestrator_comes_from() {
     use crate::jobs::Source;
     let (_d, mut s) = state();
     s.jobs.configure(None, "");
-    s.jobs.set_shared(Some("http://desk:7878".into()));
+    s.jobs.set_shared(Some("https://desk:7879".into()));
     let mut rt = runtime(s);
     rt.update(|s, _| s.set_view(View::Settings));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.jobs.source(), Source::Shared);
-    assert_eq!(rt.state.jobs.field.text, "http://desk:7878");
+    assert_eq!(rt.state.jobs.field.text, "https://desk:7879");
     assert!(
         texts(&rt)
             .iter()
@@ -1238,19 +1308,49 @@ fn settings_show_where_the_orchestrator_comes_from() {
     assert_eq!(rt.state.jobs.source(), Source::Shared);
     // Another address is the app's own.
     rt.update(|s, _| {
-        s.jobs.field = rune::TextEdit::new("http://antpc:7878".to_string());
+        s.jobs.field = rune::TextEdit::new("https://antpc:7879".to_string());
         s.save_jobs_orchestrator();
     });
-    assert_eq!(rt.state.settings.jobs_orchestrator, "http://antpc:7878");
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://antpc:7879");
     assert_eq!(rt.state.jobs.source(), Source::Setting);
-    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://antpc:7878"));
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://antpc:7879"));
     // Cleared: jobs.toml's again.
     rt.update(|s, _| {
         s.jobs.field = rune::TextEdit::new(String::new());
         s.save_jobs_orchestrator();
     });
-    assert_eq!(rt.state.jobs.url.as_deref(), Some("http://desk:7878"));
-    assert_eq!(rt.state.jobs.field.text, "http://desk:7878");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://desk:7879"));
+    assert_eq!(rt.state.jobs.field.text, "https://desk:7879");
+}
+
+/// Opening the client for this address asks Tailscale who it is, and is
+/// refused. Settings needs only the saved file.
+#[test]
+fn opening_settings_shows_a_saved_credential_without_any_lookup() {
+    use crate::jobs::Credential;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let url = "https://queue.invalid:7879";
+    let line = format!("tj1.{}.{}", "fedcba9876543210".repeat(4), "a".repeat(64));
+    crate::backend::save_credential_at(&config, url, &line).unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let (n, open_config) = (opens.clone(), config.clone());
+    let (_d, mut s) = state();
+    s.jobs.configure(Some(url.into()), "");
+    s.jobs.use_link(Link::new(Access::new(
+        move || {
+            n.fetch_add(1, SeqCst);
+            crate::backend::open_jobs_at(url, &open_config)
+        },
+        move || crate::backend::credential_saved_at(url, &config),
+    )));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.credential_state, Credential::Saved);
+    assert_eq!(opens.load(SeqCst), 0, "the client was opened");
+    assert!(texts(&rt).iter().any(|x| x == &format!("Saved for {url}.")));
 }
 
 #[test]
@@ -1265,21 +1365,12 @@ fn a_credential_is_saved_privately_and_never_kept_or_shown() {
 
     let (_d, mut s) = state();
     s.jobs.configure(Some(url.into()), "");
-    let sample = SampleJobs::new(Utc::now());
-    // Opens only once the credential exists, as the real opener does.
-    let (cfg, api) = (config.clone(), sample.clone());
-    s.jobs.use_link(Link::new(Box::new(move || {
-        if tracti_client::JobsClient::token_path("https://127.0.0.1:7879", &cfg)
-            .unwrap()
-            .exists()
-        {
-            Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
-        } else {
-            Err(Problem::NoCredential {
-                url: "https://127.0.0.1:7879".into(),
-            })
-        }
-    })));
+    // The real check and client, on this test's config.
+    let (open_config, saved_config) = (config.clone(), config.clone());
+    s.jobs.use_link(Link::new(Access::new(
+        move || crate::backend::open_jobs_at(url, &open_config),
+        move || crate::backend::credential_saved_at(url, &saved_config),
+    )));
     let mut rt = runtime(s);
     rt.update(|s, _| s.set_view(View::Settings));
     rt.frame(1.0 / 60.0);
