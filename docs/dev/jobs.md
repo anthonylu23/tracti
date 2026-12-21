@@ -777,7 +777,9 @@ then require `ssh-keygen -y` to read the Ed25519 key without a passphrase
 seconds). A missing name qualifies. For literal IPs skip name resolution.
 Deduplicate stream addresses in resolver order. Split the remaining
 five-second TCP budget equally among the addresses still to try on port 22.
-Any connection rules out TCP loss evidence.
+Recalculate before every dial. If the next share is below 500 ms,
+stop without dialing or returning evidence, even if earlier addresses
+failed. Any connection rules out TCP loss evidence.
 Only classified failures across all addresses qualify as refusal,
 unreachability or timeout. After a successful connection use a new
 OpenSSH child with `LC_ALL=C` and up to 15 seconds for Hello. Accept only
@@ -786,7 +788,9 @@ these two outcomes.
 - Exit 255 with empty stdout and at most 16 KiB of stderr. Require the
   exact `REMOTE HOST IDENTIFICATION HAS CHANGED!` warning banner, then
   the final two lines `Host key for HOST has changed and you have requested strict checking.`
-  and `Host key verification failed.`. The missing-entry diagnostic
+  and `Host key verification failed.`. Require the full destination host
+  after `@`, ignoring ASCII case. At port 22 even IP literals are bare.
+  Reject truncated names and `[host]:port` forms. The missing-entry diagnostic
   (`No … host key is known`) does not qualify. Wording comes from the
   installed OpenSSH_10.2p1 Ubuntu-2ubuntu3.8 client in the C locale.
   Confirm these diagnostics and LocalCommand ordering with a real sshd

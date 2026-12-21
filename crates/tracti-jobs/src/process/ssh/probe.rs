@@ -5,6 +5,7 @@ use crate::docker::process::output;
 use LossEvidence::*;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 
+const MIN_CONNECT: Duration = Duration::from_millis(500);
 const AUTH: &[u8] = b"tracti-probe-authenticated\n";
 const DIAGNOSTICS: usize = 16 * 1024;
 
@@ -65,7 +66,7 @@ fn connect(
     while let Some(addr) = remaining.next() {
         let left = end.checked_duration_since(Instant::now())?;
         let share = left.checked_div(u32::try_from(remaining.len() + 1).ok()?)?;
-        if share.is_zero() {
+        if share < MIN_CONNECT {
             return None;
         }
         let err = match dial(&addr, share) {
@@ -118,6 +119,7 @@ impl Endpoint {
         let result = self.observe(
             &mut child,
             &bytes,
+            host,
             end.min(Instant::now() + Duration::from_secs(15)),
         );
         drop(child);
@@ -128,6 +130,7 @@ impl Endpoint {
         &self,
         child: &mut Child,
         hello: &[u8],
+        host: &str,
         end: Instant,
     ) -> io::Result<Option<LossEvidence>> {
         let mut input = child.stdin.take().unwrap();
@@ -173,7 +176,7 @@ impl Endpoint {
             {
                 return Ok((marker.is_empty()
                     && status.code() == Some(255)
-                    && host_key_failure(&diagnostics))
+                    && host_key_failure(&diagnostics, host))
                 .then_some(HostKeyFailure));
             }
             if state.expired(end) {
@@ -196,7 +199,7 @@ impl Endpoint {
     }
 }
 
-fn host_key_failure(err: &[u8]) -> bool {
+fn host_key_failure(err: &[u8], expected: &str) -> bool {
     let Ok(text) = std::str::from_utf8(err) else {
         return false;
     };
@@ -209,7 +212,7 @@ fn host_key_failure(err: &[u8]) -> bool {
             .and_then(|line| {
                 line.strip_suffix(" has changed and you have requested strict checking.")
             })
-            .is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+            .is_some_and(|host| host.eq_ignore_ascii_case(expected))
         && lines.any(|line| line == "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @")
 }
 
@@ -218,21 +221,20 @@ mod tests {
     use super::*;
     #[test]
     fn require_the_exact_final_openssh_diagnostic() {
+        let check = |bytes: &[u8]| host_key_failure(bytes, "one");
         let changed = concat!(
             "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n",
             "Offending ED25519 key in /fixture/known_hosts:1\r\n",
             "Host key for one has changed and you have requested strict checking.\r\n",
             "Host key verification failed.\r\n"
         );
-        assert!(host_key_failure(changed.as_bytes()));
-        assert!(!host_key_failure(b"No ED25519 host key is known for one and you have requested strict checking.\r\nHost key verification failed.\r\n"));
-        assert!(!host_key_failure(b"Host key verification failed.\n"));
-        assert!(!host_key_failure(
+        assert!(check(changed.as_bytes()));
+        assert!(!check(b"No ED25519 host key is known for one and you have requested strict checking.\r\nHost key verification failed.\r\n"));
+        assert!(!check(b"Host key verification failed.\n"));
+        assert!(!check(
             changed.replace("has changed", "was revoked").as_bytes()
         ));
-        assert!(!host_key_failure(
-            changed.replace("WARNING", "NOTICE").as_bytes()
-        ));
+        assert!(!check(changed.replace("WARNING", "NOTICE").as_bytes()));
         for msg in [
             "",
             "Permission denied (publickey).\n",
@@ -240,8 +242,80 @@ mod tests {
             "Host key verification failed.\nPermission denied\n",
             "prefix Host key verification failed.\n",
         ] {
-            assert!(!host_key_failure(msg.as_bytes()));
+            assert!(!check(msg.as_bytes()));
         }
+    }
+
+    #[test]
+    fn changed_key_must_name_the_port_22_target() {
+        for (expected, reported, matches) in [
+            ("ONE", "one", true),
+            ("192.0.2.1", "192.0.2.1", true),
+            ("2001:db8::a", "2001:DB8::A", true),
+            ("one", "two", false),
+            ("one", "one.example", false),
+            ("one", "192.0.2.1", false),
+            ("one", "[one]:2222", false),
+            ("192.0.2.1", "[192.0.2.1]:22", false),
+            ("2001:db8::a", "[2001:db8::a]:2222", false),
+        ] {
+            let diagnostic = format!(
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 Host key for {reported} has changed and you have requested strict checking.\n\
+                 Host key verification failed.\n"
+            );
+            assert_eq!(
+                host_key_failure(diagnostic.as_bytes(), expected),
+                matches,
+                "{reported} for {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_address_gets_the_whole_connect_budget() {
+        let addr = "192.0.2.1:22".parse().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let result = connect(vec![addr], end, |a, timeout| {
+            assert_eq!(*a, addr);
+            assert!((Duration::from_secs(4)..=Duration::from_secs(5)).contains(&timeout));
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(matches!(result, Some(Tcp::Failed(ConnectionTimeout))));
+    }
+
+    #[test]
+    fn late_first_dial_leaves_no_evidence() {
+        let a = "[2001:db8::1]:22".parse().unwrap();
+        let b = "192.0.2.1:22".parse().unwrap();
+        let end = Instant::now() + Duration::from_millis(1500);
+        let mut calls = vec![];
+        let result = connect(vec![a, b], end, |addr, _| {
+            calls.push(*addr);
+            thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .saturating_sub(Duration::from_millis(400)),
+            );
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert_eq!(calls, [a]);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn too_many_distinct_addresses_skip_even_the_first_dial() {
+        let addresses = (1..=11)
+            .map(|i| SocketAddr::from(([192, 0, 2, i], 22)))
+            .collect();
+        let end = Instant::now() + Duration::from_secs(5);
+        assert!(connect(addresses, end, |_, _| panic!("dial with a short share")).is_none());
+    }
+
+    #[test]
+    fn nearly_spent_budget_cannot_justify_a_dial() {
+        let addr = "192.0.2.1:22".parse().unwrap();
+        let end = Instant::now() + Duration::from_millis(499);
+        assert!(connect(vec![addr], end, |_, _| panic!("dial with a short budget")).is_none());
     }
 
     #[test]

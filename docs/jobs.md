@@ -343,8 +343,10 @@ disk quota. The fence journal persists.
   may still be running** and writing outputs. A fresh SSH check must
   establish one of the following.
   - The orchestrator cannot resolve the name or its TCP connection
-    is refused, unreachable or times out.
-  - TCP connects and OpenSSH reports a changed host key. A missing
+    is refused, unreachable or times out on every address. If any address
+    would have less than 500 ms to connect, the check stops without evidence.
+  - TCP connects and OpenSSH reports a changed host key for that exact
+    destination host. A missing
     known-host entry does not qualify. Investigate key changes independently.
   - SSH authenticates and the probe receives no answer by its deadline.
 
