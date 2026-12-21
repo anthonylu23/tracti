@@ -82,6 +82,11 @@ impl Cursor {
                     limit: MAX_CHUNK_BYTES,
                 },
             )?;
+            ensure!(
+                chunk.bytes.len() <= MAX_CHUNK_BYTES as usize
+                    && self.offset.checked_add(chunk.bytes.len() as u64) == Some(chunk.next_offset),
+                "invalid log chunk"
+            );
             if !chunk.bytes.is_empty() || !self.emitted {
                 if json {
                     writeln!(writer, "{}", serde_json::to_string(&chunk)?)?;

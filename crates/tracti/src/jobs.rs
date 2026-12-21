@@ -234,7 +234,12 @@ pub fn scheduler(routes: tracti_server::JobRoutes) -> Result<Option<Companion>> 
     })
 }
 
-pub fn run(action: &Action, json: bool, config_arg: Option<&std::path::Path>) -> Result<i32> {
+pub fn run(
+    action: &Action,
+    json: bool,
+    config_arg: Option<&std::path::Path>,
+    remote: Option<&str>,
+) -> Result<i32> {
     if let Action::Agent {
         forced: true,
         state,
@@ -265,7 +270,20 @@ pub fn run(action: &Action, json: bool, config_arg: Option<&std::path::Path>) ->
     }
     if !matches!(action, Action::Agent { .. } | Action::Worker { .. }) {
         let local = LocalJobs::load(root, &config)?;
-        return client(&local, &local.open()?, action, json);
+        if !matches!(action, Action::Run { .. })
+            && let Some(url) = remote.or(local.remote())
+        {
+            let api =
+                tracti_client::JobsClient::new(url, &config.with_file_name(credentials::TOKEN))?;
+            if !json {
+                eprintln!("tracti jobs: orchestrator {}", api.base_url());
+            }
+            return client(&local, &api, action, json, Some(&api));
+        }
+        if !json {
+            eprintln!("tracti jobs: local orchestrator");
+        }
+        return client(&local, &local.open()?, action, json, None);
     }
     let worker = DockerWorker::new(root, config);
     match action {
@@ -579,12 +597,18 @@ fn confirm(a: AttemptId, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> Result<i32> {
+fn client(
+    local: &LocalJobs,
+    api: &dyn JobsApi,
+    action: &Action,
+    json: bool,
+    remote: Option<&tracti_client::JobsClient>,
+) -> Result<i32> {
     let job = |j: Job| print(json, &j, |j| jobs(std::slice::from_ref(j)));
     let node = |n: JobNode| print(json, &n, |n| nodes(std::slice::from_ref(n)));
     match action {
         Action::Plan(input) => {
-            let plan = api.plan(&input.prepare(api, false, None)?)?;
+            let plan = api.plan(&input.prepare(api, false, None, remote)?)?;
             print(json, &plan, |p| {
                 summary(&p.resolved);
                 for n in &p.candidates {
@@ -598,7 +622,7 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
                 }
             })?;
         }
-        Action::Submit(input) => job(api.submit(&input.prepare(api, true, None)?)?)?,
+        Action::Submit(input) => job(api.submit(&input.prepare(api, true, None, remote)?)?)?,
         Action::Run { input, .. } => {
             let name = api
                 .nodes()?
@@ -606,7 +630,7 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
                 .find(|n| n.ssh == "local")
                 .context("enroll this machine with tracti jobs nodes add")?
                 .name;
-            let request = input.prepare(api, true, Some(&name))?;
+            let request = input.prepare(api, true, Some(&name), None)?;
             let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
             let host = local.foreground()?;

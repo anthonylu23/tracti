@@ -70,7 +70,7 @@ impl Range {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Submit, follow and manage local CPU jobs.
+    /// Submit, follow and manage CPU jobs locally or on a remote orchestrator.
     #[cfg(target_os = "linux")]
     Jobs {
         #[command(subcommand)]
@@ -521,10 +521,12 @@ pub fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         #[cfg(target_os = "linux")]
         Command::Jobs { action } => {
-            if cli.remote.is_some() {
-                bail!("job commands over HTTP arrive with phase 3");
-            }
-            let status = crate::jobs::run(action, cli.json, cli.config.as_deref())?;
+            let status = crate::jobs::run(
+                action,
+                cli.json,
+                cli.config.as_deref(),
+                cli.remote.as_deref(),
+            )?;
             if status != 0 {
                 std::process::exit(status);
             }

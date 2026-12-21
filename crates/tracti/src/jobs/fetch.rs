@@ -75,7 +75,10 @@ fn transfer(
             },
         )?;
         ensure!(
-            chunk.next_offset <= item.size && (chunk.eof || !chunk.bytes.is_empty()),
+            chunk.bytes.len() <= MAX_CHUNK_BYTES as usize
+                && offset.checked_add(chunk.bytes.len() as u64) == Some(chunk.next_offset)
+                && chunk.next_offset <= item.size
+                && (chunk.eof || !chunk.bytes.is_empty()),
             "output size changed"
         );
         hash.update(&chunk.bytes);
@@ -109,6 +112,10 @@ pub(super) fn download(
         .context("no attempt with outputs")?
         .id;
     let manifest = api.output_manifest(attempt)?;
+    ensure!(
+        manifest.attempt == attempt && manifest.files.len() <= 4096,
+        "invalid manifest"
+    );
     ensure!(!manifest.truncated, "worker output manifest is truncated");
     let total = manifest
         .files

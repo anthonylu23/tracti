@@ -286,7 +286,7 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
     );
     assert!(
         String::from_utf8_lossy(&f.call(&["list", "--remote", "http://localhost"], 1).stderr)
-            .contains("phase 3")
+            .contains("private jobs token")
     );
     f.write("code/data", "dirty\n");
     let flags = &[

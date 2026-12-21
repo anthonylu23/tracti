@@ -497,3 +497,7 @@ mod tests {
 mod token;
 #[cfg(unix)]
 pub use token::JobToken;
+#[cfg(unix)]
+mod jobs;
+#[cfg(unix)]
+pub use jobs::JobsClient;

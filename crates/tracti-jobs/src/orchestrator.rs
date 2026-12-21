@@ -1092,8 +1092,8 @@ impl JobsApi for Orchestrator {
             let req = self.prepare(id, command)?;
             Self::response(req.request_id, worker.call(req))
         };
-        let worker_id = match send(None, AgentCommand::Hello) {
-            Ok(AgentReply::Hello(caps)) => caps.worker_id,
+        let caps = match send(None, AgentCommand::Hello) {
+            Ok(AgentReply::Hello(caps)) => caps,
             Err(PendingReason::ControllerMismatch) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
             }
@@ -1102,6 +1102,7 @@ impl JobsApi for Orchestrator {
             }
             _ => return Err(ApiError::unavailable("worker hello protocol error")),
         };
+        let worker_id = caps.worker_id;
         match send(Some(&worker_id), AgentCommand::Enroll) {
             Ok(AgentReply::Enrolled) => {}
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
@@ -1126,7 +1127,14 @@ impl JobsApi for Orchestrator {
                 );
             }
             let node = JobNode {
-                probe: None,
+                probe: self.local.as_ref().map(|_| NodeProbe {
+                    reachable: true,
+                    protocol: Some(JOBS_AGENT_PROTOCOL),
+                    enabled: Some(caps.enabled),
+                    enrolled: Some(true),
+                    docker: Some(caps.docker),
+                    nvidia_runtime_registered: caps.nvidia_registered,
+                }),
                 name: name.into(),
                 worker_id,
                 ssh: input.ssh.clone(),

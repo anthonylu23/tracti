@@ -45,8 +45,13 @@ impl Input {
         api: &dyn JobsApi,
         upload: bool,
         local: Option<&str>,
+        remote: Option<&tracti_client::JobsClient>,
     ) -> Result<SubmitJob> {
-        let mut spec = decode_yaml(&job_file(&self.file)?)?;
+        let yaml = job_file(&self.file)?;
+        if let Some(client) = remote {
+            client.check_payload(yaml.as_bytes())?;
+        }
+        let mut spec = decode_yaml(&yaml)?;
         if let Some(name) = &self.name {
             spec.name = name.clone();
         }
@@ -116,6 +121,9 @@ impl Input {
             && let Some(snapshot) = snapshot
             && api.preflight(&request)?.is_none()
         {
+            if let Some(client) = remote {
+                client.check_payload(&snapshot.archive)?;
+            }
             let mut offset = 0;
             for bytes in snapshot.archive.chunks(MAX_CHUNK_BYTES as usize) {
                 let next = offset + bytes.len() as u64;
