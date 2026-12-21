@@ -748,9 +748,19 @@ URL` flag first, then from Settings › Jobs, then from `[client]
 orchestrator`. If all three are empty, the Jobs view stays unconfigured.
 
 Even on the orchestrator, the desktop needs a registered TLS endpoint.
-For example, configure `https://127.0.0.1:7879` and paste the whole line
-in Settings › Jobs › Credential. You can also register it locally with
+For example, configure `https://127.0.0.1:7879` and paste the whole
+registration line in Settings › Jobs › Credential. On the orchestrator
+itself you can also register it with
 `tracti jobs token | tracti jobs remote add https://127.0.0.1:7879`.
+On any other machine, run only `remote add` there, with the line from the
+orchestrator on its standard input. Until a line is saved, the Jobs view
+shows both commands. Opening Settings only checks the saved file. It does
+not contact the orchestrator, Tailscale or DNS.
+
+For each node, the Jobs view shows the age of the stored inventory (or
+"clock skew" if its time is in the future), any diagnostic and the
+Tailscale SSH notice, as `tracti jobs nodes` does. If a worker withholds
+a log, the view shows that reason in place of the missing text.
 
 An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
 under `[client]` lets the client use ordinary DNS and skips the client's
