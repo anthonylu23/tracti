@@ -58,7 +58,7 @@ struct Local {
     // accepted attempt. Stop also fences launches that have not arrived yet.
     accepted: BTreeMap<AttemptId, String>,
     starts: usize,
-    resolved: BTreeSet<AttemptId>,
+    unresolved: BTreeMap<AttemptId, Reservation>,
     fenced: BTreeSet<AttemptId>,
     logs: BTreeMap<AttemptId, Vec<u8>>,
     outputs: BTreeMap<JobId, BTreeMap<OutputPath, Vec<u8>>>,
@@ -98,7 +98,7 @@ impl FakeWorker {
                 containers: BTreeMap::new(),
                 accepted: BTreeMap::new(),
                 starts: 0,
-                resolved: BTreeSet::new(),
+                unresolved: BTreeMap::new(),
                 fenced: BTreeSet::new(),
                 logs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
@@ -151,7 +151,7 @@ impl FakeWorker {
 
     pub fn finish(&self, id: AttemptId, code: i32) {
         let mut state = self.state.lock().unwrap();
-        state.resolved.insert(id);
+        state.unresolved.remove(&id);
         state
             .containers
             .get_mut(&id)
@@ -281,7 +281,7 @@ impl Local {
                         oom: false,
                         finished_at: now,
                     });
-                    self.resolved.insert(container.attempt);
+                    self.unresolved.remove(&container.attempt);
                     self.containers.insert(container.attempt, container.clone());
                 }
                 reply
@@ -397,8 +397,13 @@ impl Local {
                 }
                 self.containers.remove(&attempt);
                 self.logs.remove(&attempt);
-                self.resolved.insert(attempt);
-                if !self.containers.keys().any(|id| id.job == attempt.job) {
+                self.unresolved.remove(&attempt);
+                if !self
+                    .containers
+                    .keys()
+                    .chain(self.unresolved.keys())
+                    .any(|id| id.job == attempt.job)
+                {
                     self.outputs.remove(&attempt.job);
                 }
                 AgentReply::Collected
@@ -438,7 +443,7 @@ impl Local {
             }
             _ => return Ok(AgentReply::Refused(PendingReason::InventoryConflict)),
         };
-        self.resolved.insert(attempt);
+        self.unresolved.remove(&attempt);
         self.fenced.insert(attempt);
         if std::mem::take(&mut self.lose_stop) {
             return Err(TransportError::Lost);
@@ -474,7 +479,8 @@ impl Local {
             return AgentReply::Refused(PendingReason::InventoryConflict);
         }
         if self.accepted.iter().any(|(id, digest)| {
-            id.job == attempt.job && (digest != &resolved.digest || !self.resolved.contains(id))
+            id.job == attempt.job
+                && (digest != &resolved.digest || self.unresolved.contains_key(id))
         }) {
             return AgentReply::Refused(PendingReason::InventoryConflict);
         }
@@ -496,12 +502,11 @@ impl Local {
             return AgentReply::Refused(PendingReason::ArtifactMissing);
         }
         let held = self
-            .containers
-            .values()
-            .filter(|c| c.exit.is_none())
-            .map(|c| Held {
-                reservation: &c.reservation,
-                resident: c.resident,
+            .unresolved
+            .iter()
+            .map(|(id, reservation)| Held {
+                reservation,
+                resident: self.containers.get(id).and_then(|c| c.resident),
             })
             .collect::<Vec<_>>();
         if let Err(reason) = validate_reservation(spec, &reservation, &self.caps, &evidence, &held)
@@ -519,6 +524,8 @@ impl Local {
             exit: None,
         };
         self.accepted.insert(attempt, container.digest.clone());
+        self.unresolved
+            .insert(attempt, container.reservation.clone());
         if started_at.is_some() {
             self.starts += 1;
         }

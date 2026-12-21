@@ -560,3 +560,73 @@ fn missing_unconfirmed_create_still_excludes_another_writer() {
     );
     assert_eq!(w.starts(), 0);
 }
+
+#[test]
+fn vanished_writer_keeps_capacity() {
+    vanished_writer(true);
+}
+
+#[test]
+fn vanished_writer_retains_earlier_outputs() {
+    vanished_writer(false);
+}
+
+fn vanished_writer(check_capacity: bool) {
+    let w = worker();
+    let call = |c| exchange(&w, c);
+    assert_eq!(call(AgentCommand::Enroll), AgentReply::Enrolled);
+    let id = |job, number| AttemptId {
+        job: JobId(job),
+        number,
+    };
+    let mut req = request("retention");
+    req.spec.resources.cpus = 4;
+    let resolved = resolve(&req).unwrap();
+    let launch = |attempt| {
+        call(AgentCommand::Launch(Box::new(Launch {
+            attempt,
+            resolved: resolved.clone(),
+            reservation: Reservation {
+                cpus: 4,
+                memory: 4 << 30,
+                devices: vec![],
+            },
+        })))
+    };
+    let (a, b, c) = (id(1, 1), id(1, 2), id(1, 3));
+    assert!(matches!(launch(a), AgentReply::Launched { .. }));
+    w.set_output(a, "saved", b"abc".to_vec());
+    w.finish(a, 0);
+    assert!(matches!(launch(b), AgentReply::Launched { .. }));
+    w.vanish(b);
+    assert_eq!(
+        call(AgentCommand::Collect {
+            attempt: a,
+            digest: resolved.digest.clone()
+        }),
+        AgentReply::Collected
+    );
+    if check_capacity {
+        assert_eq!(
+            launch(id(2, 1)),
+            AgentReply::Refused(PendingReason::CpuPool)
+        );
+    }
+    assert!(matches!(
+        call(AgentCommand::Fence {
+            attempt: b,
+            digest: resolved.digest.clone(),
+            grace_period: 0
+        }),
+        AgentReply::Fenced { .. }
+    ));
+
+    assert!(matches!(launch(c), AgentReply::Launched { .. }));
+    let read = AgentCommand::ReadOutput {
+        attempt: c,
+        path: OutputPath::try_from("saved".to_owned()).unwrap(),
+        offset: 0,
+        limit: 3,
+    };
+    assert!(matches!(call(read),AgentReply::OutputChunk(chunk) if chunk.bytes == b"abc"));
+}
