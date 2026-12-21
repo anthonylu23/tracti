@@ -1,6 +1,12 @@
-//! A synthetic orchestrator for headless scenes and tests: three nodes,
+//! A synthetic orchestrator for headless scenes and tests: four nodes
+//! (with and without reported capacity, one waiting for a fence),
 //! running, queued and finished jobs, and a log with hostile bytes. Every
 //! name and line here is made up; nothing comes from a real job.
+//!
+//! By default it answers as a current orchestrator: listings carry
+//! summaries and honour the query, nodes report capacity and reservations,
+//! and log chunks their length. [`SampleJobs::legacy`] makes it answer as
+//! an older one that sends none of these.
 //!
 //! Clones share one state, so a test keeps a handle while the worker owns
 //! another, and can make the orchestrator fail, add jobs or write logs.
@@ -19,7 +25,10 @@ struct State {
     logs: BTreeMap<(JobId, u32), Vec<u8>>,
     fail: Option<ApiError>,
     corrupt_logs: bool,
+    legacy: bool,
     gets: usize,
+    lists: usize,
+    log_bytes: usize,
     cancels: Vec<JobId>,
 }
 
@@ -57,7 +66,11 @@ fn spec(name: &str, project: &str, cpus: u32, gib: u64, priority: Priority) -> J
 
 fn node(name: &str, ago_secs: i64, now: DateTime<Utc>) -> JobNode {
     JobNode {
-        capacity: None,
+        capacity: Some(NodeCapacity {
+            cpus: 16,
+            memory: 64 << 30,
+            gpus: Vec::new(),
+        }),
         reserved: None,
         fence_pending: false,
         generation: 1,
@@ -216,10 +229,36 @@ impl SampleJobs {
     /// The sample queue as of `now`.
     pub fn new(now: DateTime<Utc>) -> SampleJobs {
         let m = |s: i64| now - Duration::minutes(s);
+        let mut desk = node("desk", 2, now);
+        desk.capacity = Some(NodeCapacity {
+            cpus: 16,
+            memory: 64 << 30,
+            gpus: vec![NodeGpu {
+                in_pool: true,
+                uuid: "GPU-sample-0".into(),
+                name: Some("Sample GPU".into()),
+            }],
+        });
         let mut build = node("build", 7, now);
         build.draining = true;
+        build.capacity = Some(NodeCapacity {
+            cpus: 8,
+            memory: 32 << 30,
+            gpus: Vec::new(),
+        });
+        // An older worker: no inventory, so no capacity to compare with.
         let mut gpu = node("gpu-box", 3 * 3600, now);
         gpu.blocked = Some(PendingReason::Unreachable);
+        gpu.capacity = None;
+        // A forced loss whose fence the worker has not confirmed yet.
+        let mut spare = node("spare", 40, now);
+        spare.fence_pending = true;
+        spare.blocked = Some(PendingReason::InventoryConflict);
+        spare.capacity = Some(NodeCapacity {
+            cpus: 4,
+            memory: 16 << 30,
+            gpus: Vec::new(),
+        });
         let jobs = vec![
             make(Make {
                 id: 1,
@@ -358,7 +397,7 @@ impl SampleJobs {
         logs.insert((JobId(2), 1), b"epoch 1/10\nepoch 2/10\nKilled\n".to_vec());
         SampleJobs {
             state: Arc::new(Mutex::new(State {
-                nodes: vec![node("desk", 2, now), build, gpu],
+                nodes: vec![desk, build, gpu, spare],
                 jobs,
                 logs,
                 ..Default::default()
@@ -369,6 +408,15 @@ impl SampleJobs {
     /// No nodes and no jobs.
     pub fn empty() -> SampleJobs {
         SampleJobs::default()
+    }
+
+    /// Answer as an orchestrator from before summaries, filtered listings,
+    /// node capacity and log lengths: listings are whole and bare (the
+    /// client filters them, as `JobsClient` does), nodes report neither
+    /// capacity nor reservations, log chunks no length.
+    pub fn legacy(self) -> SampleJobs {
+        self.lock().legacy = true;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -442,6 +490,36 @@ impl SampleJobs {
         self.lock().gets
     }
 
+    /// How many listings (filtered or not) were answered.
+    pub fn lists(&self) -> usize {
+        self.lock().lists
+    }
+
+    /// Log bytes sent so far.
+    pub fn log_bytes(&self) -> usize {
+        self.lock().log_bytes
+    }
+
+    /// Put `lines` lines of earlier output before `job`'s log, so it is
+    /// longer than a client keeps and opens at its tail.
+    pub fn lengthen_log(&self, job: JobId, lines: usize) {
+        let mut st = self.lock();
+        let log = st.logs.entry((job, 1)).or_default();
+        let mut longer = Vec::new();
+        for i in 0..lines {
+            longer.extend_from_slice(
+                format!("step {i:>6}  warmup  loss {:.4}\n", 4.0 / (i as f64 + 2.0)).as_bytes(),
+            );
+        }
+        longer.append(log);
+        *log = longer;
+    }
+
+    /// Replace the log of `job`'s first attempt.
+    pub fn set_log(&self, job: JobId, bytes: Vec<u8>) {
+        self.lock().logs.insert((job, 1), bytes);
+    }
+
     /// The jobs a cancellation was asked for, in order.
     pub fn cancels(&self) -> Vec<JobId> {
         self.lock().cancels.clone()
@@ -453,6 +531,24 @@ impl SampleJobs {
             Some(e) => Err(e.clone()),
             None => Ok(st),
         }
+    }
+}
+
+/// What a current orchestrator's listing says of a job.
+fn summary(d: &JobDetail) -> JobSummary {
+    let finished_at = d.job.state.finished().then(|| {
+        d.attempts
+            .last()
+            .and_then(|a| a.exit.as_ref().map(|e| e.finished_at))
+            .or_else(|| d.events.last().map(|e| e.at))
+            .unwrap_or(d.job.submitted_at)
+    });
+    JobSummary {
+        last_attempt: d.attempts.last().cloned(),
+        finished_at,
+        cancel_requested: d.job.state == JobState::CancelRequested,
+        removal_requested: d.removal_requested,
+        resolution_requested: d.resolution_requested,
     }
 }
 
@@ -485,7 +581,25 @@ impl JobsApi for SampleJobs {
         unsupported()
     }
     fn list(&self) -> ApiResult<Vec<Job>> {
-        Ok(self.check()?.jobs.iter().map(|d| d.job.clone()).collect())
+        let mut st = self.check()?;
+        st.lists += 1;
+        let legacy = st.legacy;
+        Ok(st
+            .jobs
+            .iter()
+            .map(|d| {
+                let mut job = d.job.clone();
+                if !legacy {
+                    job.summary = Some(Box::new(summary(d)));
+                }
+                job
+            })
+            .collect())
+    }
+    /// A current orchestrator filters; an older one ignores the query and
+    /// the client applies it, so both end the same way here.
+    fn list_filtered(&self, filter: &JobListQuery) -> ApiResult<Vec<Job>> {
+        Ok(filter.filter(self.list()?))
     }
     fn get(&self, id: JobId) -> ApiResult<JobDetail> {
         let mut st = self.check()?;
@@ -531,26 +645,60 @@ impl JobsApi for SampleJobs {
         unsupported()
     }
     fn logs(&self, id: JobId, query: &LogQuery) -> ApiResult<LogChunk> {
-        let st = self.check()?;
+        let mut st = self.check()?;
         let log = st
             .logs
             .get(&(id, query.attempt))
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
         let start = (query.offset as usize).min(log.len());
         let end = (start + query.limit as usize).min(log.len());
+        let total = (!st.legacy).then_some(log.len() as u64);
+        let bytes = log[start..end].to_vec();
+        let len = log.len();
+        st.log_bytes += bytes.len();
         Ok(LogChunk {
-            total: Some(log.len() as u64),
-            bytes: log[start..end].to_vec(),
+            total,
+            bytes,
             next_offset: if st.corrupt_logs {
                 end as u64 + 7
             } else {
                 end as u64
             },
-            eof: end == log.len(),
+            eof: end == len,
         })
     }
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
-        Ok(self.check()?.nodes.clone())
+        let st = self.check()?;
+        let mut nodes = st.nodes.clone();
+        for n in &mut nodes {
+            if st.legacy {
+                n.capacity = None;
+                n.reserved = None;
+                continue;
+            }
+            if n.capacity.is_none() {
+                continue;
+            }
+            // What the active attempts on this node hold.
+            let mut r = Reservation {
+                cpus: 0,
+                memory: 0,
+                devices: Vec::new(),
+            };
+            for a in st
+                .jobs
+                .iter()
+                .filter(|d| !d.job.state.finished() && d.job.state != JobState::Queued)
+                .filter_map(|d| d.attempts.last())
+                .filter(|a| a.node == n.name)
+            {
+                r.cpus += a.reservation.cpus;
+                r.memory += a.reservation.memory;
+                r.devices.extend(a.reservation.devices.iter().cloned());
+            }
+            n.reserved = Some(r);
+        }
+        Ok(nodes)
     }
     fn add_node(&self, _: &JobNodeInput) -> ApiResult<JobNode> {
         unsupported()
