@@ -29,6 +29,7 @@ const CALLS: &[(&str, &str)] = &[
     ("GET", "/1/attempts/1/output?path=file&offset=0&limit=1"),
     ("PUT", "/artifact"),
     ("GET", "/nodes"),
+    ("POST", "/probe-nodes"),
     ("PUT", "/nodes/box"),
     ("DELETE", "/nodes/box"),
     ("POST", "/nodes/box/drain"),
@@ -39,74 +40,81 @@ const CALLS: &[(&str, &str)] = &[
 struct Stub {
     pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
-fn received<T>() -> ApiResult<T> {
-    Err(ApiError::not_found("dispatched"))
+fn received<T>(name: &str) -> ApiResult<T> {
+    Err(ApiError::not_found(format!("dispatched {name}")))
 }
 fn check(r: &SubmitJob) {
     assert_eq!(r.context.submitter, "owner");
     assert_eq!(r.context.machine, "client");
+    assert_eq!(r.context.transport, Some(SubmissionTransport::Tailnet));
 }
 impl JobsApi for Stub {
     fn preflight(&self, r: &SubmitJob) -> ApiResult<Option<Job>> {
         check(r);
-        received()
+        received("preflight")
     }
     fn submit(&self, r: &SubmitJob) -> ApiResult<Job> {
         check(r);
-        received()
+        received("submit")
     }
     fn plan(&self, r: &SubmitJob) -> ApiResult<JobPlan> {
         check(r);
-        received()
+        received("plan")
+    }
+    fn put_screened(&self, chunk: &ArtifactChunk, _: &dyn Fn(&[u8]) -> bool) -> ApiResult<()> {
+        self.put_artifact(chunk)
+    }
+    fn probe_nodes(&self) -> ApiResult<Vec<JobNode>> {
+        received("probe_nodes")
     }
     fn put_artifact(&self, _: &ArtifactChunk) -> ApiResult<()> {
-        received()
+        received("put_artifact")
     }
     fn output_manifest(&self, _: AttemptId) -> ApiResult<OutputManifest> {
-        received()
+        received("output_manifest")
     }
     fn read_output(&self, _: AttemptId, _: &OutputQuery) -> ApiResult<OutputChunk> {
-        received()
+        received("read_output")
     }
     fn remove(&self, _: JobId) -> ApiResult<()> {
-        received()
+        received("remove")
     }
     fn list(&self) -> ApiResult<Vec<Job>> {
         if let Some((tx, rx)) = self.pause.lock().unwrap().take() {
             tx.send(()).unwrap();
             rx.recv().unwrap();
         }
-        received()
+        received("list")
     }
     fn get(&self, _: JobId) -> ApiResult<JobDetail> {
-        received()
+        received("get")
     }
     fn cancel(&self, _: JobId) -> ApiResult<Job> {
-        received()
+        received("cancel")
     }
     fn resolve_lost(&self, _: AttemptId) -> ApiResult<Job> {
-        received()
+        received("resolve_lost")
     }
     fn force_resolve_lost(&self, _: AttemptId) -> ApiResult<Job> {
-        received()
+        received("force_resolve_lost")
     }
     fn logs(&self, _: JobId, _: &LogQuery) -> ApiResult<LogChunk> {
-        received()
+        received("logs")
     }
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
-        received()
+        received("nodes")
     }
     fn add_node(&self, _: &JobNodeInput) -> ApiResult<JobNode> {
-        received()
+        received("add_node")
     }
     fn remove_node(&self, _: &str) -> ApiResult<()> {
-        received()
+        received("remove_node")
     }
     fn drain(&self, _: &str) -> ApiResult<JobNode> {
-        received()
+        received("drain")
     }
     fn resume(&self, _: &str) -> ApiResult<JobNode> {
-        received()
+        received("resume")
     }
 }
 
@@ -240,7 +248,29 @@ fn every_route_is_absent_until_enabled_then_owner_and_token_only() {
     let denied = f.raw("GET", "jobs", OWNER, "", "");
     assert_eq!(denied.0, 403);
     assert_eq!(f.raw("GET", "status", "100.64.0.3", "", "").0, 200);
-    for &(m, suffix) in CALLS {
+    let names = [
+        "list",
+        "submit",
+        "preflight",
+        "plan",
+        "get",
+        "remove",
+        "cancel",
+        "logs",
+        "resolve_lost",
+        "force_resolve_lost",
+        "output_manifest",
+        "read_output",
+        "put_artifact",
+        "nodes",
+        "probe_nodes",
+        "add_node",
+        "remove_node",
+        "drain",
+        "resume",
+    ];
+    assert_eq!(CALLS.len(), names.len());
+    for (&(m, suffix), name) in CALLS.iter().zip(names) {
         f.jobs.0.callers.lock().unwrap().clear();
         let path = format!("jobs{suffix}");
         let data=match (m,suffix){
@@ -273,7 +303,11 @@ fn every_route_is_absent_until_enabled_then_owner_and_token_only() {
         );
         let before = f.calls.load(Ordering::SeqCst);
         let reply = f.raw(m, &path, OWNER, &cred, &data);
-        assert!(reply.1.contains("dispatched"), "{m} {path} {reply:?}");
+        assert_eq!(
+            serde_json::from_str::<ApiError>(&reply.1).unwrap().message,
+            format!("dispatched {name}"),
+            "{m} {path}"
+        );
         if m != "GET" {
             assert!(f.calls.load(Ordering::SeqCst) > before);
         }
@@ -293,7 +327,11 @@ fn limits_rotation_and_slow_calls_leave_usage_available() {
     for _ in 0..16 {
         assert_eq!(f.raw("GET", "jobs", OWNER, "", "").0, 403);
     }
-    assert_eq!(f.raw("GET", "jobs", OWNER, &cred, "").0, 403);
+    assert!(
+        f.raw("GET", "jobs", OWNER, &cred, "")
+            .1
+            .contains("dispatched list")
+    );
     let local = "127.0.0.1";
     assert_eq!(
         f.raw(
@@ -329,4 +367,50 @@ fn limits_rotation_and_slow_calls_leave_usage_available() {
         resume.send(()).unwrap();
         assert!(slow.join().unwrap().1.contains("dispatched"));
     });
+}
+
+#[test]
+fn admission_precedes_method_fallback_and_slow_bodies_need_authentication() {
+    let f = Fixture::new();
+    f.enable();
+    let local = "127.0.0.1";
+    let denied = f.raw("GET", "jobs", local, "", "");
+    for (m, p) in [
+        ("OPTIONS", "jobs"),
+        ("PATCH", "jobs/7"),
+        ("POST", "jobs/7/logs"),
+        ("HEAD", "jobs/nodes"),
+        ("GET", "jobs/%31"),
+        ("GET", "jobs/nodes/%6dain"),
+    ] {
+        assert_eq!(f.raw(m, p, local, "", "").0, denied.0);
+    }
+    for p in ["jobs/", "jobs//nodes", "%6aobs", "jobs/%2F/unknown"] {
+        assert_eq!(f.raw("GET", p, local, "", "").0, 404);
+    }
+    assert_eq!(f.raw("OPTIONS", "jobs", local, &auth(), "").0, 403);
+    assert_eq!(f.raw("HEAD", "jobs/nodes", local, &auth(), "").0, 404);
+    let bad_path = format!(
+        "jobs/1/attempts/1/output?path=%61{}&offset=0&limit=1",
+        "a".repeat(63)
+    );
+    assert_eq!(f.raw("GET", &bad_path, local, &auth(), "").0, 400);
+    let mut slow = TcpStream::connect(f.addr).unwrap();
+    write!(slow,"POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nX-Test-Ip: {local}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").unwrap();
+    let mut result = String::new();
+    slow.read_to_string(&mut result).unwrap();
+    assert!(result.starts_with("HTTP/1.1 403"));
+    assert_eq!(f.jobs.0.permits.available_permits(), 32);
+    let mut occupied = Vec::new();
+    for _ in 0..32 {
+        let mut socket = TcpStream::connect(f.addr).unwrap();
+        write!(socket,"POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nX-Test-Ip: {local}\r\n{}Content-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n",auth()).unwrap();
+        let mut ready = [0u8; 25];
+        socket.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+        occupied.push(socket);
+    }
+    assert_eq!(f.raw("GET", "jobs", local, "", "").0, 403);
+    assert_eq!(f.raw("GET", "jobs", local, &auth(), "").0, 503);
+    assert_eq!(f.raw("GET", "status", local, "", "").0, 200);
 }

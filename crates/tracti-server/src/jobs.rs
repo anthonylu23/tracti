@@ -10,7 +10,7 @@ use axum::{
     extract::{ConnectInfo, MatchedPath, Path, Request, State},
     http::{Method, header},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::any,
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -84,21 +84,22 @@ impl JobRoutes {
     pub(crate) fn router(self, usage: Router, hosts: Arc<Vec<String>>) -> Router {
         use routes::*;
         let jobs = Router::new()
-            .route(JOBS, get(handle).post(handle))
-            .route(PLAN, post(handle))
-            .route(PREFLIGHT, post(handle))
-            .route(ARTIFACT, put(handle))
-            .route(JOB, get(handle).delete(handle))
-            .route(CANCEL, post(handle))
-            .route(RESOLVE_LOST, post(handle))
-            .route(FORCE_RESOLVE_LOST, post(handle))
-            .route(LOGS, get(handle))
-            .route(MANIFEST, get(handle))
-            .route(OUTPUT, get(handle))
-            .route(NODES, get(handle))
-            .route(NODE, put(handle).delete(handle))
-            .route(DRAIN, post(handle))
-            .route(RESUME, post(handle))
+            .route(JOBS, any(handle))
+            .route(PLAN, any(handle))
+            .route(PREFLIGHT, any(handle))
+            .route(ARTIFACT, any(handle))
+            .route(JOB, any(handle))
+            .route(CANCEL, any(handle))
+            .route(RESOLVE_LOST, any(handle))
+            .route(FORCE_RESOLVE_LOST, any(handle))
+            .route(LOGS, any(handle))
+            .route(MANIFEST, any(handle))
+            .route(OUTPUT, any(handle))
+            .route(PROBE, any(handle))
+            .route(NODES, any(handle))
+            .route(NODE, any(handle))
+            .route(DRAIN, any(handle))
+            .route(RESUME, any(handle))
             .with_state((self.clone(), hosts))
             .fallback_service(usage.clone());
         // Do not even match the verbs while disabled. Unknown paths go
@@ -116,63 +117,83 @@ impl JobRoutes {
 
 const WINDOW: Duration = Duration::from_secs(60);
 impl Inner {
-    fn check(&self, ip: IpAddr, write: bool, provided: Option<[u8; 64]>) -> Option<Caller> {
+    // Rate-limit the failed response path only. A shared address is
+    // never evidence against a request with the correct credential.
+    fn throttled(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        let (window, cached) = {
-            let mut callers = self.callers.lock().ok()?;
-            if callers.len() >= 4096 && !callers.contains_key(&ip) {
-                callers.retain(|_, v| now.duration_since(v.start) < WINDOW);
-                if callers.len() >= 4096 {
-                    return None;
-                }
+        let mut callers = self.callers.lock().unwrap();
+        if callers.len() >= 4096 && !callers.contains_key(&ip) {
+            callers.retain(|_, v| now.duration_since(v.start) < WINDOW);
+            if callers.len() >= 4096 {
+                return true;
             }
-            let entry = callers.entry(ip).or_insert(Attempts {
+        }
+        let e = callers.entry(ip).or_insert(Attempts {
+            start: now,
+            failed: 0,
+            owner: None,
+        });
+        if now.duration_since(e.start) >= WINDOW {
+            e.failed = 0;
+            e.start = now;
+        }
+        e.failed = e.failed.saturating_add(1);
+        e.failed > 16
+    }
+    fn check(&self, ip: IpAddr, write: bool) -> Option<Caller> {
+        if ip.is_loopback() {
+            return Some(Caller {
+                machine: self.local.clone(),
+                login: Some("loopback".into()),
+            });
+        }
+        let now = Instant::now();
+        if !write
+            && let Some((at, caller)) = self
+                .callers
+                .lock()
+                .ok()?
+                .get(&ip)
+                .and_then(|e| e.owner.clone())
+            && now.duration_since(at) < Duration::from_secs(10)
+        {
+            return Some(caller);
+        }
+        let caller = (self.identify_owner)(ip)
+            .filter(|c| !c.machine.is_empty() && c.login.as_ref().is_some_and(|s| !s.is_empty()));
+        let mut callers = self.callers.lock().ok()?;
+        if callers.len() < 4096 || callers.contains_key(&ip) {
+            let e = callers.entry(ip).or_insert(Attempts {
                 start: now,
                 failed: 0,
                 owner: None,
             });
-            if now.duration_since(entry.start) >= WINDOW {
-                entry.failed = 0;
-                entry.start = now;
-            }
-            if entry.failed >= 16 {
-                return None;
-            }
-            // Reserve before any I/O to bound concurrent failures as well.
-            entry.failed += 1;
-            (entry.start, entry.owner.clone())
-        };
-        let expected = (self.service.get()?.token)()?;
-        if !bool::from(expected.ct_eq(&provided?)) {
-            return None;
+            e.owner = caller.clone().map(|c| (now, c));
         }
-        let fresh = write
-            || cached
-                .as_ref()
-                .is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(10));
-        let caller = if ip.is_loopback() {
-            Some(Caller {
-                machine: self.local.clone(),
-                login: Some("loopback".into()),
-            })
-        } else if fresh {
-            (self.identify_owner)(ip)
-        } else {
-            cached.map(|(_, c)| c)
-        };
-        let mut map = self.callers.lock().ok()?;
-        let entry = map.get_mut(&ip)?;
-        if fresh {
-            entry.owner = caller.clone().map(|c| (now, c));
+        caller
+    }
+}
+
+fn allowed(route: &str, method: &Method) -> bool {
+    use routes::*;
+    match *method {
+        Method::GET | Method::HEAD => {
+            matches!(route, JOBS | JOB | LOGS | NODES | MANIFEST | OUTPUT)
         }
-        let caller = caller?;
-        if caller.login.as_deref()?.is_empty() || caller.machine.is_empty() {
-            return None;
-        }
-        if entry.start == window {
-            entry.failed = entry.failed.saturating_sub(1);
-        }
-        Some(caller)
+        Method::POST => matches!(
+            route,
+            JOBS | PLAN
+                | PREFLIGHT
+                | CANCEL
+                | RESOLVE_LOST
+                | FORCE_RESOLVE_LOST
+                | PROBE
+                | DRAIN
+                | RESUME
+        ),
+        Method::PUT => matches!(route, ARTIFACT | NODE),
+        Method::DELETE => matches!(route, JOB | NODE),
+        _ => false,
     }
 }
 
@@ -180,6 +201,13 @@ fn forbidden() -> Failure {
     ApiError::forbidden("job access denied").into()
 }
 type Params = HashMap<String, String>;
+
+async fn denial(inner: &Inner, ip: IpAddr) -> Failure {
+    if inner.throttled(ip) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    forbidden()
+}
 
 async fn handle(
     State((jobs, hosts)): State<(JobRoutes, Arc<Vec<String>>)>,
@@ -208,7 +236,7 @@ async fn handle(
         return Err(forbidden());
     }
     let duplicate = headers.get_all(header::AUTHORIZATION).iter().count() != 1;
-    let provided = req
+    let provided: Option<[u8; 64]> = req
         .headers_mut()
         .remove(header::AUTHORIZATION)
         .filter(|_| !duplicate)
@@ -216,13 +244,28 @@ async fn handle(
     let method = req.method().clone();
     let write = !matches!(method, Method::GET | Method::HEAD);
     let inner = jobs.0.clone();
+    let Some(credential) = provided else {
+        return Err(denial(&inner, ip).await);
+    };
+    let check = inner.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        (check.service.get()?.token)().map(|v| bool::from(v.ct_eq(&credential)))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    if !valid || !allowed(route.as_str(), &method) {
+        return Err(denial(&inner, ip).await);
+    }
+    // No body is read and no work permit is held on the failed bearer path.
     let permit = inner
         .permits
         .clone()
         .try_acquire_owned()
-        .map_err(|_| forbidden())?;
+        .map_err(|_| ApiError::unavailable("job service busy"))?;
     let (caller, permit) =
-        tokio::task::spawn_blocking(move || inner.check(ip, write, provided).map(|c| (c, permit)))
+        tokio::task::spawn_blocking(move || inner.check(ip, write).map(|c| (c, permit)))
             .await
             .ok()
             .flatten()
@@ -264,7 +307,7 @@ async fn handle(
             &query,
             Body {
                 bytes: &bytes,
-                credential: &provided.expect("authenticated"),
+                credential: &credential,
             },
         )
     })
@@ -319,12 +362,18 @@ fn dispatch(
     let submission = || {
         let mut req: SubmitJob = body.decode()?;
         req.context.machine = caller.machine;
-        req.context.submitter = caller
-            .login
-            .ok_or_else(|| ApiError::forbidden("job access denied"))?;
+        req.context.transport = Some(if caller.login.as_deref() == Some("loopback") {
+            SubmissionTransport::Loopback
+        } else {
+            SubmissionTransport::Tailnet
+        });
+        req.context.submitter = OWNER.into();
         Ok::<_, ApiError>(req)
     };
-    Ok(match path {
+    for value in params.values() {
+        body.screen(value.as_bytes())?;
+    }
+    let mut response = match path {
         JOBS if method == Method::POST => Json(api.submit(&submission()?)?).into_response(),
         JOBS => Json(api.list()?).into_response(),
         PLAN => Json(api.plan(&submission()?)?).into_response(),
@@ -332,7 +381,7 @@ fn dispatch(
         ARTIFACT => {
             let chunk: ArtifactChunk = body.decode()?;
             body.screen(&chunk.bytes)?;
-            api.put_artifact(&chunk)?;
+            api.put_screened(&chunk, &|bytes| body.screen(bytes).is_ok())?;
             Json(()).into_response()
         }
         JOB if method == Method::DELETE => {
@@ -345,7 +394,12 @@ fn dispatch(
         FORCE_RESOLVE_LOST => Json(api.force_resolve_lost(attempt()?)?).into_response(),
         LOGS => Json(api.logs(id()?, &query(qs)?)?).into_response(),
         MANIFEST => Json(api.output_manifest(attempt()?)?).into_response(),
-        OUTPUT => Json(api.read_output(attempt()?, &query(qs)?)?).into_response(),
+        OUTPUT => {
+            let q: OutputQuery = query(qs)?;
+            body.screen(q.path.as_str().as_bytes())?;
+            Json(api.read_output(attempt()?, &q)?).into_response()
+        }
+        PROBE => Json(api.probe_nodes()?).into_response(),
         NODES => Json(api.nodes()?).into_response(),
         NODE if method == Method::PUT => {
             let input: JobNodeInput = body.decode()?;
@@ -361,67 +415,48 @@ fn dispatch(
         DRAIN => Json(api.drain(param("name")?)?).into_response(),
         RESUME => Json(api.resume(param("name")?)?).into_response(),
         _ => return Err(invalid()),
-    })
+    };
+    // Preserve model JSON for payloads that carry no identity of their own.
+    if params.contains_key("id") {
+        response
+            .headers_mut()
+            .insert("x-tracti-job", id()?.0.into());
+    }
+    if params.contains_key("number") || path == LOGS {
+        let number = if path == LOGS {
+            query::<LogQuery>(qs)?.attempt
+        } else {
+            attempt()?.number
+        };
+        response
+            .headers_mut()
+            .insert("x-tracti-attempt", number.into());
+    }
+    Ok(response)
 }
 
+#[cfg(unix)]
 fn identify_owner(ip: IpAddr) -> Option<Caller> {
+    use tracti_client::jobs_identity::{deadline, read};
     let program = tailnet::tailscale_bin()?;
-    let read = |args: &[&str]| {
-        let result = std::process::Command::new(&program)
-            .args(args)
-            .output()
-            .ok()?;
-        if !result.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&result.stdout).ok()
-    };
+    let end = deadline();
     owner(
         ip,
-        &read(&["status", "--json"])?,
-        &read(&["whois", "--json", &ip.to_string()])?,
+        &read(&program, &["status", "--json"], end)?,
+        &read(&program, &["whois", "--json", &ip.to_string()], end)?,
     )
 }
-
-// WhoIs's display login alone cannot distinguish a tagged or shared
-// device. Require the daemon's view of both nodes to agree on the owner,
-// address and full DNS name. A missing owner mapping fails closed.
+#[cfg(unix)]
 fn owner(ip: IpAddr, status: &serde_json::Value, who: &serde_json::Value) -> Option<Caller> {
-    let me = &status["Self"];
-    let id = me["UserID"].as_u64().filter(|i| *i != 0)?;
-    let login = status["User"][id.to_string()]["LoginName"].as_str()?;
-    let node = &who["Node"];
-    let name = node["Name"].as_str()?;
-    let peer = status["Peer"].as_object()?.values().find(|p| {
-        p["DNSName"].as_str() == Some(name)
-            && p["TailscaleIPs"].as_array().is_some_and(|ips| {
-                ips.iter()
-                    .any(|v| v.as_str().and_then(|s| s.parse::<IpAddr>().ok()) == Some(ip))
-            })
-    })?;
-    for n in [me, peer, node] {
-        if !(n["Tags"].is_null() || n["Tags"].as_array().is_some_and(Vec::is_empty))
-            || !(n["Sharer"].is_null() || n["Sharer"].as_u64() == Some(0))
-            || ["Shared", "ShareeNode", "Tagged"]
-                .iter()
-                .any(|k| !n[*k].is_null() && n[*k].as_bool() != Some(false))
-        {
-            return None;
-        }
-    }
-    if login.is_empty()
-        || peer["UserID"].as_u64() != Some(id)
-        || node["User"].as_u64() != Some(id)
-        || who["UserProfile"]["ID"].as_u64() != Some(id)
-        || who["UserProfile"]["LoginName"].as_str() != Some(login)
-    {
-        return None;
-    }
+    let (login, machine) = tracti_client::jobs_identity::owner(ip, status, who)?;
     Some(Caller {
-        machine: tailnet::dns_label(name)?,
-        login: Some(login.into()),
+        login: Some(login),
+        machine,
     })
 }
-
+#[cfg(not(unix))]
+fn identify_owner(_: IpAddr) -> Option<Caller> {
+    None
+}
 #[cfg(test)]
 mod tests;

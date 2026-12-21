@@ -2933,6 +2933,7 @@ dependencies = [
  "chrono",
  "clap",
  "comfy-table",
+ "nix 0.29.0",
  "rustix",
  "schemars",
  "serde",
@@ -2960,14 +2961,18 @@ dependencies = [
 name = "tracti-client"
 version = "0.1.7"
 dependencies = [
+ "httparse",
  "rustix",
+ "rustls",
  "serde",
  "serde_html_form",
  "serde_json",
+ "sha2",
  "tracing",
  "tracti-model",
  "tracti-release",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]

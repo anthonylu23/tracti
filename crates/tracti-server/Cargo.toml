@@ -32,6 +32,7 @@ tracti-sync = { version = "0.1.0", path = "../tracti-sync" }
 tracti-engine = { version = "0.1.0", path = "../tracti-engine" }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
 
+tracti-client = { version = "0.1.0", path = "../tracti-client" }
+
 [dev-dependencies]
 tempfile = "3.27.0"
-tracti-client = { path = "../tracti-client" }

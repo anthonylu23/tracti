@@ -30,8 +30,13 @@ impl JobToken {
         {
             return Err(denied());
         }
+        Self::from_reader(file)
+    }
+    pub fn from_reader(input: impl Read) -> ApiResult<Self> {
+        let denied = || ApiError::invalid("expected one jobs credential on stdin");
         let mut bytes = Vec::new();
-        file.take(66)
+        input
+            .take(66)
             .read_to_end(&mut bytes)
             .map_err(|_| denied())?;
         if bytes.last() == Some(&b'\n') {

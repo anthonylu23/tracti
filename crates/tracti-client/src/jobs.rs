@@ -1,19 +1,98 @@
 //! A jobs client never falls back to another queue or follows a redirect.
-use super::{
-    CONNECT_TIMEOUT, DEFAULT_TIMEOUT, JobToken, MAX_RESPONSE, encode_segment, normalize_base,
-};
+mod wire;
+use super::{CONNECT_TIMEOUT, DEFAULT_TIMEOUT, JobToken, encode_segment, normalize_base};
 use serde::{Serialize, de::DeserializeOwned};
-use std::path::Path;
-use tracti_model::{ApiError, ApiErrorKind, api::ApiResult, jobs::*};
-use ureq::{
-    Agent,
-    http::{HeaderValue, Method, Request, Uri, header},
+use sha2::{Digest, Sha256};
+use std::{
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
+    time::Instant,
 };
+use tracti_model::{ApiError, ApiErrorKind, api::ApiResult, jobs::*};
+use ureq::http::{Method, Uri};
 
 pub struct JobsClient {
     base: String,
-    agent: Agent,
+    peer: wire::Peer,
     token: JobToken,
+}
+
+fn endpoint(url: &str) -> ApiResult<(String, String, u16)> {
+    let invalid = || ApiError::invalid("invalid orchestrator URL, expected http://host:port");
+    let base = normalize_base(url).map_err(|_| invalid())?;
+    let uri = base.parse::<Uri>().map_err(|_| invalid())?;
+    let authority = uri.authority().ok_or_else(invalid)?;
+    if uri.path() != "/"
+        || uri.query().is_some()
+        || base.contains(['@', '#', '\\'])
+        || !authority
+            .as_str()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-[]".contains(&b))
+    {
+        return Err(invalid());
+    }
+    let host = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let tls = uri.scheme_str() == Some("https");
+    let port = match authority.port_u16() {
+        Some(n) if n > 0 => n,
+        None if authority.host() == authority.as_str() => {
+            if tls {
+                443
+            } else {
+                80
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    let name = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    Ok((
+        format!("{}://{name}:{port}", uri.scheme_str().unwrap()),
+        host,
+        port,
+    ))
+}
+
+fn checked_ip(host: &str, allow: bool, program: Option<&Path>) -> ApiResult<IpAddr> {
+    let refused = || ApiError::forbidden("unverified orchestrator endpoint");
+    if host == "localhost" {
+        return Ok(IpAddr::from([127, 0, 0, 1]));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && (ip.to_canonical().is_loopback() || allow)
+    {
+        return Ok(ip);
+    }
+    if !allow {
+        return program
+            .and_then(|p| super::jobs_identity::destination(p, host))
+            .ok_or_else(refused);
+    }
+    // Only an explicit, exact endpoint exception can invoke DNS.
+    let host = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(
+                (host.as_str(), 0)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut a| a.next()),
+            );
+        })
+        .map_err(|_| refused())?;
+    rx.recv_timeout(CONNECT_TIMEOUT)
+        .ok()
+        .flatten()
+        .map(|s| s.ip())
+        .ok_or_else(refused)
 }
 
 fn job(path: &str, id: JobId) -> String {
@@ -37,26 +116,35 @@ fn json(value: &impl Serialize) -> ApiResult<Vec<u8>> {
 }
 
 impl JobsClient {
-    pub fn new(url: &str, token_file: &Path) -> ApiResult<Self> {
-        let invalid = || ApiError::invalid("invalid orchestrator URL, expected http://host:port");
-        let base = normalize_base(url).map_err(|_| invalid())?;
-        let uri = base.parse::<Uri>().map_err(|_| invalid())?;
-        if uri.path() != "/" || uri.query().is_some() || base.contains(['@', '#', '\\']) {
-            return Err(invalid());
-        }
-        let token = JobToken::read(token_file)?;
-        let agent = Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(DEFAULT_TIMEOUT))
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(concat!("tracti/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
-        Ok(Self { base, agent, token })
+    pub fn token_path(url: &str, config: &Path) -> ApiResult<PathBuf> {
+        let (base, _, _) = endpoint(url)?;
+        let key = Sha256::digest(base.as_bytes());
+        Ok(config.with_file_name(format!("jobs-{key:x}.token")))
     }
-
+    pub fn new(url: &str, config: &Path) -> ApiResult<Self> {
+        Self::configured(url, config, &[], None)
+    }
+    pub fn configured(
+        url: &str,
+        config: &Path,
+        allow: &[String],
+        program: Option<&Path>,
+    ) -> ApiResult<Self> {
+        let token = JobToken::read(&Self::token_path(url, config)?)?;
+        let (base, host, port) = endpoint(url)?;
+        let allowed = allow
+            .iter()
+            .any(|u| endpoint(u).is_ok_and(|(b, _, _)| b == base));
+        let addr = SocketAddr::new(checked_ip(&host, allowed, program)?, port);
+        let (scheme, authority) = base.split_once("://").unwrap();
+        let peer = wire::Peer {
+            authority: authority.to_owned(),
+            host,
+            addr,
+            tls: scheme == "https",
+        };
+        Ok(Self { base, peer, token })
+    }
     pub fn base_url(&self) -> &str {
         &self.base
     }
@@ -78,42 +166,40 @@ impl JobsClient {
         path: &str,
         body: &[u8],
     ) -> ApiResult<T> {
+        let end = Instant::now() + wire::budget(&method, path);
+        self.request_until(method, path, body, end)
+    }
+    fn request_until<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &[u8],
+        end: Instant,
+    ) -> ApiResult<T> {
         if body.len() > MAX_FRAME_BYTES {
             return Err(ApiError::invalid("job body exceeds frame limit"));
         }
         self.check_payload(body)?;
         self.check_payload(path.as_bytes())?;
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.token.expose()))
-            .map_err(|_| ApiError::invalid("invalid jobs credential"))?;
-        value.set_sensitive(true);
-        let req = Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", self.base))
-            .header(header::AUTHORIZATION, value)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .map_err(|_| ApiError::invalid("invalid job request"))?;
-        let unavailable = || ApiError::unavailable("job server unreachable or reply interrupted");
-        let mut response = self.agent.run(req).map_err(|_| unavailable())?;
-        let status = response.status();
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(if status.is_success() {
-                MAX_RESPONSE
-            } else {
-                MAX_FRAME_BYTES as u64
-            })
-            .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => ApiError::internal("job response too large"),
-                _ => unavailable(),
-            })?;
+        let (status, bytes) = self.exchange(&method, path, body, end)?;
+        let unavailable =
+            || ApiError::unavailable("incomplete reply, outcome unknown. Check job state");
         self.check_payload(&bytes)?;
-        if !status.is_success() {
-            let error: ApiError = serde_json::from_slice(&bytes)
+        if !(200..300).contains(&status) {
+            let mut error: ApiError = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| ApiError::internal(format!("job server answered {status}")));
             self.check_payload(error.message.as_bytes())?;
+            error.message = error
+                .message
+                .chars()
+                .flat_map(|c| {
+                    if c.is_control() {
+                        c.escape_default().collect::<Vec<_>>()
+                    } else {
+                        vec![c]
+                    }
+                })
+                .collect();
             return Err(error);
         }
         serde_json::from_slice(&bytes).map_err(|e| {
@@ -126,14 +212,36 @@ impl JobsClient {
     }
 
     fn replayable<T: DeserializeOwned>(&self, m: Method, path: &str, body: &[u8]) -> ApiResult<T> {
-        match self.request(m.clone(), path, body) {
-            Err(e) if e.kind == ApiErrorKind::Unavailable => self.request(m, path, body),
+        let end = Instant::now() + wire::budget(&m, path);
+        match self.request_until(m.clone(), path, body, end) {
+            Err(e) if e.kind == ApiErrorKind::Unavailable && Instant::now() < end => {
+                self.request_until(m, path, body, end)
+            }
             other => other,
         }
     }
 }
 
+fn same<T>(item: T, ok: bool) -> ApiResult<T> {
+    if ok {
+        Ok(item)
+    } else {
+        Err(ApiError::internal("job response identity mismatch"))
+    }
+}
+fn job_reply(item: Job, id: JobId) -> ApiResult<Job> {
+    let ok = item.id == id;
+    same(item, ok)
+}
+fn node_reply(n: JobNode, name: &str) -> ApiResult<JobNode> {
+    let ok = n.name == name;
+    same(n, ok)
+}
+
 impl JobsApi for JobsClient {
+    fn probe_nodes(&self) -> ApiResult<Vec<JobNode>> {
+        self.request(Method::POST, routes::PROBE, b"null")
+    }
     fn preflight(&self, r: &SubmitJob) -> ApiResult<Option<Job>> {
         self.replayable(Method::POST, routes::PREFLIGHT, &json(r)?)
     }
@@ -142,7 +250,9 @@ impl JobsApi for JobsClient {
         self.replayable(Method::PUT, routes::ARTIFACT, &json(c)?)
     }
     fn output_manifest(&self, a: AttemptId) -> ApiResult<OutputManifest> {
-        self.replayable(Method::GET, &attempt(routes::MANIFEST, a), &[])
+        let m: OutputManifest = self.replayable(Method::GET, &attempt(routes::MANIFEST, a), &[])?;
+        let ok = m.attempt == a;
+        same(m, ok)
     }
     fn read_output(&self, a: AttemptId, q: &OutputQuery) -> ApiResult<OutputChunk> {
         self.replayable(Method::GET, &query(attempt(routes::OUTPUT, a), q)?, &[])
@@ -160,19 +270,38 @@ impl JobsApi for JobsClient {
         self.request(Method::GET, routes::JOBS, &[])
     }
     fn get(&self, id: JobId) -> ApiResult<JobDetail> {
-        self.replayable(Method::GET, &job(routes::JOB, id), &[])
+        let d: JobDetail = self.replayable(Method::GET, &job(routes::JOB, id), &[])?;
+        let ok = d.job.id == id
+            && d.attempts.iter().enumerate().all(|(i, a)| {
+                a.id.job == id && a.id.number as usize == i + 1 && a.digest == d.job.resolved.digest
+            })
+            && d.events.iter().all(|e| {
+                e.attempt.is_none_or(|a| {
+                    a.job == id && a.number > 0 && a.number as usize <= d.attempts.len()
+                })
+            });
+        same(d, ok)
     }
     fn cancel(&self, id: JobId) -> ApiResult<Job> {
-        self.request(Method::POST, &job(routes::CANCEL, id), b"null")
+        job_reply(
+            self.request(Method::POST, &job(routes::CANCEL, id), b"null")?,
+            id,
+        )
     }
     fn resolve_lost(&self, a: AttemptId) -> ApiResult<Job> {
-        self.request(Method::POST, &attempt(routes::RESOLVE_LOST, a), b"null")
+        job_reply(
+            self.request(Method::POST, &attempt(routes::RESOLVE_LOST, a), b"null")?,
+            a.job,
+        )
     }
     fn force_resolve_lost(&self, a: AttemptId) -> ApiResult<Job> {
-        self.request(
-            Method::POST,
-            &attempt(routes::FORCE_RESOLVE_LOST, a),
-            b"null",
+        job_reply(
+            self.request(
+                Method::POST,
+                &attempt(routes::FORCE_RESOLVE_LOST, a),
+                b"null",
+            )?,
+            a.job,
         )
     }
     fn logs(&self, id: JobId, q: &LogQuery) -> ApiResult<LogChunk> {
@@ -182,19 +311,28 @@ impl JobsApi for JobsClient {
         self.request(Method::GET, routes::NODES, &[])
     }
     fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode> {
-        self.request(
-            Method::PUT,
-            &node(routes::NODE, &input.name)?,
-            &json(input)?,
+        node_reply(
+            self.request(
+                Method::PUT,
+                &node(routes::NODE, &input.name)?,
+                &json(input)?,
+            )?,
+            &input.name,
         )
     }
     fn remove_node(&self, name: &str) -> ApiResult<()> {
         self.request(Method::DELETE, &node(routes::NODE, name)?, &[])
     }
     fn drain(&self, name: &str) -> ApiResult<JobNode> {
-        self.request(Method::POST, &node(routes::DRAIN, name)?, b"null")
+        node_reply(
+            self.request(Method::POST, &node(routes::DRAIN, name)?, b"null")?,
+            name,
+        )
     }
     fn resume(&self, name: &str) -> ApiResult<JobNode> {
-        self.request(Method::POST, &node(routes::RESUME, name)?, b"null")
+        node_reply(
+            self.request(Method::POST, &node(routes::RESUME, name)?, b"null")?,
+            name,
+        )
     }
 }
