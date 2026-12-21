@@ -336,10 +336,13 @@ impl Db<'_> {
     }
 
     pub fn batch_record(&self, id: JobId) -> Result<Option<Record>> {
+        let Ok(key) = i64::try_from(id.0) else {
+            return Ok(None);
+        };
         let mut stmt = self.0.prepare(
             "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE id=? AND removed=0",
         )?;
-        let mut rows = stmt.query([i64::try_from(id.0)?])?;
+        let mut rows = stmt.query([key])?;
         rows.next()?.map(|row| self.record(row)).transpose()
     }
 
@@ -591,31 +594,36 @@ impl Db<'_> {
     // Keep changed raw readings, without an event per identical inventory.
     // A changed clock sample alone cannot revise an endpoint.
     pub fn record_timing(&self, record: &mut Record, observation: Observation) -> Result<()> {
-        let Some(a) = record.attempts.last() else {
-            return Ok(());
-        };
-        let start = observation.started_at.map(|t| t.timestamp_millis());
-        let end = observation
-            .exit
-            .as_ref()
-            .map(|e| e.finished_at.timestamp_millis());
+        self.write_observation(record, None, observation)
+    }
+
+    // Count only readings that supplied neither first endpoint. Use durable
+    // rows in receipt order, including evidence attached to state changes.
+    fn keep_reading(&self, id: AttemptId, start: Option<i64>, end: Option<i64>) -> Result<bool> {
         if start.is_none() && end.is_none() {
-            return Ok(());
+            return Ok(false);
         }
-        let previous: Option<(Option<i64>, Option<i64>)> = self
-            .0
-            .query_row(
-                "SELECT w.worker_started,w.worker_finished FROM job_accounting h
+        let mut stmt = self.0.prepare(
+            "SELECT w.worker_started,w.worker_finished FROM job_accounting h
              JOIN worker_times w USING(seq) WHERE h.job=? AND h.number=?
-             ORDER BY h.seq DESC LIMIT 1",
-                params![i64::try_from(a.id.job.0)?, a.id.number],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if previous != Some((start, end)) {
-            self.write_observation(record, None, observation)?;
+             ORDER BY h.seq",
+        )?;
+        let mut rows = stmt.query(params![i64::try_from(id.job.0)?, id.number])?;
+        let (mut started, mut finished, mut extra) = (false, false, 0);
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            let s: Option<i64> = row.get(0)?;
+            let e: Option<i64> = row.get(1)?;
+            if (started || s.is_none()) && (finished || e.is_none()) {
+                extra += 1;
+            }
+            started |= s.is_some();
+            finished |= e.is_some();
+            last = Some((s, e));
         }
-        Ok(())
+        Ok((start.is_some() && !started)
+            || (end.is_some() && !finished)
+            || (extra < 4 && last != Some((start, end))))
     }
 
     /// The public attempt and accounting event use queue time. Preserve the
@@ -645,6 +653,13 @@ impl Db<'_> {
             .last_mut()
             .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
         let finished = exit.as_ref().map(|e| e.finished_at.timestamp_millis());
+        if !self.keep_reading(a.id, started_at.map(|t| t.timestamp_millis()), finished)? {
+            // Dropping redundant evidence must never drop a state transition.
+            return match transition {
+                Some(now) => self.save(record, now, None),
+                None => Ok(()),
+            };
+        }
         if a.started_at.is_none()
             && let Some(raw) = started_at
         {

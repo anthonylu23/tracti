@@ -286,13 +286,15 @@ fn impossible_free_vram_never_grants_bypass_protection() {
 
 #[test]
 fn oversized_advertisements_cannot_charge_a_batch_or_hide_another_node() {
-    struct Oversized(Arc<FakeWorker>, bool);
+    struct Oversized(Arc<FakeWorker>, u8);
     impl Worker for Oversized {
         fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
             let mut response = self.0.call(req)?;
             if let AgentReply::Inventory(inv) = &mut response.reply {
                 let uuid = "D".repeat(129);
-                if self.1 {
+                if self.1 == 2 {
+                    inv.evidence.devices[0].name = Some(uuid);
+                } else if self.1 == 1 {
                     inv.capabilities.gpu_devices.insert(uuid);
                 } else {
                     inv.evidence.devices[0].uuid = uuid;
@@ -301,7 +303,7 @@ fn oversized_advertisements_cannot_charge_a_batch_or_hide_another_node() {
             Ok(response)
         }
     }
-    for in_caps in [true, false] {
+    for in_caps in 0..3 {
         let dir = tempdir().unwrap();
         let bad = gpu_worker();
         let good = gpu_worker();

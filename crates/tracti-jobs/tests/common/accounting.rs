@@ -1153,3 +1153,77 @@ fn terminal_inventory_retains_contradictions_through_removal_intent() {
     let raw:[i64;4]=db.query_one("SELECT worker_started,worker_finished,worker_now,received FROM worker_times ORDER BY seq DESC LIMIT 1",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?])).unwrap();
     assert_eq!(raw, [25, 30, 50, 50].map(|ms| at(ms).timestamp_millis()));
 }
+
+#[test]
+fn changing_inspect_times_are_bounded_across_restart_and_removal() {
+    struct Drift(Arc<FakeWorker>, AtomicI64);
+    impl Worker for Drift {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut r = self.0.call(request)?;
+            if let AgentReply::Inventory(i) = &mut r.reply {
+                for c in &mut i.containers {
+                    c.started_at = Some(at(self.1.fetch_add(1, SeqCst)));
+                }
+            }
+            Ok(r)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let w = Arc::new(Drift(time.worker(), AtomicI64::new(1)));
+    let q = time.open(&dir, w.clone());
+    let id = q.submit(&request("drift")).unwrap().id;
+    q.tick().unwrap();
+    time.set(100);
+    for _ in 0..4 {
+        q.tick().unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let rows = || -> [i64; 3] {
+        db.query_one("SELECT (SELECT count(*) FROM worker_times),(SELECT count(*) FROM events),(SELECT count(*) FROM job_accounting)",[],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?])).unwrap()
+    };
+    let snapshot = |q: &Orchestrator| (q.get(id).unwrap(), q.list().unwrap(), stats(q), rows());
+    let before = snapshot(&q);
+    assert_eq!(before.3[0], 5);
+    drop(q);
+    let q = time.open(&dir, w.clone());
+    for _ in 0..8 {
+        q.tick().unwrap();
+    }
+    assert_eq!(rows(), before.3);
+    assert_eq!(snapshot(&q), before);
+    w.0.finish(attempt(id), 0);
+    q.tick().unwrap();
+    check_interval(&dir, &q, id, 0, Some(100), 100);
+    let ended = snapshot(&q);
+    assert_eq!(ended.3[0], 6);
+    for _ in 0..8 {
+        q.tick().unwrap();
+    }
+    assert_eq!(snapshot(&q), ended);
+    q.remove(id).unwrap();
+    q.tick().unwrap();
+    assert_eq!(rows()[0], 6);
+    assert_eq!(stats(&q), ended.2);
+}
+
+#[test]
+fn out_of_range_job_ids_are_not_found() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let q = time.open(&dir, time.worker());
+    for id in [JobId(1 << 63), JobId(u64::MAX)] {
+        assert_eq!(
+            q.get(id).unwrap_err().kind,
+            tracti_model::ApiErrorKind::NotFound
+        );
+        assert_eq!(
+            q.cancel(id).unwrap_err().kind,
+            tracti_model::ApiErrorKind::NotFound
+        );
+        assert_eq!(
+            q.remove(id).unwrap_err().kind,
+            tracti_model::ApiErrorKind::NotFound
+        );
+    }
+}

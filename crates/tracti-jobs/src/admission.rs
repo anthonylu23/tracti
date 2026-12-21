@@ -18,7 +18,13 @@ pub(crate) fn valid_capabilities(caps: &Capabilities) -> bool {
 }
 
 pub(crate) fn valid_evidence(live: &AdmissionEvidence) -> bool {
-    live.devices.len() <= MAX_GPU_DEVICES && live.devices.iter().all(|d| valid_id(&d.uuid))
+    live.devices.len() <= MAX_GPU_DEVICES
+        && live.devices.iter().all(|d| {
+            valid_id(&d.uuid)
+                && d.name
+                    .as_ref()
+                    .is_none_or(|name| name.len() <= MAX_IDENTIFIER_BYTES)
+        })
 }
 
 fn check_limits<'a>(
