@@ -1,15 +1,59 @@
 # Compute job contracts
 
-On Linux, `tracti jobs agent` runs a local CPU worker and
-`tracti jobs worker [--json]` reports local policy, identity and probes.
-The worker is disabled by default. The scheduler remains in-process only.
-There is no submit command, orchestrator service, SSH transport, HTTP route
-or jobs UI. `tracti schema` includes the agent messages and `WorkerStatus`.
+[Local CPU jobs](../jobs.md) use one Linux machine. The worker and
+scheduler are independently opt-in. There are no job HTTP routes, SSH
+transport, GPU launches or jobs UI. `tracti_model::jobs` owns the API
+types and reserved paths. `tracti schema` includes job, output, artifact
+and protocol types. Job interfaces use `JobsApi`, independently of
+`TractiApi`, usage sync and the usage engine.
 
-`tracti_model::jobs` owns the types and reserved paths. Job interfaces go
-through `JobsApi`. The queue has a different authority and lifetime from
-usage. A client can keep its local usage backend when jobs eventually have
-a remote client.
+## Local scheduler and transport
+
+The CLI opens `LocalJobs` for queue commands. Both sides parse the same
+strict `jobs.toml`. The `[orchestrator]` table supplies `OrchestratorSettings`
+plus host-only `enabled`, `tick_ms` and `retention_secs`. A queue needs an
+explicit controller id. `enabled` controls scheduling. Opening a client,
+reading and enqueueing never acquire the scheduling lock. A route with
+`ssh = "local"` and no command represents the local worker. Production
+rejects all other destinations and commands. The injectable worker map
+remains available for contract tests.
+
+The controller uses `orchestrator/` under the private worker state root,
+alongside the worker journal. This keeps the database and snapshot store
+inside the worker's protected mount boundary. `jobs.db` and `snapshots/`
+are local only. Neither the CLI nor the agent opens the usage database
+for job commands. `--remote` is an error.
+
+On Linux the CLI gives `serve_with_background` a startup callback.
+After every usage listener binds, an enabled orchestrator takes the
+exclusive scheduler lock and starts a dedicated thread. No handlers are
+added. The thread ticks immediately, then at a configurable interval
+(default two seconds) or on a local queue change. Successful client
+mutations send empty nonblocking Unix datagrams to an abstract address
+derived from the canonical queue directory. The datagram carries no
+job data or authority. Missed wakeups cost at most the next periodic
+inspection. Failed ticks produce a fixed diagnostic and retry after
+250 ms, doubling to 30 seconds. Dropping the guard signals both waits,
+joins the thread and releases the lock. An in-flight tick can finish.
+
+`run --local` pins placement and drives the entire queue while it owns
+the lock. When another scheduler owns it, a standby connection checks
+for release as the client polls. This also handles two overlapping
+foreground runs. Ctrl-C sets a flag for the client to request cancellation.
+`wait` and `logs --follow` only poll. Terminal log draining uses the same
+bounded byte cursor as ordinary reads.
+
+`ProcessWorker` spawns the current executable as `jobs agent` for each
+exchange, in its own process group. The scheduler and SQLite descriptors
+are close-on-exec. Stderr is discarded. Nonblocking writes and reads share
+one deadline. Stdin closes after the request. Require exactly one bounded
+newline-terminated response, matching protocol and request id, EOF and a
+successful exit. Local frame rejection precedes delivery. Spawn failure is
+`Unreachable`. A stall, partial line, malformed or oversized reply or
+abnormal exit is `Lost`. Kill and reap asynchronously on I/O failure.
+Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
+the requested wait for Wait, 120 for Inspect, Collect, Logs and final
+artifact chunks, and 60 for other requests.
 
 ## Inputs and identity
 
@@ -17,6 +61,12 @@ a remote client.
 fail even inside a source, resource request, placement or volume. Structural
 errors report the field and location when available. `JobSpec::validate`
 collects semantic errors in one `InvalidArgument` with field paths.
+The CLI uses `decode_yaml` to apply overrides before validation and
+defaulting. Local plan and submission reject GPU requests, oversized
+Docker arguments and oversized submission frames. The CLI records the
+effective uid, kernel host name, job directory name or project override,
+`TRACTI_TAG`, optional Codex/Claude session id and `REX_BLOCK`.
+An omitted idempotency key gets 128 random bits per invocation.
 
 - Supply a name, image, nonempty command argv, positive integer CPU count
   and memory. Sizes are bytes on the wire. Integer binary units such as
@@ -57,19 +107,51 @@ order with SHA-256. Changing the source digest changes job identity.
 Session and machine attribution stay with the first accepted submission.
 
 `plan` inspects inventories and returns the resolved input, digest and
-current resource candidates. It makes no reservation and skips queue
+current resource candidates with a reason per excluded node. It makes no reservation and skips queue
 ordering, caps and artifact staging. `submit` checks the caller's key
 before its queue cap. An identical digest returns the existing job in its
 current state. A different digest under the same key fails.
+
+### Packaging and dispatch
+
+The submitter finds the Git root from the job file, pins HEAD and lists
+the index with NUL delimiters. Worktree mode adds explicit relative
+file names and omits missing tracked files. The Linux reader opens the
+job file without following links and uses `openat2` beneath a pinned
+root for each source, rejecting links and special files. It reopens a
+pinned regular file through its own descriptor. HEAD uses raw Git blobs
+and modes via `ls-tree` and `cat-file --batch`, with replacements and
+lazy fetching disabled. A missing commit or unsupported entry fails
+strict HEAD. Worktree mode compares names, executable bits and file bytes
+against the commit. Unborn branches record `unborn`. Outside Git require
+explicit files relative to the job directory and record `no-git`. Both
+cases are dirty. File reads are independent, so concurrent edits can
+produce a mixed snapshot.
+
+Sort paths by UTF-8 bytes. Write only regular ustar entries with zero
+uid, gid and mtime, modes 0644 or 0755, and two zero records. Check
+archive size including padding and entry count before reading contents.
+Reject `.git` components and enforce the worker's path rules. Limits
+report the five largest files. Credential warnings print escaped paths.
+See [Snapshot wire format](#snapshot-wire-format) for worker validation.
+
+Before submit, `JobsApi::put_artifact` accepts sequential `ArtifactChunk`
+requests of up to 64 KiB decoded. Offset zero restarts a partial upload.
+A per-digest file lock protects each write. Verify the final SHA-256,
+sync and atomically rename under `snapshots/`. A published digest is
+immutable. A tick probes `HasArtifact` and sends missing archives through
+bounded `PutArtifact` calls, once per eligible worker and digest per tick.
+Only staged snapshots can enter the reservation transaction. Transfer
+failure, interruption and concurrently arriving jobs leave no launch
+attempt. A new tick can start over from offset zero. Snapshot caches on
+both sides persist beyond job removal.
 
 ## Durable state and transitions
 
 `Orchestrator::open` uses `jobs.db` in the supplied directory. The queue
 has its own migrations, SQLite `user_version`, foreign keys, WAL and
-`synchronous=FULL`. During phase 1, only tests create jobs databases and
-migration 1 is edited in place. Test databases from earlier revisions can
-be incompatible. **The migration list is append-only from the first
-integrated version onward.** Writes use immediate transactions. Read-only
+`synchronous=FULL`. Migration 1 is frozen. Migration 2 appends collection
+state and a removal marker to `jobs`. Writes use immediate transactions. Read-only
 operations use deferred transactions on the same connection. The queue
 never syncs.
 
@@ -95,7 +177,7 @@ table, including self transitions. A repeated observation needs no transition.
 | Cancel requested | Cancelled, uncertain (attempt only after an unconfirmed stop), manually lost or forced lost (job only with an uncertain attempt) |
 | Not sent, cancelled, succeeded, failed, manually lost, forced lost | None |
 
-The first handle to tick takes an exclusive OS file lock on
+Starting a host or ticking a standalone handle takes an exclusive OS file lock on
 `jobs.db.scheduler` beside the canonical database path. The handle owns
 scheduling until it closes. Dropping the owner explicitly unlocks the
 file, including after a poisoned tick. A child holding a duplicate of the
@@ -103,11 +185,12 @@ open file description cannot delay the next owner's first tick. Another
 handle can still use the API, but its tick returns `Unavailable` while the
 owner holds the lock. Overlapping ticks on the same handle also return
 `Unavailable`. If an interrupted tick poisons the guard, close and reopen
-the handle. Only ticks take the scheduling locks. API calls can proceed during worker exchanges.
+the handle. Only scheduler handles take these locks. API calls can proceed during worker exchanges.
 No database transaction or connection lock spans a worker call.
 
-Each tick retries pending stops, inspects workers including exited
-containers, reconciles outstanding attempts and chooses placements in
+Each tick retries pending stops, runs due collections, inspects workers
+including exited containers, recovers forced fences and stages eligible
+snapshots. It reconciles outstanding attempts and chooses placements in
 stable order. It validates each complete launch envelope before committing
 the batch. It commits reservations **before sending any launch**. A launch
 reply can change job state only while its dispatch is current.
@@ -186,6 +269,37 @@ A lost acknowledgement leaves the flag set for the next tick. If the
 worker later reports a matching live container for a forced loss, restore
 the flag and repeat the fence and stop through the current verified route
 for that worker id. Planning never sends a fence.
+
+## Output access and retention
+
+`JobsApi::output_manifest` and `read_output` route by the attempt's durable
+worker identity. Validate the echoed attempt, manifest bounds and digest
+syntax, and check each chunk's length, progress and next offset. The CLI
+refuses truncated manifests. Fetch walks pinned directories, rejects
+symlinks and mount crossings beneath the target, writes a new private
+file in its destination directory and verifies its size and optional
+digest. Publish with no-replace rename unless forced. Atomicity is per
+file. Even forced replacement never truncates an existing inode.
+
+In the current state machine, every earlier attempt was unsent or
+refused before create. Only the last attempt can own a container. The
+worker requires a retained container to read outputs and Collect removes
+shared outputs on the last attempt. Retain both together until the
+configured age since the last terminal event (default seven days).
+Collection requires a durable terminal decision and no pending fence.
+An explicit `JobsApi::remove` requests collection immediately. A matching
+`OutputCleanupFailed` records the optional errno in `JobDetail.collection`.
+Retry on later ticks even after early removal failed. A failed removal
+keeps the job visible. Repeat it after cleanup succeeds. Other ambiguous
+replies leave collection outstanding. Protocol 1 returns `NotFound` both
+on completed collection replay and for an externally vanished container.
+The scheduler retires that attempt. In the latter case it cannot
+establish that external removal cleaned the output directory.
+
+Removal drops attempt data, clears resolved input and context and hides
+the row. Keep the id and submitter/key tombstone to prevent resurrection
+or reuse of a fenced worker name. Keep event sequence numbers stable for
+inspections already in flight.
 
 ## Admission and ordering
 
@@ -284,7 +398,7 @@ also refer to the original bytes.
   if the worker is disabled or offline. A different mapping under the same
   name is rejected. A new enrollment checks Hello, rejects duplicate worker
   identities under different names and rechecks the mapping at commit.
-  The in-process scheduler uses injected workers by name and does not run SSH.
+  The local host uses the process transport described above.
   Removing a routing entry never transfers ownership.
 - Launch verifies the spec digest, policy, artifact presence and reservation.
   Admission, create and start serialize with stop and fence intent. Launch
@@ -321,7 +435,7 @@ also refer to the original bytes.
 - Collect acknowledges a retained exited container after the caller has
   durably recorded its outcome. Collect, Wait and Logs on missing or
   already collected attempts return `not_found` without changing state.
-  Missing outputs also return `not_found`. Retention scheduling is future work.
+  Missing outputs also return `not_found`. See [retention](#output-access-and-retention).
 
 The synthetic tests in `crates/tracti-jobs/tests` exercise these contracts,
 including separate SQLite connections, crash boundaries, cancellation
@@ -331,7 +445,7 @@ during launch, missing evidence and delayed delivery.
 
 ### Entry points and settings
 
-The two jobs commands bypass the usage engine entirely. Global CLI options
+Job commands bypass the usage engine entirely. Global CLI options
 cannot redirect the agent. Set the environment locally in a trusted process.
 Each request rereads `jobs.toml` under the worker lock. `TRACTI_JOBS_CONFIG`
 overrides its path. Otherwise use the directory of `TRACTI_CONFIG`, falling
@@ -469,9 +583,11 @@ malformed replies and conflicting labels fail the exchange.
 Unrecognized Docker states appear in `unconfirmed_status` with no inferred
 start or exit and still count against capacity. Fence and Collect can
 target dead or removing containers by verified id for non-forced removal.
-The worker can still service other jobs. The current scheduler can
-block placement on a node with an uncertain attempt. Scheduler handling
-of this status and of `output_cleanup_failed` is deferred to phase 2b.
+The worker can still service other jobs. The scheduler treats an
+unconfirmed observation as uncertain even if it also contains timestamps.
+It retains the reservation and blocks new placements on the whole node
+until reconciliation or a confirmed fence. This preserves the same
+fence rules as any other lost launch reply.
 All container operations use verified ids. The result of create must agree
 with the filtered listing, inspection and exact mount set before start.
 
@@ -566,7 +682,11 @@ relative paths and reopened from the pinned root. Hashing stops at the
 observed file size within the limits above. Read after exit for stable
 contents.
 
-The CPU contract tests run with both the in-memory worker and a fake
+The `jobs_local` CLI suite runs the scheduler in an isolated process,
+uses the real agent transport and exercises foreground takeover, exit
+statuses, cancellation, credential screening, verified downloads and
+removal. Its opt-in real Docker test uses the already installed BusyBox
+image. The CPU contract tests run with both the in-memory worker and a fake
 Docker executable. The CLI suite exercises fresh agent processes. Set
 `TRACTI_TEST_DOCKER=1` for its optional real BusyBox test. It uses a unique
 controller label, serial containers and a cleanup guard.

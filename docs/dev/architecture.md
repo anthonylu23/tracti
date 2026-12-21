@@ -77,7 +77,7 @@ desktop app, agents through the CLI).
 | Crate | Role |
 |---|---|
 | `tracti-model` | Shared types, `TractiApi` and `JobsApi`. Serde + JSON Schema. No I/O. |
-| `tracti-jobs` | [Compute jobs](jobs.md), an in-process queue and scheduler, a fake worker and a Linux Docker worker. |
+| `tracti-jobs` | [Compute jobs](jobs.md), a local queue and scheduler host, process transport, a fake worker and a Linux Docker worker. |
 | `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
@@ -97,8 +97,10 @@ on every number and label; it computes from API responses, never from the
 store.
 
 Compute jobs have their own `JobsApi` and unsynced `jobs.db`. On Linux, the
-CLI can also run and inspect a local Docker worker. See [jobs.md](jobs.md) for the contracts
-and recovery rules.
+CLI submits and manages local CPU jobs. An enabled scheduler runs in
+`tracti serve` or a foreground `jobs run --local` and contacts the local
+Docker worker through `jobs agent`. See [jobs.md](jobs.md) for the
+contracts and recovery rules.
 
 ## Sync protocol
 
