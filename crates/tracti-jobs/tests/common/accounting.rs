@@ -1154,20 +1154,99 @@ fn terminal_inventory_retains_contradictions_through_removal_intent() {
     assert_eq!(raw, [25, 30, 50, 50].map(|ms| at(ms).timestamp_millis()));
 }
 
+struct Drift(Arc<FakeWorker>, AtomicI64);
+impl Worker for Drift {
+    fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+        let mut r = self.0.call(request)?;
+        if let AgentReply::Inventory(i) = &mut r.reply {
+            for c in &mut i.containers {
+                c.started_at = Some(at(self.1.fetch_add(1, SeqCst)));
+            }
+        }
+        Ok(r)
+    }
+}
+
 #[test]
-fn changing_inspect_times_are_bounded_across_restart_and_removal() {
-    struct Drift(Arc<FakeWorker>, AtomicI64);
-    impl Worker for Drift {
+fn exhausted_readings_still_commit_the_stop_transition() {
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let w = Arc::new(Drift(time.worker(), AtomicI64::new(1)));
+    let q = time.open(&dir, w.clone()).serving();
+    let id = q.submit(&request("drift-cancel")).unwrap().id;
+    q.tick().unwrap();
+    time.set(50);
+    for _ in 0..4 {
+        q.tick().unwrap();
+    }
+    // Stop executes but its reply is lost. Inspect supplies the exit
+    // with a different start before the next Stop can confirm cancellation.
+    time.set(100);
+    q.cancel(id).unwrap();
+    w.0.lose_next_stop_reply();
+    q.tick().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    let readings = || {
+        db.query_one("SELECT count(*) FROM worker_times", [], |r| {
+            r.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(readings(), 6);
+    assert_eq!(q.get(id).unwrap().job.state, JobState::CancelRequested);
+    check_interval(&dir, &q, id, 0, Some(100), 100);
+    held(&q, 1, false);
+
+    time.set(150);
+    q.tick().unwrap();
+    let detail = q.get(id).unwrap();
+    assert_eq!(detail.job.state, JobState::Cancelled);
+    assert_eq!(detail.attempts[0].state, AttemptState::Cancelled);
+    assert_eq!(
+        stats(&q).nodes["node"].attempts[&AttemptState::Cancelled],
+        1
+    );
+    assert_eq!(readings(), 6);
+    check_interval(&dir, &q, id, 0, Some(100), 100);
+    held(&q, 0, false);
+}
+
+#[test]
+fn exit_before_start_bounds_the_later_start() {
+    struct ExitFirst(Arc<FakeWorker>);
+    impl Worker for ExitFirst {
         fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
             let mut r = self.0.call(request)?;
-            if let AgentReply::Inventory(i) = &mut r.reply {
-                for c in &mut i.containers {
-                    c.started_at = Some(at(self.1.fetch_add(1, SeqCst)));
+            match &mut r.reply {
+                AgentReply::Launched { container, .. } => container.started_at = None,
+                AgentReply::Inventory(i) => {
+                    for c in &mut i.containers {
+                        c.started_at = Some(at(80));
+                    }
                 }
+                _ => {}
             }
             Ok(r)
         }
     }
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let w = time.worker();
+    w.next_launch(LaunchFault::FastExit(0));
+    let q = time.open(&dir, Arc::new(ExitFirst(w)));
+    let id = q.submit(&request("exit-first")).unwrap().id;
+    time.set(20);
+    q.tick().unwrap();
+    let a = &q.get(id).unwrap().attempts[0];
+    assert!(a.started_at.is_none());
+    assert_eq!(a.exit.as_ref().unwrap().finished_at, at(20));
+    time.set(100);
+    q.tick().unwrap();
+    check_interval(&dir, &q, id, 20, Some(20), 0);
+}
+
+#[test]
+fn changing_inspect_times_are_bounded_across_restart_and_removal() {
     let dir = tempdir().unwrap();
     let time = Time::default();
     let w = Arc::new(Drift(time.worker(), AtomicI64::new(1)));
