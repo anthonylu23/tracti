@@ -318,18 +318,17 @@ impl Local {
                 if !self.containers.contains_key(&attempt) {
                     return Ok(AgentReply::NotFound);
                 }
-                let files = self
-                    .outputs
-                    .get(&attempt)
-                    .into_iter()
-                    .flatten()
-                    .map(|(path, data)| OutputFile {
-                        path: path.clone(),
-                        size: data.len() as u64,
-                        sha256: sha256(data),
-                    })
-                    .collect();
-                AgentReply::OutputManifest(tracti_model::jobs::OutputManifest { attempt, files })
+                let mut list = crate::manifest::Listing::new(attempt);
+                for (path, data) in self.outputs.get(&attempt).into_iter().flatten() {
+                    if !list.visit()
+                        || !list
+                            .add(path.clone(), data.len() as u64, || Ok(sha256(data)))
+                            .map_err(|_| TransportError::InvalidFrame)?
+                    {
+                        break;
+                    }
+                }
+                list.finish()
             }
             ReadOutput {
                 attempt,
@@ -500,6 +499,7 @@ impl Local {
             digest: resolved.digest,
             reservation,
             resident: None,
+            unconfirmed_status: None,
             started_at,
             exit: None,
         };

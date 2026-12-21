@@ -288,7 +288,10 @@ impl Cli<'_> {
             .ok_or_else(|| anyhow::anyhow!("missing create"))?;
         // Image-declared extra volumes or a changed mount layout are unsafe.
         ensure!(
-            owned.id == id && owned.mounts == create.mounts && owned.container.started_at.is_none()
+            owned.id == id
+                && owned.mounts == create.mounts
+                && owned.container.started_at.is_none()
+                && owned.container.unconfirmed_status.is_none()
         );
         let start = self.command("start")?.arg(id).output()?;
         ensure!(start.status.success() && std::str::from_utf8(&start.stdout)?.trim() == id);
@@ -361,7 +364,8 @@ impl Cli<'_> {
         for (key, value) in self.labels(attempt, digest) {
             ensure!(label(key)? == &value);
         }
-        let started_at = (state.started_at.year() > 1).then_some(state.started_at);
+        let mut started_at = (state.started_at.year() > 1).then_some(state.started_at);
+        let mut unconfirmed_status = None;
         let exit = match state.status.as_str() {
             "created" if started_at.is_none() => None,
             "running" | "paused" if started_at.is_some() => None,
@@ -370,7 +374,11 @@ impl Cli<'_> {
                 oom: state.oom_killed,
                 finished_at: state.finished_at,
             }),
-            _ => anyhow::bail!("unconfirmed container state"),
+            _ => {
+                started_at = None;
+                unconfirmed_status = Some(state.status);
+                None
+            }
         };
         let resident = if state.pid != 0 && started_at.is_some() && exit.is_none() {
             evidence::resident(state.pid, id)
@@ -387,6 +395,7 @@ impl Cli<'_> {
                 digest: digest.clone(),
                 reservation: reservation.clone(),
                 resident,
+                unconfirmed_status,
                 started_at,
                 exit,
             },

@@ -315,10 +315,13 @@ fn disabled_worker_retains_control_and_reads_until_collection() {
         call(manifest.clone()),
         AgentReply::OutputManifest(OutputManifest {
             attempt,
+            truncated: false,
             files: vec![OutputFile {
                 path: OutputPath::try_from("run/data".to_owned()).unwrap(),
                 size: 3,
-                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+                sha256: Some(
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+                )
             }]
         })
     );

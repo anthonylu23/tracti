@@ -351,10 +351,11 @@ printf abcdef >&2"#,
                 agent.call(OutputManifest { attempt }),
                 AgentReply::OutputManifest(tracti_model::jobs::OutputManifest {
                     attempt,
+                    truncated: false,
                     files: vec![OutputFile {
                         path: path.clone(),
                         size: 5,
-                        sha256: hash(b"hello")
+                        sha256: Some(hash(b"hello"))
                     }]
                 })
             );
@@ -931,4 +932,45 @@ esac
     assert_eq!(d[1].outside_cuda, Some(false));
     assert_eq!(d[1].free_vram, None);
     assert!(status.capabilities.gpu_devices.is_empty());
+}
+
+fn job(attempt: u32, extra: &str) -> Launch {
+    let mut l = launch(1, "true", None, extra);
+    l.attempt.number = attempt;
+    l
+}
+
+fn run_job(a: &Agent, l: &Launch) {
+    let reply = a.call(AgentCommand::Launch(Box::new(l.clone())));
+    assert!(matches!(reply, AgentReply::Launched { .. }), "{reply:?}");
+}
+
+#[test]
+fn manifest_caps_hashes_and_reports_truncation_without_fd_fanout() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    let root = a.path("state/outputs/1");
+    for i in 0..6 {
+        fs::File::create(root.join(format!("file{i}")))
+            .unwrap()
+            .set_len(if i == 5 { 9 << 20 } else { 8 << 20 })
+            .unwrap();
+    }
+    let list = || {
+        serde_json::to_value(a.call(AgentCommand::OutputManifest{attempt:l.attempt})).unwrap()["output_manifest"].clone()
+    };
+    let m = list();
+    let entries = m["files"].as_array().unwrap();
+    assert_eq!(entries.len(), 6);
+    assert!(entries[5]["sha256"].is_null());
+    assert_eq!(
+        entries.iter().filter(|f| f["sha256"].is_string()).count(),
+        4
+    );
+    assert_eq!(m["truncated"], false);
+    for i in 0..4200 {
+        fs::create_dir(root.join(i.to_string())).unwrap();
+    }
+    assert_eq!(list()["truncated"], true);
 }

@@ -105,7 +105,10 @@ pub struct Container {
     pub digest: String,
     pub reservation: Reservation,
     pub resident: Option<u64>,
-    /// None for a container created but never confirmed started.
+    /// Docker reported an indeterminate state. Never infer a start or exit from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_status: Option<String>,
+    /// None when a start cannot be confirmed.
     pub started_at: Option<DateTime<Utc>>,
     pub exit: Option<ExitStatus>,
 }
@@ -220,16 +223,20 @@ impl OutputPath {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OutputFile {
-    /// Relative to this attempt's output directory.
+    /// Relative to this job's output directory.
     pub path: OutputPath,
     pub size: u64,
-    pub sha256: String,
+    /// Omitted when the file or call exceeds the hashing budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OutputManifest {
     pub attempt: AttemptId,
     pub files: Vec<OutputFile>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -276,6 +283,11 @@ pub enum AgentReply {
         present: bool,
     },
     Collected,
+    /// Docker removal succeeded. Retry collection after resolving the filesystem error.
+    OutputCleanupFailed {
+        attempt: AttemptId,
+        errno: Option<i32>,
+    },
     NotFound,
     Refused(PendingReason),
     Invalid,

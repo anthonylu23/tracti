@@ -105,71 +105,85 @@ pub(super) fn secrets(
     Ok((selected, Some(version)))
 }
 
+const CONTAINED: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
+const DIRECTORY: OFlags = OFlags::DIRECTORY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+pub(super) fn outputs(state: &Path, job: JobId) -> io::Result<File> {
+    Ok(openat2(
+        File::open(state)?,
+        format!("outputs/{}", job.0),
+        OFlags::RDONLY | DIRECTORY,
+        Mode::empty(),
+        CONTAINED,
+    )?
+    .into())
+}
+
 fn open(root: &File, path: &OutputPath) -> io::Result<File> {
     Ok(openat2(
         root,
         path.as_str(),
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        CONTAINED,
     )?
     .into())
 }
 
-pub(super) fn manifest(root: &Path, attempt: AttemptId, secrets: &Secrets) -> Result<AgentReply> {
-    let root = File::open(root)?;
-    let mut dirs = vec![(String::new(), root.try_clone()?)];
-    let mut files = Vec::new();
-    let mut budget = MAX_FRAME_BYTES;
-    while let Some((prefix, dir)) = dirs.pop() {
-        for item in Dir::read_from(dir)? {
+pub(super) fn manifest(root: &File, attempt: AttemptId, secrets: &Secrets) -> Result<AgentReply> {
+    let mut list = crate::manifest::Listing::new(attempt);
+    let mut dirs = vec![None];
+    while let Some(prefix) = dirs.pop() {
+        let (prefix, dir) = match prefix {
+            None => (String::new(), Dir::read_from(root)?),
+            Some(path) => (
+                format!("{}/", OutputPath::as_str(&path)),
+                Dir::new(open(root, &path)?)?,
+            ),
+        };
+        for item in dir {
             let item = item?;
             let name = item.file_name().to_str()?;
             if matches!(name, "." | "..") {
                 continue;
             }
+            if !list.visit() {
+                return Ok(list.finish());
+            }
             let path = format!("{prefix}{name}");
             ensure!(!secrets.values().any(|s| path.contains(s)));
             let path = OutputPath::try_from(path).map_err(anyhow::Error::msg)?;
-            let file = open(&root, &path)?;
+            let file = open(root, &path)?;
             let meta = file.metadata()?;
             if meta.is_dir() {
-                ensure!(dirs.len() < 4096);
-                dirs.push((format!("{}/", path.as_str()), file));
+                dirs.push(Some(path));
                 continue;
             }
             ensure!(meta.is_file() && meta.nlink() == 1);
-            // A growing file must not keep the agent hashing forever.
-            let mut hash = Sha256::new();
-            let size = io::copy(&mut file.take(meta.len()), &mut hash)?;
-            ensure!(size == meta.len());
-            let entry = OutputFile {
-                path,
-                size,
-                sha256: format!("{:x}", hash.finalize()),
-            };
-            let Some(left) = budget.checked_sub(serde_json::to_vec(&entry)?.len()) else {
-                return Ok(AgentReply::Invalid);
-            };
-            budget = left;
-            files.push(entry);
+            if !list.add(path, meta.len(), || {
+                let mut hash = Sha256::new();
+                ensure!(io::copy(&mut file.take(meta.len()), &mut hash)? == meta.len());
+                Ok(format!("{:x}", hash.finalize()))
+            })? {
+                return Ok(list.finish());
+            }
         }
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(AgentReply::OutputManifest(OutputManifest {
-        attempt,
-        files,
-    }))
+    Ok(list.finish())
 }
 
 pub(super) fn read_output(
-    root: &Path,
+    root: &File,
     path: OutputPath,
     offset: u64,
     limit: u32,
     secrets: &Secrets,
 ) -> Result<AgentReply> {
-    let Ok(mut file) = open(&File::open(root)?, &path) else {
+    let Ok(mut file) = open(root, &path) else {
         return Ok(AgentReply::NotFound);
     };
     let meta = file.metadata()?;

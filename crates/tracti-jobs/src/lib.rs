@@ -5,6 +5,7 @@ mod docker;
 pub use docker::DockerWorker;
 mod admission;
 mod input;
+mod manifest;
 mod orchestrator;
 mod schedule;
 mod state;

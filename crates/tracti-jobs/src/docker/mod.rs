@@ -279,7 +279,6 @@ impl Session<'_> {
                 if version != *store {
                     return Ok(AgentReply::Refused(PendingReason::Policy));
                 }
-                let path = self.outputs(attempt);
                 match command {
                     Logs { offset, limit, .. } => Ok(AgentReply::Logs(
                         self.cli().logs(&owned, offset, limit, &secrets)?,
@@ -289,8 +288,18 @@ impl Session<'_> {
                         offset,
                         limit,
                         ..
-                    } => files::read_output(&path, relative, offset, limit, &secrets),
-                    _ => files::manifest(&path, attempt, &secrets),
+                    } => files::read_output(
+                        &files::outputs(&self.root, attempt.job)?,
+                        relative,
+                        offset,
+                        limit,
+                        &secrets,
+                    ),
+                    _ => files::manifest(
+                        &files::outputs(&self.root, attempt.job)?,
+                        attempt,
+                        &secrets,
+                    ),
                 }
             }
             _ => Ok(AgentReply::Invalid),
