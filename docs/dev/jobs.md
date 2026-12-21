@@ -54,8 +54,9 @@ background task joins, then two seconds for runtime shutdown. This
 bounds the CLI shutdown waits at six seconds plus scheduling overhead,
 even with an idle socket or an unfinished request. Dropping the owned
 runtime closes remaining connections. An accepted operation may already
-have committed. The companion and scheduler share a stop flag with
-the scheduler's process transport. CLI hosts wake the scheduler and
+have committed. A queued stop message wakes the companion even if
+it has yet to start waiting. The companion, scheduler and jobs HTTP
+handle share one `JobShutdown`. CLI hosts wake the scheduler and
 allow up to one second for its thread to finish. A detached scheduler
 retains the queue lock while its thread or background worker operations remain
 active. A standalone
@@ -84,6 +85,18 @@ After a single byte, a stall, partial line, malformed or oversized reply,
 interruption or abnormal exit gives `Lost`. Shutdown can race a write.
 Classify delivery by the write result. Kill the owned process group on
 interruption, timeout or pipe failure and reap the leader in the background.
+
+Local agent and SSH spawns register the process group under the same
+lock that closes admission and sends SIGKILL at shutdown. This includes
+probes and idle, reusable SSH sessions. No SQLite check or pipe I/O holds
+the lock. A blocked exchange cannot keep its group alive by missing a
+poll. Check leader exit with `waitid(WNOWAIT)`, terminate remaining group
+members and remove the registration before reaping can free the PID.
+CLI queue commands also stop their transport before returning. Remote
+workers and container operations can outlive a disconnected transport.
+On restart inspect durable dispatches and replay any unacknowledged
+upload ranges against the same digest.
+
 Jobs commands share one reaper per process. Reserve one of 128 slots
 before spawning, including live children and those still awaiting reap.
 If the thread cannot start or the slots are full, refuse to spawn. The

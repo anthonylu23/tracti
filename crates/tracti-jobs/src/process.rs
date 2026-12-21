@@ -2,6 +2,7 @@
 pub(crate) mod ssh;
 use crate::{TransportError, Worker};
 use rustix::fs::{OFlags, fcntl_setfl};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
@@ -15,12 +16,98 @@ use std::{
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
-use tracti_tailnet::child::{ManagedChild as Child, SpawnManaged};
+use tracti_tailnet::child::{ManagedChild, SpawnManaged};
+
+/// One lifetime for both the scheduler and the HTTP queue. The lock
+/// covers only spawn, registration and group termination. Neither SQLite
+/// nor a blocking wait for a child can delay shutdown while holding it.
+#[derive(Default)]
+pub struct JobShutdown {
+    pub(crate) stopped: AtomicBool,
+    groups: std::sync::Mutex<std::collections::HashSet<Pid>>,
+}
+
+impl JobShutdown {
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        let groups = self.groups.lock().unwrap();
+        self.stopped.store(true, Ordering::Release);
+        for &group in groups.iter() {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, command: &mut Command) -> Result<Child, TransportError> {
+        let mut groups = self.groups.lock().unwrap();
+        if self.is_stopped() {
+            return Err(TransportError::NotSent);
+        }
+        // Ctrl-C belongs to the foreground client, which issues Stop.
+        let mut leader = command
+            .process_group(0)
+            .spawn_managed()
+            .map_err(|_| TransportError::Unreachable)?;
+        let group = Pid::from_raw(leader.id() as i32).expect("positive child pid");
+        groups.insert(group);
+        Ok(Child {
+            stdin: leader.stdin.take(),
+            stdout: leader.stdout.take(),
+            stderr: leader.stderr.take(),
+            leader,
+            group: Some(group),
+            owner: self.clone(),
+        })
+    }
+}
+
+struct Child {
+    leader: ManagedChild,
+    group: Option<Pid>,
+    owner: Arc<JobShutdown>,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl Child {
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        // Pin the leader's PID until no shutdown path can signal the
+        // group. A successful leader may also leave descendants behind.
+        let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        if let Some(group) = self.group
+            && waitid(WaitId::Pid(group), flags)?.is_none()
+        {
+            return Ok(None);
+        }
+        self.retire();
+        self.leader.try_wait()
+    }
+
+    fn retire(&mut self) {
+        if let Some(group) = self.group.take() {
+            let mut groups = self.owner.groups.lock().unwrap();
+            groups.remove(&group);
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // ManagedChild can reap only after the registration is gone.
+        self.retire();
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Lease(pub crate::store::Store, pub JobNode);
 impl Lease {
     pub fn current(&self) -> bool {
+        #[cfg(feature = "test-deadlines")]
+        crate::pause_fixture("lease");
         self.0.read(|db| db.current(&self.1)).unwrap_or(false)
     }
 }
@@ -60,7 +147,7 @@ impl ExchangeState<'_> {
 pub struct ProcessWorker {
     pub(crate) lease: Option<Lease>,
     executable: PathBuf,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<JobShutdown>,
     #[cfg(test)]
     script: Option<PathBuf>,
 }
@@ -76,7 +163,7 @@ impl ProcessWorker {
         }
     }
 
-    pub(crate) fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown(mut self, shutdown: Arc<JobShutdown>) -> Self {
         self.shutdown = shutdown;
         self
     }
@@ -90,8 +177,6 @@ impl ProcessWorker {
             cmd.arg(script);
         }
         cmd.args(["jobs", "agent"])
-            // Ctrl-C belongs to the foreground client, which issues Stop.
-            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -186,17 +271,6 @@ impl ProcessWorker {
     }
 }
 
-fn terminate(mut child: Child) {
-    // No wait has consumed the leader on this path. Its id cannot
-    // have been reused by another process group.
-    use rustix::process::{Pid, Signal, kill_process_group};
-    if let Some(group) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(group, Signal::KILL);
-    }
-    let _ = child.kill();
-    drop(child);
-}
-
 fn budget(command: &AgentCommand) -> Duration {
     use AgentCommand::*;
     match command {
@@ -223,10 +297,7 @@ impl Worker for ProcessWorker {
         }
         input.push(b'\n');
         let deadline = Instant::now() + budget(&request.command);
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(NotSent);
-        }
-        let child = self.command().spawn_managed().map_err(|_| Unreachable)?;
+        let child = self.shutdown.spawn(&mut self.command())?;
         self.receive(child, &input, deadline, request.request_id)
     }
 }
@@ -243,7 +314,7 @@ impl ProcessWorker {
         // An empty slice is used only when a test has already sent a frame.
         let mut written = input.is_empty();
         let Ok(bytes) = Self::exchange(
-            &self.shutdown,
+            &self.shutdown.stopped,
             false,
             &mut child,
             input,
@@ -254,7 +325,7 @@ impl ProcessWorker {
                 ..Default::default()
             },
         ) else {
-            terminate(child);
+            drop(child);
             return Err(if written {
                 Lost
             } else {
@@ -278,9 +349,28 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn shutdown_stops_an_idle_group_and_prevents_new_spawns() {
+        let owner = Arc::new(JobShutdown::default());
+        let mut child = owner
+            .spawn(Command::new("/usr/bin/sleep").arg("60"))
+            .unwrap();
+        owner.stop();
+        assert!(matches!(
+            owner.spawn(&mut Command::new("/usr/bin/false")),
+            Err(TransportError::NotSent)
+        ));
+        let until = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(owner.groups.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn prewrite_deadline_proves_non_delivery() {
         let worker = ProcessWorker::local("/usr/bin/cat".into());
-        let child = worker.command().spawn_managed().unwrap();
+        let child = worker.shutdown.spawn(&mut worker.command()).unwrap();
         assert_eq!(
             worker.receive(child, b"{}\n", Instant::now(), 0),
             Err(TransportError::NotSent)
@@ -306,7 +396,7 @@ time.sleep(120)
             script: Some(script.clone()),
             shutdown: Default::default(),
         };
-        let child = worker.command().spawn_managed().unwrap();
+        let child = worker.shutdown.spawn(&mut worker.command()).unwrap();
         thread::scope(|scope| {
             let result = scope.spawn(|| {
                 worker.receive(child, b"{", Instant::now() + Duration::from_secs(120), 0)
@@ -315,7 +405,7 @@ time.sleep(120)
                 assert!(!result.is_finished());
                 thread::sleep(Duration::from_millis(1));
             }
-            worker.shutdown.store(true, Ordering::Release);
+            worker.shutdown.stop();
             assert_eq!(result.join().unwrap(), Err(TransportError::Lost));
         });
     }
@@ -339,8 +429,8 @@ time.sleep(60)
             lease: None,
             script: Some(script),
         };
-        let mut child = worker.command().spawn_managed().unwrap();
-        let leader = child.id();
+        let mut child = worker.shutdown.spawn(&mut worker.command()).unwrap();
+        let leader = child.leader.id();
         child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();
         let mut line = String::new();
         use std::io::BufRead;
@@ -435,7 +525,7 @@ mod recovery {
                     .unwrap()
                     .contains("ready")
                 {
-                    let mut child = self.1.command().spawn_managed().unwrap();
+                    let mut child = self.1.shutdown.spawn(&mut self.1.command()).unwrap();
                     let input = serde_json::to_vec(&req).unwrap();
                     child.stdin.as_mut().unwrap().write_all(&input).unwrap();
                     child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();

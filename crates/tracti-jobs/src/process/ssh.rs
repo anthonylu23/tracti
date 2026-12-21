@@ -37,13 +37,13 @@ fn private_key(path: &Path) -> bool {
 struct Endpoint {
     destination: String,
     identity: PathBuf,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<JobShutdown>,
     lease: Option<Lease>,
 }
 
 impl Endpoint {
     fn revoked(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire) || self.lease.as_ref().is_some_and(|l| !l.current())
+        self.shutdown.is_stopped() || self.lease.as_ref().is_some_and(|l| !l.current())
     }
     fn progress(&self) -> ExchangeState<'_> {
         ExchangeState {
@@ -106,13 +106,13 @@ impl Endpoint {
             .arg("--")
             .arg(&self.destination)
             .arg("tracti jobs agent --forced")
-            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if probe { Stdio::piped() } else { Stdio::null() })
-            // Missing local program or identity does not prove a remote
-            // worker is down. Never authorize forced loss on this evidence.
-            .spawn_managed()
+            .stderr(if probe { Stdio::piped() } else { Stdio::null() });
+        // Missing local program or identity does not prove a remote
+        // worker is down. Never authorize forced loss on this evidence.
+        self.shutdown
+            .spawn(&mut command)
             .map_err(|_| TransportError::NotSent)
     }
 
@@ -120,7 +120,7 @@ impl Endpoint {
         let mut child = self.spawn()?;
         let mut written = false;
         match ProcessWorker::exchange(
-            &self.shutdown,
+            &self.shutdown.stopped,
             false,
             &mut child,
             &frame.bytes,
@@ -131,7 +131,7 @@ impl Endpoint {
             Ok(_) if self.revoked() => Err(TransportError::Lost),
             Ok(bytes) => frame.decode(bytes),
             Err(_) => {
-                terminate(child);
+                drop(child);
                 Err(if written {
                     TransportError::Lost
                 } else {
@@ -159,9 +159,7 @@ impl Endpoint {
                     break;
                 }
                 if count == MAX_REQUESTS {
-                    if let Some(child) = session.take() {
-                        terminate(child);
-                    }
+                    session = None;
                     count = 0;
                 }
                 if session.is_none() {
@@ -172,7 +170,7 @@ impl Endpoint {
                 count += 1;
                 let mut written = false;
                 result = ProcessWorker::exchange(
-                    &self.shutdown,
+                    &self.shutdown.stopped,
                     true,
                     session.as_mut().unwrap(),
                     &frame.bytes,
@@ -185,16 +183,13 @@ impl Endpoint {
                 if result.is_ok() {
                     break;
                 }
-                terminate(session.take().unwrap());
+                session = None;
             }
             if self.revoked() {
                 break;
             }
             let _ = tx.send(result);
             idle = Instant::now() + IDLE;
-        }
-        if let Some(child) = session {
-            terminate(child);
         }
     }
 }
@@ -247,7 +242,7 @@ impl SshWorker {
     pub(crate) fn new(
         dir: &Path,
         destination: &str,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Arc<JobShutdown>,
         lease: Option<Lease>,
     ) -> Self {
         Self {
@@ -345,13 +340,14 @@ mod tests {
 
     #[test]
     fn multiple_frames_in_a_reused_session_are_rejected() {
-        let mut child = Command::new("/usr/bin/python3")
-            .arg("-c")
-            .arg("import os,sys; sys.stdin.readline(); os.write(1,b'{}\\n{}\\n')")
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn_managed()
+        let mut child = Arc::new(JobShutdown::default())
+            .spawn(
+                Command::new("/usr/bin/python3")
+                    .arg("-c")
+                    .arg("import os,sys; sys.stdin.readline(); os.write(1,b'{}\\n{}\\n')")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            )
             .unwrap();
         let error = ProcessWorker::exchange(
             &AtomicBool::new(false),
@@ -363,20 +359,27 @@ mod tests {
             &mut ExchangeState::default(),
         )
         .unwrap_err();
-        terminate(child);
+        drop(child);
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn refused_pipe_before_first_byte_and_shutdown_after_delivery_are_distinct() {
         for refused in [true, false] {
-            let mut child=Command::new("/usr/bin/python3")
-                .arg("-c").arg(if refused {
-                    "import os,time; os.close(0); print('!',flush=True); time.sleep(600)"
-                } else {
-                    "import sys,time; assert sys.stdin.readline()=='{}\\n'; print('!',flush=True); time.sleep(600)"
-                })
-                .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn_managed().unwrap();
+            let script = if refused {
+                "import os,time; os.close(0); print('!',flush=True); time.sleep(600)"
+            } else {
+                "import sys,time; assert sys.stdin.readline()=='{}\\n'; print('!',flush=True); time.sleep(600)"
+            };
+            let mut child = Arc::new(JobShutdown::default())
+                .spawn(
+                    Command::new("/usr/bin/python3")
+                        .arg("-c")
+                        .arg(script)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped()),
+                )
+                .unwrap();
             let mut written = false;
             if !refused {
                 child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();
@@ -405,7 +408,7 @@ mod tests {
                 &mut ExchangeState::default(),
             )
             .unwrap_err();
-            terminate(child);
+            drop(child);
             assert_eq!(written, !refused);
             assert_eq!(
                 error.kind(),
@@ -472,10 +475,12 @@ mod tests {
     #[test]
     fn delayed_previous_reply_cannot_advance_the_next_frame() {
         // The peer emits the extra copy only after it sees request two.
-        let mut child = Command::new("/usr/bin/python3")
-            .args([
-                "-c",
-                r#"
+        let mut child = Arc::new(JobShutdown::default())
+            .spawn(
+                Command::new("/usr/bin/python3")
+                    .args([
+                        "-c",
+                        r#"
 import sys
 first=sys.stdin.buffer.readline()
 sys.stdout.buffer.write(first)
@@ -484,11 +489,10 @@ assert sys.stdin.buffer.readline()
 sys.stdout.buffer.write(first)
 sys.stdout.buffer.flush()
 "#,
-            ])
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn_managed()
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+            )
             .unwrap();
         for id in 1..=2 {
             let mut bytes = serde_json::to_vec(&AgentResponse {
@@ -521,6 +525,6 @@ sys.stdout.buffer.flush()
                 assert_eq!(frame.decode(reply), Err(TransportError::Lost));
             }
         }
-        terminate(child);
+        drop(child);
     }
 }

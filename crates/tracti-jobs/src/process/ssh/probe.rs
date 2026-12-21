@@ -108,16 +108,12 @@ impl Endpoint {
         let mut bytes = serde_json::to_vec(&hello).ok()?;
         bytes.push(b'\n');
         let mut child = self.spawn_for(true).ok()?;
-        let mut reaped = false;
         let result = self.observe(
             &mut child,
             &bytes,
             end.min(Instant::now() + Duration::from_secs(15)),
-            &mut reaped,
         );
-        if !reaped {
-            terminate(child);
-        }
+        drop(child);
         result.ok().flatten().filter(|_| !self.revoked())
     }
 
@@ -126,7 +122,6 @@ impl Endpoint {
         child: &mut Child,
         hello: &[u8],
         end: Instant,
-        reaped: &mut bool,
     ) -> io::Result<Option<LossEvidence>> {
         let mut input = child.stdin.take().unwrap();
         let mut out = child.stdout.take().unwrap();
@@ -169,7 +164,6 @@ impl Endpoint {
                 && finished
                 && let Some(status) = child.try_wait()?
             {
-                *reaped = true;
                 return Ok((marker.is_empty()
                     && status.code() == Some(255)
                     && host_key_failure(&diagnostics))
@@ -180,7 +174,6 @@ impl Endpoint {
                 // authentication. Require the whole marker, a live session
                 // and no other stdout, including bytes queued at expiry.
                 if let Some(_status) = child.try_wait()? {
-                    *reaped = true;
                     return Ok(None);
                 }
                 return Ok((delivered

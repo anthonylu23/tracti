@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
@@ -51,7 +51,8 @@ pub struct Queue {
     serving: bool,
     waiting: Mutex<BTreeMap<String, usize>>,
     scheduler: File,
-    pub(crate) shutdown: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) shutdown: Arc<crate::JobShutdown>,
     pub(crate) directory: std::path::PathBuf,
     pub(crate) retention_secs: Option<u32>,
     pub(crate) local: Option<std::path::PathBuf>,
@@ -148,6 +149,7 @@ impl Orchestrator {
             serving: false,
             waiting: Mutex::default(),
             scheduler,
+            #[cfg(target_os = "linux")]
             shutdown: Arc::default(),
             directory: directory.canonicalize().map_err(ApiError::internal)?,
             retention_secs: None,
@@ -191,14 +193,25 @@ impl Orchestrator {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn set_local(&mut self, path: std::path::PathBuf, shutdown: Arc<AtomicBool>) {
+    pub(crate) fn set_local(
+        &mut self,
+        path: std::path::PathBuf,
+        shutdown: Arc<crate::JobShutdown>,
+    ) {
         let q = Arc::get_mut(&mut self.0).unwrap();
         q.local = Some(path);
         q.shutdown = shutdown;
         q.store.1 = true;
     }
     fn stopping(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        #[cfg(target_os = "linux")]
+        {
+            self.shutdown.is_stopped()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn enrolled(&self, name: &str, id: &str) -> ApiResult<JobNode> {

@@ -1,6 +1,6 @@
 //! Linux single-machine host. The database remains the only work queue.
 //! An empty local datagram is just a hint to inspect it sooner.
-use crate::Orchestrator;
+use crate::{JobShutdown, Orchestrator};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -176,7 +176,7 @@ impl LocalJobs {
         self.open_with_shutdown(Arc::default())
     }
 
-    pub fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
+    pub fn open_with_shutdown(&self, shutdown: Arc<JobShutdown>) -> ApiResult<Orchestrator> {
         let s = &self.settings;
         if s.controller_id.trim().is_empty() || s.controller_id.contains('\0') {
             return Err(ApiError::invalid(
@@ -218,7 +218,10 @@ impl LocalJobs {
     }
 
     /// Share the companion's stop signal from the very first exchange.
-    pub fn foreground_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<ForegroundHost> {
+    pub fn foreground_with_shutdown(
+        &self,
+        shutdown: Arc<JobShutdown>,
+    ) -> ApiResult<ForegroundHost> {
         if !self.enabled() {
             return Err(ApiError::invalid("set orchestrator.enabled in jobs.toml"));
         }
@@ -341,7 +344,7 @@ fn wait(socket: &UnixDatagram) -> io::Result<()> {
 
 pub struct SchedulerHost {
     directory: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: Arc<JobShutdown>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -354,11 +357,13 @@ impl SchedulerHost {
         let directory = queue.directory.clone();
         let socket = listen(&directory, interval).ok();
         let stop = queue.shutdown.clone();
-        let stopped = stop.clone();
+        let shutdown = stop.clone();
         let handle = thread::Builder::new()
             .name("jobs-scheduler".into())
             .spawn(move || {
-                run_loop(&stopped, socket.as_ref(), interval, || queue.tick());
+                run_loop(&shutdown.stopped, socket.as_ref(), interval, || {
+                    queue.tick()
+                });
                 if socket.is_some() {
                     let _ = fs::remove_file(queue.directory.join("wake.sock"));
                 }
@@ -372,7 +377,7 @@ impl SchedulerHost {
     }
 
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         wake(&self.directory);
         if let Some(handle) = &self.handle {
             handle.thread().unpark();

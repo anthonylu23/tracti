@@ -85,6 +85,9 @@ impl Fixture {
             .env_clear()
             .current_dir(self.path("code"))
             .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("TRACTI_SSH", "/usr/bin/false")
             .env("GIT_CEILING_DIRECTORIES", self.dir.path())
             .env(
                 "PATH",
@@ -1084,4 +1087,56 @@ fn token_creation_and_rotation_explain_refresh_on_stderr() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("moment"));
         assert!(!result.stderr.windows(64).any(|s| s == &result.stdout[..64]));
     }
+}
+
+#[test]
+fn serve_shutdown_owns_blocked_launch_and_replays_interrupted_upload() {
+    shutdown_during_launch(false);
+}
+
+#[test]
+fn serve_shutdown_owns_blocked_ssh_and_replays_interrupted_upload() {
+    shutdown_during_launch(true);
+}
+
+fn shutdown_during_launch(ssh: bool) {
+    let f = Fixture::new(false);
+    let transport = if ssh {
+        // Exercise the SSH spawn and lease path with a local stand-in.
+        drop(f.api());
+        f.write("state/orchestrator/jobs_ed25519", "fixture");
+        fs::set_permissions(
+            f.path("state/orchestrator/jobs_ed25519"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        f.write("fake-ssh", "#!/usr/bin/python3\nimport os,sys\nassert sys.argv[-2]=='fake@box'\ncli=os.environ['FIXTURE_CLI']\nos.execv(cli,[cli,'jobs','agent'])\n");
+        let fake = f.path("fake-ssh");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            f.cmd(&["nodes", "add", "remote", "--ssh", "fake@box"])
+                .env("TRACTI_SSH", &fake)
+                .env("FIXTURE_CLI", CLI)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fake
+    } else {
+        f.enroll();
+        PathBuf::from("/usr/bin/false")
+    };
+    f.json(&["submit", "-f", "image.yaml"]);
+    fs::remove_file(f.path("usage.db")).unwrap();
+    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
+    let status = f
+        .env(Command::new("/usr/bin/python3"))
+        .args(["-B", "-c", include_str!("jobs_shutdown.py"), CLI])
+        .env("TRACTI_SSH", transport)
+        .env("FIXTURE_CLI", CLI)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

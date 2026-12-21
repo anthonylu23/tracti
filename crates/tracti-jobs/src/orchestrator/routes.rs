@@ -10,7 +10,7 @@ pub(super) struct Remote {
     links: Mutex<BTreeMap<i64, Arc<SshWorker>>>,
     inspections: Mutex<BTreeMap<i64, Inspection>>,
     deliveries: Mutex<BTreeMap<String, InFlight>>,
-    distributed: AtomicBool,
+    distributed: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_os = "linux")]

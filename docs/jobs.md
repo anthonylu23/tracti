@@ -66,7 +66,9 @@ requirements](#more-than-one-machine) before creating one.
 With job routes published, the server allows up to six seconds plus
 scheduling overhead for shutdown on SIGTERM or Ctrl-C, even with an
 unfinished request. Check job state before retrying an interrupted
-operation. Without published routes, usage requests drain to completion.
+operation. Shutdown stops local agent and SSH processes. Containers can
+keep running until the scheduler reconciles them after restart. Without
+published routes, usage requests drain to completion.
 A missing, unreadable or invalid jobs configuration produces one jobs
 diagnostic. Usage stays available. If a foreground run owns the queue,
 the server keeps trying

@@ -12,8 +12,7 @@ use std::{
 };
 use submit::Input;
 use tracti_client::jobs_config::{self, clean};
-use tracti_jobs::LocalJobs;
-use tracti_jobs::{DockerWorker, TransportError, Worker};
+use tracti_jobs::{DockerWorker, JobShutdown, LocalJobs, TransportError, Worker};
 use tracti_model::jobs::*;
 
 #[derive(clap::Subcommand, Debug)]
@@ -179,14 +178,14 @@ fn state_path() -> Result<PathBuf> {
 // Jobs are an optional companion. Even opening its database can block
 // on another writer, so keep all initialization off the HTTP runtime.
 pub struct Companion {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::Thread,
+    stop: Arc<JobShutdown>,
+    wake: std::sync::mpsc::Sender<()>,
     finished: std::sync::mpsc::Receiver<()>,
 }
 impl Drop for Companion {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.thread.unpark();
+        self.stop.stop();
+        let _ = self.wake.send(());
         // Initialization itself can be stuck behind a database writer.
         let _ = self
             .finished
@@ -194,7 +193,8 @@ impl Drop for Companion {
     }
 }
 fn companion(
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<JobShutdown>,
+    wake: std::sync::mpsc::Receiver<()>,
     routes: tracti_server::JobRoutes,
 ) -> Result<()> {
     let (root, config) = (state_path()?, config_path()?);
@@ -223,35 +223,43 @@ fn companion(
     if !host.owns_queue() {
         eprintln!("tracti jobs: another scheduler owns this jobs.db, retrying in background");
     }
-    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+    // The stop message stays queued even if shutdown races startup
+    // or the companion is still acquiring the scheduler lock.
+    while !stop.is_stopped() {
         if host.owns_queue() {
-            std::thread::park();
-        } else {
-            std::thread::park_timeout(std::time::Duration::from_millis(500));
-            if !stop.load(std::sync::atomic::Ordering::Acquire) {
-                host.poll()?;
-            }
+            let _ = wake.recv();
+            break;
+        }
+        if !matches!(
+            wake.recv_timeout(std::time::Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+        if !stop.is_stopped() {
+            host.poll()?;
         }
     }
     Ok(())
 }
 
 pub fn scheduler(routes: tracti_server::JobRoutes) -> Result<Option<Companion>> {
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(JobShutdown::default());
+    let (wake, receive) = std::sync::mpsc::channel();
     let stopped = stop.clone();
     let (done, finished) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("jobs-companion".into())
         .spawn(move || {
-            if let Err(err) = companion(stopped, routes) {
+            if let Err(err) = companion(stopped, receive, routes) {
                 eprintln!("tracti jobs: scheduler disabled ({err})");
             }
             let _ = done.send(());
         });
     Ok(match worker {
-        Ok(thread) => Some(Companion {
+        Ok(_) => Some(Companion {
             stop,
-            thread: thread.thread().clone(),
+            wake,
             finished,
         }),
         Err(_) => {
@@ -337,7 +345,12 @@ fn configured(
         if !json || matches!(action, Action::Run { .. }) {
             eprintln!("tracti jobs: local orchestrator");
         }
-        return client(Some(&local), &local.open()?, action, json, None);
+        let shutdown = Arc::new(JobShutdown::default());
+        let api = local.open_with_shutdown(shutdown.clone())?;
+        let result = client(Some(&local), &api, action, json, None);
+        // A reusable SSH session may be idle on its own thread.
+        shutdown.stop();
+        return result;
     }
     let worker = DockerWorker::new(state()?, config);
     match action {

@@ -113,6 +113,8 @@ impl Orchestrator {
                     ApiError::invalid("unexpected artifact offset or conflicting bytes").into(),
                 );
             }
+            #[cfg(all(target_os = "linux", feature = "test-deadlines"))]
+            crate::pause_fixture("upload");
             if *last {
                 if let Err(e) = verify(&mut file, sha256, check) {
                     fs::remove_file(partial)?;
