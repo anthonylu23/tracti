@@ -20,7 +20,7 @@ impl Orchestrator {
                 .find(|n| n.worker_id == a.worker_id)
                 .ok_or_else(|| ApiError::unavailable("worker is no longer enrolled").into())
         })?;
-        self.call(&node.name, Some(&node.worker_id), command)
+        self.call(&node, command)
             .map_err(|_| ApiError::unavailable("worker request failed"))
     }
 
@@ -68,9 +68,23 @@ impl Orchestrator {
     // Only the last attempt can have created a container. Its predecessors
     // were never sent or fenced before launch. Collect also retires outputs.
     pub(super) fn collect_job(&self, id: JobId) -> ApiResult<()> {
-        let (record, state) = self
-            .store
-            .read(|db| Ok((db.get(id)?, db.collection(id)?)))?;
+        self.collect_bound(id, None)
+    }
+    fn collect_bound(&self, id: JobId, expected: Option<&JobNode>) -> ApiResult<()> {
+        let (record, state, route) = self.store.read(|db| {
+            let record = db.get(id)?;
+            let nodes = db.nodes()?;
+            let node = record
+                .attempts
+                .last()
+                .and_then(|a| nodes.into_iter().find(|n| n.worker_id == a.worker_id));
+            if let Some(n) = expected
+                && !db.current(n)?
+            {
+                return Err(ApiError::unavailable("collection enrollment changed").into());
+            }
+            Ok((record, db.collection(id)?, node))
+        })?;
         if !terminal(record.job.state) || record.attempts.iter().any(|a| a.fence_pending) {
             return Err(ApiError::invalid(
                 "job has not finished or has a pending fence",
@@ -88,7 +102,13 @@ impl Orchestrator {
                 attempt: a.id,
                 digest: a.digest.clone(),
             };
-            match self.retained_call(a.id, cmd)? {
+            let node = route
+                .as_ref()
+                .ok_or_else(|| ApiError::unavailable("worker no longer enrolled"))?;
+            match self
+                .call(node, cmd)
+                .map_err(|_| ApiError::unavailable("collection unconfirmed"))?
+            {
                 AgentReply::Collected => (),
                 AgentReply::OutputCleanupFailed { attempt, errno } if attempt == a.id => {
                     result = Collection::OutputCleanupFailed { errno }
@@ -96,7 +116,14 @@ impl Orchestrator {
                 _ => return Err(ApiError::unavailable("collection unconfirmed")),
             }
         }
-        self.store.tx(|db| db.set_collection(id, result))?;
+        self.store.tx(|db| {
+            if let Some(n) = route
+                && !db.current(&n)?
+            {
+                return Err(ApiError::unavailable("obsolete collection reply").into());
+            }
+            db.set_collection(id, result)
+        })?;
         if result != Collection::Collected {
             return Err(ApiError::unavailable(
                 "worker output cleanup failed, will retry",
@@ -105,7 +132,7 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub(super) fn expire(&self) -> ApiResult<()> {
+    pub(super) fn expire(&self, node: Option<&JobNode>, parallel: bool) -> ApiResult<()> {
         let Some(retention) = self.retention_secs else {
             return Ok(());
         };
@@ -116,9 +143,24 @@ impl Orchestrator {
             if self.stopping() {
                 break;
             }
+            if parallel {
+                let route = self.store.read(|db| {
+                    Ok(db
+                        .batch_record(id)?
+                        .and_then(|r| r.attempts.last().cloned())
+                        .filter(|a| a.refusal.is_none() && a.state != AttemptState::NotSent)
+                        .map(|a| a.worker_id))
+                })?;
+                if route.as_deref() != node.map(|n| n.worker_id.as_str()) {
+                    continue;
+                }
+                if node.is_some_and(|n| !self.current(n)) {
+                    break;
+                }
+            }
             // A disconnected worker or an ongoing cleanup cannot prevent
             // reconciliation and dispatch of other jobs.
-            if self.collect_job(id).is_err() {
+            if self.collect_bound(id, node).is_err() {
                 eprintln!("tracti jobs: collection pending for job {}", id.0);
             }
         }

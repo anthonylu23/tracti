@@ -1,6 +1,6 @@
 //! Linux single-machine host. The database remains the only work queue.
 //! An empty local datagram is just a hint to inspect it sooner.
-use crate::{Orchestrator, ProcessWorker};
+use crate::Orchestrator;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -206,12 +206,10 @@ impl LocalJobs {
         }) {
             return Err(ApiError::invalid("invalid stored jobs route"));
         }
-        q.store.1 = true;
-        q.shutdown = shutdown;
-        q.local = Some(Arc::new(
-            ProcessWorker::local(std::env::current_exe().map_err(ApiError::internal)?)
-                .with_shutdown(q.shutdown.clone()),
-        ));
+        q.set_local(
+            std::env::current_exe().map_err(ApiError::internal)?,
+            shutdown,
+        );
         Ok(q)
     }
 

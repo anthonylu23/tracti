@@ -151,7 +151,7 @@ impl Orchestrator {
 
     fn stage(&self, node: &JobNode, hash: &str) -> Result<(), PendingReason> {
         use PendingReason::{ArtifactMissing, ProtocolMismatch};
-        let call = |cmd| self.call(&node.name, Some(&node.worker_id), cmd);
+        let call = |cmd| self.call(node, cmd);
         match call(AgentCommand::HasArtifact {
             sha256: hash.into(),
         })? {
@@ -191,6 +191,7 @@ impl Orchestrator {
     // through the upload must leave no attempt to reconcile.
     pub(super) fn stage_queued(&self, fleet: &mut Fleet) -> ApiResult<()> {
         let (records, nodes) = self.store.read(|db| Ok((db.records()?, db.nodes()?)))?;
+        retain_current(fleet, &nodes);
         for record in &records {
             if self.stopping() {
                 break;

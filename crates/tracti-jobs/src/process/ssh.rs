@@ -37,14 +37,23 @@ struct Endpoint {
     destination: String,
     identity: PathBuf,
     shutdown: Arc<AtomicBool>,
+    lease: Option<Lease>,
 }
 
 impl Endpoint {
+    fn revoked(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || self.lease.as_ref().is_some_and(|l| !l.current())
+    }
+    fn progress(&self) -> ExchangeState<'_> {
+        ExchangeState {
+            lease: self.lease.as_ref(),
+            #[cfg(feature = "test-deadlines")]
+            expiry: std::env::var_os("TRACTI_TEST_SSH_EXPIRY").map(Into::into),
+            ..Default::default()
+        }
+    }
     fn spawn(&self) -> Result<Child, TransportError> {
-        if !valid(&self.destination)
-            || !private_key(&self.identity)
-            || self.shutdown.load(Ordering::Acquire)
-        {
+        if !valid(&self.destination) || !private_key(&self.identity) || self.revoked() {
             return Err(TransportError::NotSent);
         }
         let program = std::env::var_os("TRACTI_SSH").unwrap_or_else(|| "ssh".into());
@@ -105,7 +114,9 @@ impl Endpoint {
             &frame.bytes,
             &mut written,
             frame.deadline,
+            &mut self.progress(),
         ) {
+            Ok(_) if self.revoked() => Err(TransportError::Lost),
             Ok(bytes) => frame.decode(bytes),
             Err(_) => {
                 terminate(child);
@@ -121,14 +132,20 @@ impl Endpoint {
     fn bulk(&self, rx: mpsc::Receiver<Exchange>) {
         let mut session = None;
         let mut count = 0;
-        while let Ok((frame, tx)) = rx.recv_timeout(IDLE) {
-            if self.shutdown.load(Ordering::Acquire) {
-                break;
-            }
+        let mut idle = Instant::now() + IDLE;
+        while !self.revoked() && Instant::now() < idle {
+            let (frame, tx) = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(pair) => pair,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
             // Only the three idempotent operations below get here. On
             // loss retry exactly the same bytes, including the offset.
             let mut result = Err(TransportError::NotSent);
             for _ in 0..2 {
+                if Instant::now() >= frame.deadline || self.revoked() {
+                    break;
+                }
                 if count == MAX_REQUESTS {
                     if let Some(child) = session.take() {
                         terminate(child);
@@ -148,7 +165,8 @@ impl Endpoint {
                     session.as_mut().unwrap(),
                     &frame.bytes,
                     &mut written,
-                    Instant::now() + frame.timeout,
+                    frame.deadline,
+                    &mut self.progress(),
                 )
                 .map_err(|_| TransportError::Lost)
                 .and_then(|bytes| frame.decode(bytes));
@@ -157,7 +175,11 @@ impl Endpoint {
                 }
                 terminate(session.take().unwrap());
             }
+            if self.revoked() {
+                break;
+            }
             let _ = tx.send(result);
+            idle = Instant::now() + IDLE;
         }
         if let Some(child) = session {
             terminate(child);
@@ -173,7 +195,6 @@ struct Frame {
     bytes: Vec<u8>,
     hello: bool,
     deadline: Instant,
-    timeout: Duration,
 }
 
 impl Frame {
@@ -210,12 +231,18 @@ pub(crate) struct SshWorker {
 }
 
 impl SshWorker {
-    pub(crate) fn new(dir: &Path, destination: &str, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        dir: &Path,
+        destination: &str,
+        shutdown: Arc<AtomicBool>,
+        lease: Option<Lease>,
+    ) -> Self {
         Self {
             endpoint: Endpoint {
                 destination: destination.into(),
                 identity: dir.join(KEY),
                 shutdown,
+                lease,
             },
             session: Mutex::default(),
             failures: Mutex::new((0, Instant::now())),
@@ -224,33 +251,77 @@ impl SshWorker {
 
     fn chunk(&self, frame: Frame) -> Reply {
         let (tx, rx) = mpsc::channel();
+        let deadline = frame.deadline;
         let mut exchange = (frame, tx);
-        let mut slot = self.session.lock().unwrap();
-        if let Some(sender) = slot.as_ref() {
-            match sender.send(exchange) {
-                Ok(()) => {
-                    drop(slot);
-                    return rx.recv().unwrap_or(Err(TransportError::Lost));
+        loop {
+            if Instant::now() >= deadline || self.endpoint.revoked() {
+                return Err(TransportError::NotSent);
+            }
+            let mut slot = self.session.lock().unwrap();
+            if slot.is_none() {
+                let (sender, requests) = mpsc::sync_channel(8);
+                let endpoint = self.endpoint.clone();
+                thread::Builder::new()
+                    .name("jobs-ssh".into())
+                    .spawn(move || endpoint.bulk(requests))
+                    .map_err(|_| TransportError::NotSent)?;
+                *slot = Some(sender);
+            }
+            match slot.as_ref().unwrap().try_send(exchange) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(e)) => {
+                    *slot = None;
+                    exchange = e;
                 }
-                Err(e) => exchange = e.0, // idle session closed before accepting
+                Err(mpsc::TrySendError::Full(e)) => {
+                    exchange = e;
+                    drop(slot);
+                    thread::sleep(Duration::from_millis(2));
+                }
             }
         }
-        let (sender, requests) = mpsc::sync_channel(0);
-        let endpoint = self.endpoint.clone();
-        thread::Builder::new()
-            .name("jobs-ssh".into())
-            .spawn(move || endpoint.bulk(requests))
-            .map_err(|_| TransportError::NotSent)?;
-        sender.send(exchange).map_err(|_| TransportError::NotSent)?;
-        *slot = Some(sender);
-        drop(slot);
-        rx.recv().unwrap_or(Err(TransportError::Lost))
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Err(TransportError::Lost))
     }
 }
 
 impl Worker for SshWorker {
+    fn unreachable(&self, hello: AgentRequest) -> bool {
+        // Only a fresh SSH connection failure or timeout without any
+        // response qualifies. Never infer this from a failed launch.
+        let end = Instant::now() + Duration::from_secs(15);
+        let Ok(mut data) = serde_json::to_vec(&hello) else {
+            return false;
+        };
+        data.push(b'\n');
+        let Ok(mut child) = self.endpoint.spawn() else {
+            return false;
+        };
+        let mut state = self.endpoint.progress();
+        state.probe = true;
+        let mut sent = false;
+        let result = ProcessWorker::exchange(
+            &self.endpoint.shutdown,
+            false,
+            &mut child,
+            &data,
+            &mut sent,
+            end,
+            &mut state,
+        );
+        let timeout = result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+            && state.expired(end);
+        if result.is_err() {
+            terminate(child)
+        }
+        !state.response && !self.endpoint.revoked() && (timeout || state.exit == Some(255))
+    }
+
     fn call(&self, request: AgentRequest) -> Reply {
         use AgentCommand::*;
+        let end = Instant::now() + budget(&request.command);
         let hello = matches!(request.command, Hello);
         if !hello && Instant::now() < self.failures.lock().unwrap().1 {
             return Err(TransportError::NotSent);
@@ -260,13 +331,11 @@ impl Worker for SshWorker {
             return Err(TransportError::InvalidFrame);
         }
         bytes.push(b'\n');
-        let timeout = budget(&request.command);
         let frame = Frame {
             id: request.request_id,
             bytes,
             hello,
-            deadline: Instant::now() + timeout,
-            timeout,
+            deadline: end,
         };
         let result = match request.command {
             Logs { .. } | ReadOutput { .. } | PutArtifact { .. } => self.chunk(frame),
@@ -289,6 +358,30 @@ impl Worker for SshWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_frames_in_a_reused_session_are_rejected() {
+        let mut child = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg("import os,sys; sys.stdin.readline(); os.write(1,b'{}\\n{}\\n')")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let error = ProcessWorker::exchange(
+            &AtomicBool::new(false),
+            true,
+            &mut child,
+            b"{}\n",
+            &mut false,
+            Instant::now() + Duration::from_secs(600),
+            &mut ExchangeState::default(),
+        )
+        .unwrap_err();
+        terminate(child);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn refused_pipe_before_first_byte_and_shutdown_after_delivery_are_distinct() {
@@ -325,6 +418,7 @@ mod tests {
                 b"{}\n",
                 &mut written,
                 deadline,
+                &mut ExchangeState::default(),
             )
             .unwrap_err();
             terminate(child);

@@ -16,7 +16,51 @@ use std::{
 };
 use tracti_model::jobs::*;
 
+#[derive(Clone)]
+pub(crate) struct Lease(pub crate::store::Store, pub JobNode);
+impl Lease {
+    pub fn current(&self) -> bool {
+        self.0.read(|db| db.current(&self.1)).unwrap_or(false)
+    }
+}
+
+#[derive(Default)]
+struct ExchangeState<'a> {
+    lease: Option<&'a Lease>,
+    response: bool,
+    probe: bool,
+    exit: Option<i32>,
+    #[cfg(feature = "test-deadlines")]
+    expiry: Option<PathBuf>,
+}
+impl ExchangeState<'_> {
+    fn expired(&self, end: Instant) -> bool {
+        #[cfg(feature = "test-deadlines")]
+        if self.expiry.as_ref().is_some_and(|p| p.exists()) {
+            return true;
+        }
+        Instant::now() >= end
+    }
+    // Interlock one nonblocking pipe write with route removal, including
+    // removal by another process. Never sleep or wait for the agent in SQL.
+    fn write(&self, mut write: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        let Some(lease) = self.lease else {
+            return write();
+        };
+        lease
+            .0
+            .tx(|db| {
+                if !db.current(&lease.1)? {
+                    return Ok(Err(io::ErrorKind::NotConnected.into()));
+                }
+                Ok(write())
+            })
+            .map_err(io::Error::other)?
+    }
+}
+
 pub struct ProcessWorker {
+    pub(crate) lease: Option<Lease>,
     executable: PathBuf,
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]
@@ -27,6 +71,7 @@ impl ProcessWorker {
     pub fn local(executable: PathBuf) -> Self {
         Self {
             executable,
+            lease: None,
             shutdown: Default::default(),
             #[cfg(test)]
             script: None,
@@ -62,6 +107,7 @@ impl ProcessWorker {
         mut input: &[u8],
         written: &mut bool,
         deadline: Instant,
+        state: &mut ExchangeState<'_>,
     ) -> io::Result<Vec<u8>> {
         let mut writer = child.stdin.take().expect("piped stdin");
         let mut reader = child.stdout.take().expect("piped stdout");
@@ -71,10 +117,17 @@ impl ProcessWorker {
         let mut buf = [0; 8192];
         let mut eof = false;
         while !input.is_empty() {
-            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if shutdown.load(Ordering::Acquire) || state.expired(deadline) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            match writer.write(input) {
+            match state.write(|| {
+                if state.expired(deadline) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let n = writer.write(input)?;
+                *written |= n > 0;
+                Ok(n)
+            }) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     *written = true;
@@ -83,6 +136,7 @@ impl ProcessWorker {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
+                Err(e) if state.probe && e.kind() == io::ErrorKind::BrokenPipe => break,
                 Err(e) => return Err(e),
             }
         }
@@ -92,12 +146,20 @@ impl ProcessWorker {
         } else {
             drop(writer);
         }
-        while !shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
+        let mut check = Instant::now() + Duration::from_millis(50);
+        while !shutdown.load(Ordering::Acquire) && !state.expired(deadline) {
+            if Instant::now() >= check {
+                if state.lease.is_some_and(|l| !l.current()) {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                check = Instant::now() + Duration::from_millis(50);
+            }
             if !eof {
                 match reader.read(&mut buf) {
                     Ok(0) if keep_open => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(0) => eof = true,
                     Ok(n) => {
+                        state.response = true;
                         if output.len() + n > MAX_FRAME_BYTES + 1 {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
@@ -116,6 +178,7 @@ impl ProcessWorker {
                 }
             }
             if eof && let Some(status) = child.try_wait()? {
+                state.exit = status.code();
                 if status.success() && output.pop() == Some(b'\n') && !output.contains(&b'\n') {
                     return Ok(output);
                 }
@@ -191,6 +254,10 @@ impl ProcessWorker {
             input,
             &mut written,
             deadline,
+            &mut ExchangeState {
+                lease: self.lease.as_ref(),
+                ..Default::default()
+            },
         ) else {
             terminate(child);
             return Err(if written {
@@ -199,6 +266,9 @@ impl ProcessWorker {
                 TransportError::NotSent
             });
         };
+        if self.lease.as_ref().is_some_and(|l| !l.current()) {
+            return Err(Lost);
+        }
         let response: AgentResponse = serde_json::from_slice(&bytes).map_err(|_| Lost)?;
         if response.protocol != JOBS_AGENT_PROTOCOL || response.request_id != request_id {
             return Err(Lost);
@@ -237,6 +307,7 @@ time.sleep(120)
         .unwrap();
         let worker = ProcessWorker {
             executable: "/usr/bin/python3".into(),
+            lease: None,
             script: Some(script.clone()),
             shutdown: Default::default(),
         };
@@ -270,6 +341,7 @@ time.sleep(60)
         let worker = ProcessWorker {
             executable: "/usr/bin/python3".into(),
             shutdown: Default::default(),
+            lease: None,
             script: Some(script),
         };
         let mut child = worker.command().spawn().unwrap();
@@ -318,6 +390,7 @@ time.sleep(60)
         let agent = ProcessWorker {
             executable: "/usr/bin/python3".into(),
             shutdown: Default::default(),
+            lease: None,
             script: Some(dir.path().join("agent")),
         };
         for body in [
@@ -417,6 +490,7 @@ with open(sys.argv[0]+'.fds','w') as out:
             )
             .unwrap();
             let process = ProcessWorker {
+                lease: None,
                 script: Some(script.clone()),
                 executable: "/usr/bin/python3".into(),
                 shutdown: Default::default(),

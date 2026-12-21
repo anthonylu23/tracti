@@ -52,7 +52,8 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
      UPDATE queue SET enrollment=coalesce((SELECT max(generation) FROM nodes),0);",
 ];
 
-pub(crate) struct Store(Mutex<Connection>, pub(crate) bool);
+#[derive(Clone)]
+pub(crate) struct Store(std::sync::Arc<Mutex<Connection>>, pub(crate) bool);
 pub(crate) struct Db<'a>(&'a Connection, bool);
 pub(crate) type Cursors = BTreeMap<Priority, String>;
 
@@ -86,7 +87,7 @@ impl Store {
         let owner: String = tx.query_one("SELECT controller FROM queue", [], |r| r.get(0))?;
         ensure!(owner == controller, "controller mismatch");
         tx.commit()?;
-        Ok(Self(Mutex::new(db), false))
+        Ok(Self(Mutex::new(db).into(), false))
     }
 
     pub fn tx<T>(&self, f: impl FnOnce(Db<'_>) -> Result<T>) -> ApiResult<T> {
@@ -511,6 +512,10 @@ impl Db<'_> {
         Ok(nodes)
     }
 
+    pub fn current(&self, node: &JobNode) -> Result<bool> {
+        Ok(self.0.query_one("SELECT EXISTS(SELECT 1 FROM nodes WHERE name=? AND generation=? AND worker_id=? AND ssh=?)",
+            params![node.name,node.generation,node.worker_id,node.ssh],|r|r.get(0))?)
+    }
     pub fn next_enrollment(&self) -> Result<i64> {
         Ok(self.0.query_one(
             "UPDATE queue SET enrollment=enrollment+1 RETURNING enrollment",
@@ -546,7 +551,9 @@ impl Db<'_> {
             .ok_or_else(|| ApiError::not_found("unknown node"))?;
         if self.records()?.iter().any(|r| {
             r.attempts.last().is_some_and(|a| {
-                a.worker_id == node.worker_id && (a.fence_pending || r.active().is_some())
+                a.worker_id == node.worker_id
+                    && ((a.fence_pending && (!self.1 || node.ssh == "local"))
+                        || r.active().is_some())
             })
         }) {
             return Err(

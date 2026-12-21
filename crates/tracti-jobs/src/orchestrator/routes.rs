@@ -7,33 +7,62 @@ use crate::process::ssh::{self, SshWorker};
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(super) struct Remote {
-    links: Mutex<BTreeMap<String, Arc<SshWorker>>>,
-    inspections: Mutex<BTreeMap<String, Inspection>>,
+    links: Mutex<BTreeMap<i64, Arc<SshWorker>>>,
+    inspections: Mutex<BTreeMap<i64, Inspection>>,
+    deliveries: Mutex<BTreeMap<String, InFlight>>,
+    distributed: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
 struct Inspection {
     removals: i64,
-    worker_id: String,
-    ssh: String,
-    result: std::sync::mpsc::Receiver<Sample>,
+    result: std::sync::mpsc::Receiver<ApiResult<Sample>>,
+}
+#[cfg(target_os = "linux")]
+struct InFlight {
+    ids: Vec<AttemptId>,
+    handle: std::thread::JoinHandle<ApiResult<()>>,
 }
 
 impl Orchestrator {
-    pub(super) fn route(&self, name: &str, ssh: &str) -> Option<Arc<dyn Worker>> {
+    pub(super) fn route(&self, node: &JobNode) -> Option<Arc<dyn Worker>> {
+        self.connection(&node.name, &node.ssh, Some(node))
+    }
+
+    pub(super) fn connection(
+        &self,
+        name: &str,
+        ssh: &str,
+        node: Option<&JobNode>,
+    ) -> Option<Arc<dyn Worker>> {
         let Some(local) = &self.local else {
             return self.workers.get(name).cloned();
         };
-        if ssh == "local" {
-            return Some(local.clone());
-        }
         #[cfg(target_os = "linux")]
-        if ssh::valid(ssh) {
-            let mut links = self.remote.links.lock().unwrap();
-            let link = links.entry(ssh.into()).or_insert_with(|| {
-                Arc::new(SshWorker::new(&self.directory, ssh, self.shutdown.clone()))
-            });
-            return Some(link.clone());
+        {
+            let lease = node.map(|n| crate::process::Lease(self.store.clone(), n.clone()));
+            if ssh == "local" {
+                let mut worker =
+                    crate::ProcessWorker::local(local.clone()).with_shutdown(self.shutdown.clone());
+                worker.lease = lease;
+                return Some(Arc::new(worker));
+            }
+            if ssh::valid(ssh) {
+                let make = || {
+                    Arc::new(SshWorker::new(
+                        &self.directory,
+                        ssh,
+                        self.shutdown.clone(),
+                        lease,
+                    ))
+                };
+                let Some(node) = node else {
+                    return Some(make());
+                };
+                let mut links = self.remote.links.lock().unwrap();
+                let link = links.entry(node.generation).or_insert_with(make);
+                return Some(link.clone());
+            }
         }
         None
     }
@@ -44,7 +73,7 @@ impl Orchestrator {
             .map_err(|_| ApiError::internal("invalid probe"))?;
         let id = request.request_id;
         let mut probe = NodeProbe::default();
-        if let Some(worker) = self.route(&node.name, &node.ssh)
+        if let Some(worker) = self.route(node)
             && let Ok(response) = worker.call(request)
             && response.request_id == id
         {
@@ -69,6 +98,9 @@ impl Orchestrator {
         } else {
             node.blocked = Some(PendingReason::Unreachable);
         }
+        if !self.current(node) {
+            return Err(ApiError::unavailable("stale probe"));
+        }
         node.probe = Some(probe);
         Ok(())
     }
@@ -78,86 +110,138 @@ impl Orchestrator {
         self.inspect()
     }
 
-    // A slow SSH inspection must not hold back a responsive route. Keep
-    // one outstanding sample per node. While it is pending, omit that node
-    // entirely (no new capacity and no inference about running attempts).
-    // Consume a sample at most once and only for the same route, worker
-    // and removal generation. An independent plan always inspects afresh.
-    #[cfg(target_os = "linux")]
-    pub(super) fn tick_inventory(&self, removals: i64) -> ApiResult<Fleet> {
-        if self.local.is_none() {
-            return self.inspect();
-        }
-        let nodes = self.store.read(|db| db.nodes())?;
-        let mut pending = self.remote.inspections.lock().unwrap();
-        pending.retain(|name, p| {
-            nodes
-                .iter()
-                .any(|n| &n.name == name && n.worker_id == p.worker_id && n.ssh == p.ssh)
-        });
-        let previous: BTreeSet<_> = pending.keys().cloned().collect();
-        for n in nodes.iter().filter(|n| n.ssh != "local") {
-            if pending.contains_key(&n.name) {
-                continue;
+    pub(super) fn active_deliveries(&self) -> ApiResult<(bool, BTreeSet<AttemptId>)> {
+        #[cfg(target_os = "linux")]
+        if self.local.is_some() {
+            if !self.remote.distributed.load(Ordering::Acquire)
+                && self
+                    .store
+                    .read(|db| Ok(db.nodes()?.iter().any(|n| n.ssh != "local")))?
+            {
+                self.remote.distributed.store(true, Ordering::Release);
             }
-            let Some(worker) = self.route(&n.name, &n.ssh) else {
-                continue;
-            };
-            let req = self
-                .prepare(Some(&n.worker_id), AgentCommand::Inspect)
-                .map_err(|_| ApiError::internal("invalid inspect"))?;
-            let sequence = self.store.read(|db| db.event_sequence())?;
-            let expected = n.worker_id.clone();
-            let (tx, result) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .name("jobs-inspect".into())
+            if self.remote.distributed.load(Ordering::Acquire) {
+                let mut pending = self.remote.deliveries.lock().unwrap();
+                let mut active = BTreeSet::new();
+                let done: Vec<_> = pending
+                    .iter()
+                    .filter(|(_, v)| v.handle.is_finished())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in done {
+                    pending
+                        .remove(&k)
+                        .unwrap()
+                        .handle
+                        .join()
+                        .map_err(|_| ApiError::internal("dispatch interrupted"))??;
+                }
+                for group in pending.values() {
+                    active.extend(group.ids.iter().copied());
+                }
+                return Ok((true, active));
+            }
+        }
+        Ok((false, BTreeSet::new()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn dispatch_background(&self, launches: Vec<Delivery>) -> ApiResult<()> {
+        let mut groups: BTreeMap<String, Vec<Delivery>> = BTreeMap::new();
+        for delivery in launches {
+            groups.entry(delivery.0.clone()).or_default().push(delivery);
+        }
+        let mut pending = self.remote.deliveries.lock().unwrap();
+        for (worker, group) in groups {
+            if pending.contains_key(&worker) {
+                return Err(ApiError::internal("overlapping dispatch"));
+            }
+            let queue = Orchestrator(self.0.clone());
+            let ids = group.iter().map(|d| d.1).collect();
+            let handle = std::thread::Builder::new()
+                .name("jobs-dispatch".into())
                 .spawn(move || {
-                    let inventory =
-                        Self::response(req.request_id, worker.call(req)).and_then(|r| match r {
-                            AgentReply::Inventory(inv)
-                                if inv.capabilities.worker_id == expected =>
-                            {
-                                Ok(inv)
-                            }
-                            _ => Err(PendingReason::ProtocolMismatch),
-                        });
-                    let _ = tx.send(Sample {
-                        sequence,
-                        inventory,
-                        blocked: None,
-                        artifacts: Default::default(),
-                    });
+                    let result = queue.deliver_batch(group);
+                    crate::host::wake(&queue.directory);
+                    result
                 })
                 .map_err(ApiError::internal)?;
-            pending.insert(
-                n.name.clone(),
-                Inspection {
-                    removals,
-                    worker_id: n.worker_id.clone(),
-                    ssh: n.ssh.clone(),
-                    result,
-                },
-            );
+            pending.insert(worker, InFlight { ids, handle });
         }
+        Ok(())
+    }
+
+    // Per-enrollment maintenance. No queue lock spans an agent reply.
+    #[cfg(target_os = "linux")]
+    fn sample_node(&self, node: &JobNode) -> ApiResult<Sample> {
+        self.retry_stops(Some(node))?;
+        self.expire(Some(node), true)?;
+        let mut fleet = Fleet::from([(node.name.clone(), self.inspect_node(node)?)]);
+        self.recover_forced(&mut fleet)?;
+        self.stage_queued(&mut fleet)?;
+        fleet
+            .remove(&node.name)
+            .ok_or_else(|| ApiError::unavailable("obsolete enrollment"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tick_inventory(&self, removals: i64) -> ApiResult<Fleet> {
+        let nodes = self.store.read(|db| db.nodes())?;
+        let mut pending = self.remote.inspections.lock().unwrap();
+        pending.retain(|id, _| nodes.iter().any(|n| n.generation == *id));
+        self.remote
+            .links
+            .lock()
+            .unwrap()
+            .retain(|id, _| nodes.iter().any(|n| n.generation == *id));
         let mut fleet = Fleet::new();
-        for n in nodes.iter().filter(|n| n.ssh == "local") {
-            fleet.insert(n.name.clone(), self.inspect_node(&n.name, &n.worker_id)?);
+        let mut started = false;
+        for node in &nodes {
+            // Do not reconcile or schedule this worker against an inventory
+            // captured before delivery completes.
+            if self
+                .remote
+                .deliveries
+                .lock()
+                .unwrap()
+                .contains_key(&node.worker_id)
+            {
+                continue;
+            }
+            if pending.contains_key(&node.generation) {
+                continue;
+            }
+            let queue = Orchestrator(self.0.clone());
+            let n = node.clone();
+            let (tx, result) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("jobs-maintenance".into())
+                .spawn(move || {
+                    let _ = tx.send(queue.sample_node(&n));
+                })
+                .map_err(ApiError::internal)?;
+            pending.insert(node.generation, Inspection { removals, result });
+            started = true;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A single fleet-wide grace period. Pending work is polled on later
+        // ticks and never determines how long a healthy route must wait.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(40);
         loop {
-            pending.retain(|name, p| match p.result.try_recv() {
-                Ok(sample) => {
-                    if p.removals == removals {
-                        fleet.insert(name.clone(), sample);
+            pending.retain(|id, p| match p.result.try_recv() {
+                Ok(Ok(sample)) => {
+                    if p.removals == removals
+                        && let Some(n) = nodes.iter().find(|n| n.generation == *id)
+                    {
+                        fleet.insert(n.name.clone(), sample);
                     }
                     false
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => true,
-                Err(_) => false,
+                _ => false,
             });
-            if pending.is_empty()
-                || pending.keys().all(|name| previous.contains(name))
-                || fleet.values().any(|s| s.inventory.is_ok())
+            if !started
+                || pending.is_empty()
+                || !fleet.is_empty()
                 || self.stopping()
                 || std::time::Instant::now() >= until
             {

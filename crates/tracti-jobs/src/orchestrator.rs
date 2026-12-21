@@ -22,8 +22,21 @@ use std::{
 use tracti_model::{ApiError, api::ApiResult, jobs::*};
 
 /// A single scheduler calls tick. JobsApi calls may race with it. All worker
-/// exchanges happen between short transactions, never inside one.
-pub struct Orchestrator {
+/// waits happen outside transactions. A nonblocking pipe write checks
+/// the current enrollment under the same writer lock as node removal.
+pub struct Orchestrator(Arc<Queue>);
+
+impl std::ops::Deref for Orchestrator {
+    type Target = Queue;
+    fn deref(&self) -> &Queue {
+        &self.0
+    }
+}
+
+// Background work owns the scheduler file description until its last
+// exchange and commit. Only this crate creates background references.
+#[doc(hidden)]
+pub struct Queue {
     pub(crate) store: Store,
     settings: OrchestratorSettings,
     workers: BTreeMap<String, Arc<dyn Worker>>,
@@ -36,7 +49,7 @@ pub struct Orchestrator {
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) directory: std::path::PathBuf,
     pub(crate) retention_secs: Option<u32>,
-    pub(crate) local: Option<Arc<dyn Worker>>,
+    pub(crate) local: Option<std::path::PathBuf>,
 }
 
 // Release every unsent reservation on early returns and unwind. If the
@@ -46,6 +59,7 @@ type Delivery = (String, AttemptId, Arc<dyn Worker>, AgentRequest);
 struct Batch<'a> {
     queue: &'a Orchestrator,
     known_unsent: Mutex<BTreeSet<AttemptId>>,
+    scope: BTreeSet<AttemptId>,
     complete: bool,
 }
 impl Batch<'_> {
@@ -61,7 +75,7 @@ impl Batch<'_> {
             self.queue.store.tx(|db| db.reserve_delivery(id))?;
             pending.remove(&id);
         }
-        self.queue.release_unsent()?;
+        self.queue.release_unsent(|id| self.scope.contains(&id))?;
         self.complete = true;
         Ok(())
     }
@@ -74,7 +88,7 @@ impl Drop for Batch<'_> {
     }
 }
 
-impl Drop for Orchestrator {
+impl Drop for Queue {
     fn drop(&mut self) {
         // A forked child may still share the open file description. Release
         // ownership explicitly, including after a panic during tick.
@@ -117,7 +131,7 @@ impl Orchestrator {
             )
             .map_err(ApiError::internal)?;
         let generation = store.tx(|db| db.next_generation())?;
-        Ok(Self {
+        Ok(Self(Arc::new(Queue {
             store,
             settings,
             workers,
@@ -131,13 +145,13 @@ impl Orchestrator {
             retention_secs: None,
             local: None,
             next_request: AtomicU64::new(u64::from(generation) << 32),
-        })
+        })))
     }
 
     /// Enable collection after the terminal observation has been retained
     /// for at least this many seconds. The queue alone never expires jobs.
     pub fn with_retention(mut self, seconds: u32) -> Self {
-        self.retention_secs = Some(seconds);
+        Arc::get_mut(&mut self.0).unwrap().retention_secs = Some(seconds);
         self
     }
 
@@ -159,33 +173,40 @@ impl Orchestrator {
         resolve(request)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_local(&mut self, path: std::path::PathBuf, shutdown: Arc<AtomicBool>) {
+        let q = Arc::get_mut(&mut self.0).unwrap();
+        q.local = Some(path);
+        q.shutdown = shutdown;
+        q.store.1 = true;
+    }
     fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    fn worker(&self, name: &str) -> Option<Arc<dyn Worker>> {
-        if self.local.is_none() {
-            return self.workers.get(name).cloned();
-        }
-        let node = self
-            .store
-            .read(|db| Ok(db.nodes()?.into_iter().find(|n| n.name == name)))
-            .ok()??;
-        self.route(name, &node.ssh)
+    fn enrolled(&self, name: &str, id: &str) -> ApiResult<JobNode> {
+        self.store.read(|db| {
+            db.nodes()?
+                .into_iter()
+                .find(|n| n.name == name && n.worker_id == id)
+                .ok_or_else(|| ApiError::unavailable("worker enrollment changed").into())
+        })
     }
 
-    fn call(
-        &self,
-        node: &str,
-        worker_id: Option<&str>,
-        command: AgentCommand,
-    ) -> Result<AgentReply, PendingReason> {
+    fn call(&self, node: &JobNode, command: AgentCommand) -> Result<AgentReply, PendingReason> {
         if self.stopping() {
             return Err(PendingReason::AwaitingTick);
         }
-        let worker = self.worker(node).ok_or(PendingReason::Unreachable)?;
-        let request = self.prepare(worker_id, command)?;
-        Self::response(request.request_id, worker.call(request))
+        let worker = self.route(node).ok_or(PendingReason::Unreachable)?;
+        let request = self.prepare(Some(&node.worker_id), command)?;
+        let response = Self::response(request.request_id, worker.call(request));
+        if !self.current(node) {
+            return Err(PendingReason::Unreachable);
+        }
+        response
+    }
+    fn current(&self, node: &JobNode) -> bool {
+        self.store.read(|db| db.current(node)).unwrap_or(false)
     }
 
     fn prepare(
@@ -238,17 +259,18 @@ impl Orchestrator {
         }
     }
 
-    fn inspect_node(&self, name: &str, worker_id: &str) -> ApiResult<Sample> {
+    fn inspect_node(&self, node: &JobNode) -> ApiResult<Sample> {
         // Another node may have been slow. Only acknowledgements after
         // this node's own boundary can explain a stale running observation.
         let sequence = self.store.read(|db| db.event_sequence())?;
         let inventory = self
-            .call(name, Some(worker_id), AgentCommand::Inspect)
+            .call(node, AgentCommand::Inspect)
             .and_then(|reply| match reply {
-                AgentReply::Inventory(i) if i.capabilities.worker_id == worker_id => Ok(i),
+                AgentReply::Inventory(i) if i.capabilities.worker_id == node.worker_id => Ok(i),
                 _ => Err(PendingReason::ProtocolMismatch),
             });
         Ok(Sample {
+            generation: node.generation,
             sequence,
             inventory,
             blocked: None,
@@ -256,15 +278,47 @@ impl Orchestrator {
         })
     }
 
+    // Explicit plan and probe requests also have one fleet-wide HTTP
+    // budget. Run their exchanges concurrently, preserving node order.
+    fn for_nodes<T: Send>(
+        &self,
+        nodes: Vec<JobNode>,
+        f: impl Fn(JobNode) -> ApiResult<T> + Sync,
+    ) -> ApiResult<Vec<T>> {
+        if self.local.is_none() || nodes.len() < 2 {
+            return nodes.into_iter().map(f).collect();
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let f = &f;
+            for node in nodes {
+                handles.push(
+                    std::thread::Builder::new()
+                        .name("jobs-query".into())
+                        .spawn_scoped(scope, move || f(node))
+                        .map_err(ApiError::internal)?,
+                );
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| ApiError::internal("worker query interrupted"))?
+                })
+                .collect()
+        })
+    }
+
     fn inspect(&self) -> ApiResult<Fleet> {
-        self.store
-            .read(|db| db.nodes())?
-            .into_iter()
-            .map(|node| {
-                let sample = self.inspect_node(&node.name, &node.worker_id)?;
+        let nodes = self.store.read(|db| db.nodes())?;
+        Ok(self
+            .for_nodes(nodes, |node| {
+                let sample = self.inspect_node(&node)?;
                 Ok((node.name, sample))
-            })
-            .collect()
+            })?
+            .into_iter()
+            .collect())
     }
 
     pub(crate) fn acquire(&self) -> ApiResult<std::sync::MutexGuard<'_, bool>> {
@@ -288,9 +342,12 @@ impl Orchestrator {
         Ok(owns_schedule)
     }
 
-    fn release_unsent(&self) -> ApiResult<()> {
+    fn release_unsent(&self, release: impl Fn(AttemptId) -> bool) -> ApiResult<()> {
         self.store.tx(|db| {
             for id in db.unsent()? {
+                if !release(id) {
+                    continue;
+                }
                 db.take_delivery(id)?;
                 if let Some(mut record) = db.batch_record(id.job)?
                     && dispatching(&record, id)
@@ -307,22 +364,12 @@ impl Orchestrator {
     /// scheduling order, then send each new attempt *once*. No implicit retry.
     pub fn tick(&self) -> ApiResult<()> {
         let _guard = self.acquire()?;
-        self.release_unsent()?;
-        let cancellations = self.store.read(|db| {
-            let cancellations = db
-                .records()?
-                .into_iter()
-                .filter(|r| r.job.state == JobState::CancelRequested)
-                .collect::<Vec<_>>();
-            Ok(cancellations)
-        })?;
-        for record in cancellations {
-            if self.stopping() {
-                return Ok(());
-            }
-            self.stop(record)?;
+        let (parallel, active) = self.active_deliveries()?;
+        self.release_unsent(|id| !active.contains(&id))?;
+        if !parallel {
+            self.retry_stops(None)?;
         }
-        self.expire()?;
+        self.expire(None, parallel)?;
         if !self.stopping() && self.expire_archives().is_err() {
             eprintln!("tracti jobs: snapshot cleanup pending");
         }
@@ -330,8 +377,14 @@ impl Orchestrator {
             return Ok(());
         }
         let removals = self.store.read(|db| db.removals())?;
-        let mut fleet = self.tick_inventory(removals)?;
-        self.recover_forced(&mut fleet)?;
+        let mut fleet = if parallel {
+            self.tick_inventory(removals)?
+        } else {
+            self.inspect()?
+        };
+        if !parallel {
+            self.recover_forced(&mut fleet)?;
+        }
         if self.stopping() {
             return Ok(());
         }
@@ -343,6 +396,7 @@ impl Orchestrator {
                 return Ok(false);
             }
             let mut nodes = db.nodes()?;
+            retain_current(&mut fleet, &nodes);
             let mut records = db.records()?;
             for node in &mut nodes {
                 let Some(sample) = fleet.get_mut(&node.name) else {
@@ -389,7 +443,9 @@ impl Orchestrator {
         if !reconciled || self.stopping() {
             return Ok(());
         }
-        self.stage_queued(&mut fleet)?;
+        if !parallel {
+            self.stage_queued(&mut fleet)?;
+        }
         if self.stopping() {
             return Ok(());
         }
@@ -397,6 +453,7 @@ impl Orchestrator {
         let launches = self.store.tx(|db| {
             // Re-read capacity, queue order, draining and identities after I/O.
             let nodes = db.nodes()?;
+            retain_current(&mut fleet, &nodes);
             let mut records = db.records()?;
             for node in &nodes {
                 if schedule::blocked_by_attempt(&node.worker_id, &records)
@@ -425,9 +482,7 @@ impl Orchestrator {
                     Some(&node.worker_id),
                     AgentCommand::Launch(Box::new(launch)),
                 );
-                let worker = self
-                    .route(&node.name, &node.ssh)
-                    .ok_or(PendingReason::Unreachable);
+                let worker = self.route(node).ok_or(PendingReason::Unreachable);
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
                         db.reserve_delivery(attempt)?;
@@ -453,38 +508,38 @@ impl Orchestrator {
         if launches.is_empty() {
             return Ok(());
         }
+        if parallel {
+            #[cfg(target_os = "linux")]
+            return self.dispatch_background(launches);
+        }
+        self.deliver_batch(launches)
+    }
+
+    fn retry_stops(&self, node: Option<&JobNode>) -> ApiResult<()> {
+        for record in self.store.read(|db| db.records())? {
+            if self.stopping() {
+                break;
+            }
+            if record.job.state == JobState::CancelRequested
+                && node.is_none_or(|n| record.active().is_some_and(|a| a.worker_id == n.worker_id))
+            {
+                if node.is_some_and(|n| !self.current(n)) {
+                    break;
+                }
+                self.stop(record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_batch(&self, launches: Vec<Delivery>) -> ApiResult<()> {
         let mut batch = Batch {
             queue: self,
             known_unsent: Mutex::default(),
+            scope: launches.iter().map(|d| d.1).collect(),
             complete: false,
         };
-        // Commit the whole schedule first, preserving placement order and
-        // submitter caps. Serialize deliveries on each worker, but don't
-        // let a dropped launch reply delay a different worker's first send.
-        if self.local.is_some() && launches.iter().any(|l| l.0 != launches[0].0) {
-            let mut groups: BTreeMap<String, Vec<Delivery>> = BTreeMap::new();
-            for delivery in launches {
-                groups.entry(delivery.0.clone()).or_default().push(delivery);
-            }
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                let batch = &batch;
-                for group in groups.into_values() {
-                    handles.push(
-                        std::thread::Builder::new()
-                            .name("jobs-dispatch".into())
-                            .spawn_scoped(scope, move || self.deliver(group, batch))
-                            .map_err(ApiError::internal)?,
-                    );
-                }
-                for h in handles {
-                    h.join().expect("dispatch thread failed")?;
-                }
-                Ok::<_, ApiError>(())
-            })?;
-        } else {
-            self.deliver(launches, &batch)?;
-        }
+        self.deliver(launches, &batch)?;
         batch.finish()
     }
 
@@ -605,9 +660,9 @@ impl Orchestrator {
         let attempt = record
             .active()
             .ok_or_else(|| ApiError::internal("missing cancel attempt"))?;
+        let route = self.enrolled(&attempt.node, &attempt.worker_id)?;
         let response = self.call(
-            &attempt.node,
-            Some(&attempt.worker_id),
+            &route,
             AgentCommand::Stop {
                 attempt: attempt.id,
                 digest: attempt.digest.clone(),
@@ -652,13 +707,12 @@ impl Orchestrator {
 
     fn fence(
         &self,
-        route: &str,
+        route: &JobNode,
         attempt: &Attempt,
         grace_period: u32,
     ) -> ApiResult<Option<ExitStatus>> {
         let response = self.call(
             route,
-            Some(&attempt.worker_id),
             AgentCommand::Fence {
                 attempt: attempt.id,
                 digest: attempt.digest.clone(),
@@ -680,32 +734,32 @@ impl Orchestrator {
     fn resolve_attempt(&self, id: AttemptId, force: bool) -> ApiResult<Job> {
         let snapshot = self.store.read(|db| db.get(id.job))?;
         let attempt = current_uncertain(&snapshot, id)?;
+        let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
         let exit = if force {
             // Only a transport report of unreachability counts. A lost
             // reply, invalid frame, unknown route or refusal proves nothing.
             let worker = self
-                .worker(&attempt.node)
+                .route(&node)
                 .ok_or_else(|| ApiError::unavailable("no worker to probe"))?;
             let hello = self
                 .prepare(Some(&attempt.worker_id), AgentCommand::Hello)
                 .map_err(|_| ApiError::unavailable("invalid worker probe"))?;
-            if !matches!(worker.call(hello), Err(TransportError::Unreachable)) {
+            if !worker.unreachable(hello) {
                 return Err(ApiError::invalid(
                     "forced resolution requires an unreachable worker",
                 ));
             }
             None
         } else {
-            self.fence(
-                &attempt.node,
-                attempt,
-                snapshot.job.resolved.spec.grace_period,
-            )?
+            self.fence(&node, attempt, snapshot.job.resolved.spec.grace_period)?
         };
         let now = (self.clock)();
         self.store.tx(|db| {
             let mut record = db.get(id.job)?;
             current_uncertain(&record, id)?;
+            if !db.current(&node)? {
+                return Err(ApiError::unavailable("enrollment changed").into());
+            }
             if force {
                 record.change(JobState::ForcedLost, AttemptState::ForcedLost)?;
             } else {
@@ -743,6 +797,12 @@ impl Orchestrator {
             }) else {
                 continue;
             };
+            let Ok(node) = self.enrolled(route, &a.worker_id) else {
+                continue;
+            };
+            if node.generation != fleet[route].generation {
+                continue;
+            }
             if !a.fence_pending {
                 if !inv
                     .containers
@@ -753,15 +813,21 @@ impl Orchestrator {
                 }
                 // A previously cleared fence was contradicted. Re-arm
                 // before contacting the worker in case the reply is lost.
-                self.update_forced(a.id, true, None)?;
+                self.update_forced(&node, a.id, true, None)?;
             }
-            if let Ok(exit) = self.fence(route, a, record.job.resolved.spec.grace_period) {
-                self.update_forced(a.id, false, exit)?;
+            if let Ok(exit) = self.fence(&node, a, record.job.resolved.spec.grace_period) {
+                self.update_forced(&node, a.id, false, exit)?;
                 refresh.insert((route.clone(), a.worker_id.clone()));
             }
         }
         for (node, worker_id) in refresh {
-            let sample = self.inspect_node(&node, &worker_id)?;
+            let Ok(current) = self.enrolled(&node, &worker_id) else {
+                continue;
+            };
+            if fleet[&node].generation != current.generation {
+                continue;
+            }
+            let sample = self.inspect_node(&current)?;
             fleet.insert(node, sample);
         }
         Ok(())
@@ -769,12 +835,16 @@ impl Orchestrator {
 
     fn update_forced(
         &self,
+        node: &JobNode,
         id: AttemptId,
         pending: bool,
         exit: Option<ExitStatus>,
     ) -> ApiResult<()> {
         let now = (self.clock)();
         self.store.tx(|db| {
+            if !db.current(node)? {
+                return Ok(());
+            }
             let mut record = db.get(id.job)?;
             let a = record
                 .attempts
@@ -801,6 +871,14 @@ impl Orchestrator {
             Ok(node_status(node, &db.records()?))
         })
     }
+}
+
+fn retain_current(fleet: &mut Fleet, nodes: &[JobNode]) {
+    fleet.retain(|name, s| {
+        nodes
+            .iter()
+            .any(|n| n.name == *name && n.generation == s.generation)
+    })
 }
 
 fn current_uncertain(record: &Record, id: AttemptId) -> ApiResult<&Attempt> {
@@ -884,7 +962,7 @@ fn observe(
 
 impl Orchestrator {
     fn list_nodes(&self, probe: bool) -> ApiResult<Vec<JobNode>> {
-        let mut nodes = self.store.read(|db| {
+        let nodes = self.store.read(|db| {
             let records = db.records()?;
             Ok(db
                 .nodes()?
@@ -893,9 +971,10 @@ impl Orchestrator {
                 .collect::<Vec<_>>())
         })?;
         if probe && self.local.is_some() {
-            for node in &mut nodes {
-                self.probe(node)?;
-            }
+            return self.for_nodes(nodes, |mut node| {
+                self.probe(&mut node)?;
+                Ok(node)
+            });
         }
         Ok(nodes)
     }
@@ -961,6 +1040,7 @@ impl JobsApi for Orchestrator {
         let mut fleet = self.inspect()?;
         let (nodes, records) = self.store.read(|db| {
             let nodes = db.nodes()?;
+            retain_current(&mut fleet, &nodes);
             let records = db.records()?;
             for sample in fleet.values_mut() {
                 if let Ok(inv) = &sample.inventory {
@@ -1066,9 +1146,9 @@ impl JobsApi for Orchestrator {
             .into_iter()
             .find(|a| a.id.number == query.attempt)
             .ok_or_else(|| ApiError::not_found("unknown attempt"))?;
+        let node = self.enrolled(&attempt.node, &attempt.worker_id)?;
         match self.call(
-            &attempt.node,
-            Some(&attempt.worker_id),
+            &node,
             AgentCommand::Logs {
                 attempt: attempt.id,
                 offset: query.offset,
@@ -1133,7 +1213,7 @@ impl JobsApi for Orchestrator {
             }
         }
         let worker = self
-            .route(name, &input.ssh)
+            .connection(name, &input.ssh, None)
             .ok_or_else(|| ApiError::unavailable("worker unavailable"))?;
         let send = |id: Option<&str>, command| {
             let req = self.prepare(id, command)?;

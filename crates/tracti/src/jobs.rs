@@ -613,7 +613,7 @@ fn nodes(items: &[JobNode]) {
 fn confirm(a: AttemptId, force: bool) -> Result<()> {
     if force {
         eprintln!(
-            "Forced loss requires a fresh failed probe (connection failure, timeout or host-key failure). It gives up proof that the worker stopped this attempt. The container may still be running or writing outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
+            "Forced loss requires a fresh failed probe (connection failure, timeout or host-key failure). It gives up proof that the worker stopped this attempt. The container may still be running. It may still execute or write outputs. The job will be marked lost without retry. The worker stays blocked until a fence is confirmed."
         );
     } else {
         eprintln!("Stop and fence this attempt, then mark the job lost without retry.");
