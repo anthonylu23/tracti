@@ -121,13 +121,21 @@ pub(super) fn merged<T>(
     deadline: Instant,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
+    let (status, result) = merged_status(cmd, deadline, read)?;
+    ensure!(status.success());
+    Ok(result)
+}
+
+pub(super) fn merged_status<T>(
+    cmd: &mut Command,
+    deadline: Instant,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<(ExitStatus, T)> {
     let (reader, writer) = io::pipe()?;
     let child = cmd.stdout(writer.try_clone()?).stderr(writer).spawn()?;
     // Drop the command's copies of the writers so EOF is observable.
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let (status, result) = drain(child, reader, deadline, |mut pipe| read(&mut pipe))?;
-    ensure!(status.success());
-    Ok(result)
+    drain(child, reader, deadline, |mut pipe| read(&mut pipe))
 }
 
 #[test]

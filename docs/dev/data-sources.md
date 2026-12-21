@@ -463,6 +463,10 @@ on 2026-12-20. These observations stay on the jobs side of the API.
   timestamp. Create, start and rm print the full id. Stop is confirmed by
   inspecting the retained exit. Non-following `docker logs` returns the
   retained payload on stdout and stderr.
+- On this host a direct `docker container inspect --format` for a unique,
+  absent test name exited 1 and printed `Error response from daemon: No such container: <name>`.
+  Cleanup accepts only that status and exact message for the queried operand
+  after trimming whitespace. Other errors leave absence unconfirmed.
 - The 64 MiB BusyBox memory-limit test exited 137. A prior run on
   this host lacked the inspect flag for this case. The repeat on
   2026-12-20 had both a positive flag and an `oom` event in Docker history.

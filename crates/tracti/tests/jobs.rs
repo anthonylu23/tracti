@@ -1861,3 +1861,107 @@ fn oom_requires_positive_evidence_for_the_same_container() {
         );
     }
 }
+
+fn fence(l: &Launch) -> AgentCommand {
+    AgentCommand::Fence {
+        attempt: l.attempt,
+        digest: l.resolved.digest.clone(),
+        grace_period: 1,
+    }
+}
+
+#[test]
+fn omitted_running_container_requires_a_verified_stop_before_cleanup() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    let id = format!("{:056x}00000001", 1);
+    a.write("state/outputs/1/file", "live");
+    a.write("calls", "");
+    a.write("fault", "omit-target");
+    assert_ne!(a.call(collect(&l)), AgentReply::Collected);
+    assert!(a.path("state/outputs/1/file").exists());
+    assert!(matches!(
+        a.call(fence(&l)),
+        AgentReply::Fenced { exit: Some(_), .. }
+    ));
+    let calls = a.calls();
+    for target in [&id, &l.attempt.container_name()] {
+        assert!(
+            calls
+                .iter()
+                .any(|v| v[2] == "container" && v.last() == Some(target))
+        );
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|v| v[2] == "stop" && v.last() == Some(&id))
+    );
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    assert!(!a.path("state/outputs/1").exists());
+    assert!(!a.path(&format!("{id}.container")).exists());
+}
+
+#[test]
+fn ambiguous_or_foreign_direct_lookup_preserves_acceptance_and_outputs() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    for mode in ["omit-error", "omit-label", "omit-id"] {
+        a.write("fault", mode);
+        assert!(matches!(a.call(fence(&l)), AgentReply::Refused(_)));
+        assert_ne!(a.call(collect(&l)), AgentReply::Collected);
+        assert!(a.path("state/outputs/1").exists());
+        assert!(
+            !a.calls()
+                .iter()
+                .any(|v| matches!(v[2].as_str(), "stop" | "rm"))
+        );
+    }
+    a.write("fault", "");
+    assert!(matches!(
+        a.call(fence(&l)),
+        AgentReply::Fenced { exit: Some(_), .. }
+    ));
+}
+
+#[test]
+fn missing_create_reply_recovers_by_name_when_the_listing_is_empty() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    a.write("fault", "lost-create");
+    assert!(matches!(
+        a.call(AgentCommand::Launch(Box::new(l.clone()))),
+        AgentReply::Refused(_)
+    ));
+    a.write("fault", "omit-target");
+    assert!(matches!(
+        a.call(fence(&l)),
+        AgentReply::Fenced { exit: None, .. }
+    ));
+    assert!(!a.path(&format!("{:056x}00000001.container", 1)).exists());
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+}
+
+#[test]
+fn late_stop_after_collection_retires_the_lock_again() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    a.write("fault", "exit:0");
+    run_job(&a, &l);
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    let lock = a.path("state/job-1.lock");
+    assert!(!lock.exists());
+    assert!(matches!(
+        a.call(AgentCommand::Stop {
+            attempt: l.attempt,
+            digest: l.resolved.digest.clone(),
+            grace_period: 1
+        }),
+        AgentReply::Refused(_)
+    ));
+    assert!(!lock.exists());
+    assert!(matches!(a.call(fence(&l)), AgentReply::Fenced { .. }));
+    assert!(!lock.exists());
+}

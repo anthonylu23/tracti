@@ -64,6 +64,8 @@ if op == 'info':
               CpuCfsQuota=True, CPUShares=True, PidsLimit=True, Runtimes={'runc': {}}))
 elif op == 'ps':
     filters = options('filter')
+    if mode.startswith('omit-') and len(filters) == 4:
+        sys.exit(0)
     if mode == 'stall-inventory' and len(filters) == 2:
         (root / 'stall').write_text(str(os.getpid()))
         while not (root / 'resume').exists():
@@ -119,8 +121,19 @@ elif op == 'create':
         print(cid)
 else:
     cid = args[-1]
-    assert len(cid) == 64 and int(cid, 16) >= 0
-    path = root / (cid + '.container')
+    if op == 'container' and cid.startswith('tracti-'):
+        path = next((p for p in root.glob('*.container')
+                     if json.loads(p.read_text())[1] == '/' + cid), None)
+    else:
+        assert len(cid) == 64 and int(cid, 16) >= 0
+        path = root / (cid + '.container')
+    if op == 'container':
+        if mode == 'omit-error':
+            print('synthetic daemon error', file=sys.stderr)
+            sys.exit(1)
+        if path is None or not path.exists():
+            print('Error response from daemon: No such container: ' + cid, file=sys.stderr)
+            sys.exit(1)
     data = json.loads(path.read_text())
     state = data[3]
     if op == 'container':
@@ -134,7 +147,9 @@ else:
             sys.exit(1)
         if mode == 'hang-verify' and state['Status'] == 'created':
             stall_reply()
-        if mode == 'bad-inspect':
+        if mode == 'omit-id':
+            data[0] = 'e' * 64
+        if mode in ('bad-inspect', 'omit-label'):
             data[2]['tracti.worker'] = 'wrong'
         emit(data)
     elif op == 'logs':

@@ -181,10 +181,15 @@ fn repair(pinned: File, proc_fd: &Path) -> io::Result<Dir> {
 // Keep ancestor names, not open directories. On ascent reopen from the
 // trusted parent, never via "..". Each completed unlink survives a retry.
 pub(super) fn clean(state: &Path, job: JobId) -> io::Result<()> {
-    clean_at(state, job, Path::new("/proc/self/fd"))
+    clean_at(state, job, Path::new("/proc/self/fd"), File::sync_all)
 }
 
-fn clean_at(state: &Path, job: JobId, proc_fd: &Path) -> io::Result<()> {
+fn clean_at(
+    state: &Path,
+    job: JobId,
+    proc_fd: &Path,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = openat2(
         File::open(state)?,
         "outputs",
@@ -192,11 +197,12 @@ fn clean_at(state: &Path, job: JobId, proc_fd: &Path) -> io::Result<()> {
         Mode::empty(),
         CONTAINED,
     )?;
+    let parent = File::from(parent);
     let name = CString::new(job.0.to_string()).unwrap();
     // Only the initial anchored lookup can establish absence. In
     // particular, ENOENT while repairing an existing root is an error.
     let root = match pin(&parent, &name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return sync(&parent),
         other => other?,
     };
     let mut dir = repair(root, proc_fd)?;
@@ -230,7 +236,9 @@ fn clean_at(state: &Path, job: JobId, proc_fd: &Path) -> io::Result<()> {
             dir = repair(at, proc_fd)?;
         }
     }
-    Ok(())
+    // The journal lives in another directory. Its own sync cannot order
+    // this unlink, including when a retry found an already absent root.
+    sync(&parent)
 }
 
 pub(super) fn manifest(root: &File, attempt: AttemptId, secrets: &Secrets) -> Result<AgentReply> {
@@ -366,7 +374,31 @@ fn missing_proc_fd_during_repair_is_not_an_absent_root() {
     let job = tmp.path().join("outputs/1");
     fs::create_dir_all(&job).unwrap();
     fs::set_permissions(&job, fs::Permissions::from_mode(0o500)).unwrap();
-    let result = clean_at(tmp.path(), JobId(1), &tmp.path().join("missing"));
+    let result = clean_at(
+        tmp.path(),
+        JobId(1),
+        &tmp.path().join("missing"),
+        File::sync_all,
+    );
     assert!(job.exists());
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn cleanup_syncs_the_pinned_parent_even_after_an_absence_only_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outputs = tmp.path().join("outputs");
+    let job = outputs.join("1");
+    fs::create_dir_all(&job).unwrap();
+    let parent = outputs.metadata().unwrap().ino();
+    for _ in 0..2 {
+        let err = clean_at(tmp.path(), JobId(1), Path::new("/proc/self/fd"), |file| {
+            assert_eq!(file.metadata()?.ino(), parent);
+            assert!(!job.exists());
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+    }
+    clean(tmp.path(), JobId(1)).unwrap();
 }

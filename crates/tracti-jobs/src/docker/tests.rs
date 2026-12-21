@@ -343,3 +343,38 @@ fn temporary_lookup_failure_is_unavailable() {
         Err(TransportError::Lost)
     );
 }
+
+#[test]
+fn queued_waiter_reopens_a_retired_job_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = DockerWorker::new(tmp.path().join("state"), tmp.path().join("jobs.toml"));
+    let mut waiter = worker.lock().unwrap();
+    let path = worker.root.join("job-1.lock");
+    let old = super::operation_lock(&path).unwrap();
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(move || waiter.job_lock(JobId(1)).unwrap());
+        // Both callers have opened this exact inode. The waiter cannot
+        // acquire its lock until the original holder retires it.
+        while fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|e| fs::read_link(e.path()).is_ok_and(|p| p == path))
+            .count()
+            < 2
+        {
+            std::thread::yield_now();
+        }
+        let session = worker.lock().unwrap();
+        session.retire_lock(JobId(1));
+        assert!(!path.exists());
+        let new = super::operation_lock(&path).unwrap();
+        let expected = new.metadata().unwrap().ino();
+        assert_ne!(old.metadata().unwrap().ino(), expected);
+        drop(session);
+        drop(old);
+        drop(new);
+        let held = thread.join().unwrap();
+        assert_eq!(held.metadata().unwrap().ino(), expected);
+    });
+}

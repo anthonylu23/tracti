@@ -20,6 +20,10 @@ pub(super) struct Journal {
     pub worker_id: String,
     pub controller: Option<String>,
     pub attempts: BTreeMap<String, Record>,
+    // Full IDs survive state changes through cleanup. A lost create
+    // response can leave only the deterministic name to inspect.
+    #[serde(default)]
+    pub container_ids: BTreeMap<String, String>,
     // Retire the container without erasing the protection of files it left behind.
     retired: BTreeMap<String, Protection>,
 }
@@ -100,6 +104,7 @@ impl Journal {
                     worker_id: format!("{:032x}", u128::from_be_bytes(bytes)),
                     controller: None,
                     attempts: BTreeMap::new(),
+                    container_ids: BTreeMap::new(),
                     retired: BTreeMap::new(),
                 };
                 state.save(root)?;
@@ -136,6 +141,14 @@ impl Journal {
                     .attempts
                     .iter()
                     .filter(|(key, _)| key.starts_with(&prefix)))
+            && self
+                .container_ids
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .eq(other
+                    .container_ids
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix)))
             && self.writers(job).eq(other.writers(job))
     }
 

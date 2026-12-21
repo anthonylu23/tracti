@@ -236,6 +236,12 @@ impl Session<'_> {
             let mut changed = false;
             for owned in all.values() {
                 let c = &owned.container;
+                if !self.journal.container_ids.contains_key(&c.name) {
+                    self.journal
+                        .container_ids
+                        .insert(c.name.clone(), owned.id.clone());
+                    changed = true;
+                }
                 if c.exit.is_some()
                     && let Some(Record::Accepted { stopped, .. }) =
                         self.journal.attempts.get_mut(&c.name)
@@ -258,6 +264,26 @@ impl Session<'_> {
             .snapshot(Some(attempt), |_, _| Ok(()))?
             .0
             .remove(&attempt))
+    }
+
+    fn find_for_cleanup(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
+        let name = attempt.container_name();
+        let (mut all, ()) = self.snapshot(Some(attempt), |session, all| {
+            if all.is_empty()
+                && (session.journal.container_ids.contains_key(&name)
+                    || session
+                        .journal
+                        .attempts
+                        .get(&name)
+                        .and_then(Record::digest)
+                        .is_some())
+                && let Some(owned) = session.cli().direct(attempt)?
+            {
+                all.insert(attempt, owned);
+            }
+            Ok(())
+        })?;
+        Ok(all.remove(&attempt))
     }
 
     fn cli(&self) -> Cli<'_> {
@@ -585,7 +611,10 @@ impl Session<'_> {
                 stopping: false,
             },
         )?;
-        let container = self.cli().create_start(create, attempt)?;
+        let id = self.cli().create(create, attempt)?;
+        self.journal.container_ids.insert(name.clone(), id.clone());
+        self.journal.save(&self.root)?;
+        let container = self.cli().start(&id)?;
         if container.exit.is_some()
             && let Some(Record::Accepted { stopped, .. }) = self.journal.attempts.get_mut(&name)
         {
@@ -645,7 +674,19 @@ impl Session<'_> {
     ) -> Result<AgentReply> {
         let _operation = self.job_lock(attempt.job)?;
         let name = attempt.container_name();
-        let owned = self.find(attempt)?;
+        if let Some(Record::Collected { digest: expected }) = self.journal.attempts.get(&name) {
+            self.retire_lock(attempt.job);
+            return Ok(if fence && *expected == digest {
+                AgentReply::Fenced {
+                    attempt,
+                    digest,
+                    exit: None,
+                }
+            } else {
+                CONFLICT
+            });
+        }
+        let owned = self.find_for_cleanup(attempt)?;
         let known = self.journal.attempts.get(&name).and_then(Record::digest);
         if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
             return Ok(CONFLICT);
@@ -738,7 +779,7 @@ impl Session<'_> {
             self.retire_lock(attempt.job);
             return Ok(AgentReply::Collected);
         }
-        let owned = self.find(attempt)?;
+        let owned = self.find_for_cleanup(attempt)?;
         match self.journal.attempts.get(&name) {
             Some(Record::Accepted {
                 stopped: true,

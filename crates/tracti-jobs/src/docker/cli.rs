@@ -1,5 +1,5 @@
-//! The only Docker command builder. A container operand is a verified full
-//! id, never a name, a user string, or an unchecked create response.
+//! Only direct read-only recovery inspection may use a deterministic
+//! name. Mutation and log operands always use verified full IDs.
 use super::{
     evidence::Info,
     files::{self, Secrets},
@@ -317,7 +317,7 @@ impl Cli<'_> {
         Ok(Create { cmd, mounts, store })
     }
 
-    pub fn create_start(&self, mut create: Create, attempt: AttemptId) -> Result<Container> {
+    pub fn create(&self, mut create: Create, attempt: AttemptId) -> Result<String> {
         // Durable acceptance, not a lock inherited by a stuck CLI, fences
         // replay after an interrupted or timed-out create/start.
         let output = run(&mut create.cmd, MUTATE)?;
@@ -332,6 +332,10 @@ impl Cli<'_> {
                 && owned.container.started_at.is_none()
                 && owned.container.unconfirmed_status.is_none()
         );
+        Ok(owned.id)
+    }
+
+    pub fn start(&self, id: &str) -> Result<Container> {
         let start = run(self.command("start")?.arg(id), MUTATE)?;
         ensure!(std::str::from_utf8(&start)?.trim() == id);
         Ok(self.inspect(id)?.container)
@@ -442,9 +446,55 @@ impl Cli<'_> {
             ensure!(!self.ids(None)?.iter().any(|listed| listed == id));
             return Ok(None);
         }
+        Ok(Some(self.decode_inspection(&out, id)?))
+    }
+
+    // A missing listing is insufficient evidence for a fence or deletion.
+    // Require an explicit negative response for each independent operand.
+    // Never interpret malformed output, a timeout or a daemon error as absence.
+    pub fn direct(&self, attempt: AttemptId) -> Result<Option<Owned>> {
+        use std::io::Read;
+        let name = attempt.container_name();
+        let recorded = self.journal.container_ids.get(&name);
+        let mut found: Option<Owned> = None;
+        for target in recorded.into_iter().chain([&name]) {
+            ensure!(target == &name || valid_digest(target));
+            let (status, bytes) = process::merged_status(
+                self.command("container")?
+                    .args(["inspect", "--format", INSPECT, target]),
+                process::deadline(VERIFY),
+                |reader| {
+                    let mut bytes = Vec::new();
+                    reader
+                        .take(MAX_FRAME_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    ensure!(bytes.len() <= MAX_FRAME_BYTES);
+                    Ok(bytes)
+                },
+            )?;
+            if !status.success() {
+                ensure!(
+                    status.code() == Some(1)
+                        && bytes.trim_ascii()
+                            == format!("Error response from daemon: No such container: {target}")
+                                .as_bytes()
+                );
+                continue;
+            }
+            let owned = self.decode_inspection(&bytes, target)?;
+            ensure!(owned.container.attempt == attempt);
+            if let Some(previous) = &found {
+                ensure!(previous.id == owned.id);
+            }
+            found = Some(owned);
+        }
+        Ok(found)
+    }
+
+    fn decode_inspection(&self, out: &[u8], target: &str) -> Result<Owned> {
         type Inspection = (String, String, BTreeMap<String, String>, State, Vec<Mount>);
-        let (actual, name, labels, state, mut mounts): Inspection = serde_json::from_slice(&out)?;
-        ensure!(actual == id);
+        let (id, name, labels, state, mut mounts): Inspection = serde_json::from_slice(out)?;
+        ensure!(valid_digest(&id));
         let label = |key: &str| {
             labels
                 .get(key)
@@ -455,7 +505,13 @@ impl Cli<'_> {
             number: label("tracti.attempt")?.parse()?,
         };
         let name = name.strip_prefix('/').unwrap_or(&name).to_owned();
-        ensure!(attempt.container_name() == name);
+        ensure!(attempt.container_name() == name && (target == id || target == name));
+        ensure!(
+            self.journal
+                .container_ids
+                .get(&name)
+                .is_none_or(|recorded| recorded == &id)
+        );
         let Some(
             Record::Accepted {
                 digest,
@@ -479,7 +535,7 @@ impl Cli<'_> {
             "created" if started_at.is_none() => None,
             "running" | "paused" if started_at.is_some() => None,
             "exited" if started_at.is_some() && state.finished_at.year() > 1 => {
-                let oom_evidence = self.oom_evidence(id, &state);
+                let oom_evidence = self.oom_evidence(&id, &state);
                 Some(ExitStatus {
                     code: state.exit_code,
                     oom: oom_evidence != OomEvidence::Unknown,
@@ -495,9 +551,9 @@ impl Cli<'_> {
         };
         let pid = (state.pid != 0 && started_at.is_some() && exit.is_none()).then_some(state.pid);
         mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
-        Ok(Some(Owned {
+        Ok(Owned {
             pid,
-            id: id.into(),
+            id,
             mounts,
             container: Container {
                 attempt,
@@ -509,7 +565,7 @@ impl Cli<'_> {
                 started_at,
                 exit,
             },
-        }))
+        })
     }
 
     pub fn inventory(&self, target: Option<AttemptId>) -> Result<BTreeMap<AttemptId, Owned>> {
