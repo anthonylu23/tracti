@@ -371,6 +371,16 @@ def lifecycle():
         assert not any(x in safe for x in [b'\x1b', b'\x07', b'\x80', b'\r'])
         log=api('logs', '1')
         assert base64.b64decode(log['bytes']) == unsafe and log['total']==len(unsafe)
+        # LogQuery::length uses an empty EOF read at the largest offset.
+        conn = http.client.HTTPConnection('127.0.0.1', port)
+        conn.request('GET', f'/v1/jobs/1/logs?attempt=1&offset={2**64-1}&limit=1',
+                     headers={'Authorization': 'Bearer ' + token.decode()})
+        response = conn.getresponse()
+        assert response.status == 200
+        length = json.loads(response.read())
+        conn.close()
+        assert length['bytes'] == '' and length['total'] == len(unsafe)
+        assert length['eof'] and length['next_offset'] == 2**64-1
         (one / 'corrupt').touch()
         assert b'SHA-256' in call('fetch', '1', '--to', 'corrupt', status=1).stderr
         assert not (code / 'corrupt/result').exists()

@@ -352,6 +352,19 @@ pub struct LogQuery {
     pub limit: u32,
 }
 
+impl LogQuery {
+    /// Ask only for the optional log length. At the largest representable
+    /// offset every log is at EOF, so even an older worker sends no bytes.
+    /// Subtract the desired tail size from `LogChunk::total` with saturation.
+    pub fn length(attempt: u32) -> Self {
+        Self {
+            attempt,
+            offset: u64::MAX,
+            limit: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogChunk {
     /// Byte length at the worker read, before any rotation or further writes.

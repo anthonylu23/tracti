@@ -873,3 +873,36 @@ fn log_total_can_shrink_but_cannot_contradict_a_nonempty_chunk() {
 
 #[path = "common/accounting.rs"]
 mod accounting;
+
+#[test]
+fn length_query_returns_no_bytes_and_hides_legacy_secret_totals() {
+    struct OldWorker(Arc<TestWorker>);
+    impl Worker for OldWorker {
+        fn call(&self, r: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut response = self.0.call(r)?;
+            if let AgentReply::Logs(chunk) = &mut response.reply {
+                chunk.total = Some(123);
+            }
+            Ok(response)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let w = worker();
+    let q = open(&dir, Arc::new(OldWorker(w.clone())), settings());
+    q.add_node(&node("node")).unwrap();
+    for secret in [false, true] {
+        let mut req = request(if secret { "private" } else { "public" });
+        if secret {
+            req.spec
+                .secrets
+                .push(SecretName::try_from("CUSTOM".to_owned()).unwrap());
+        }
+        let id = q.submit(&req).unwrap().id;
+        q.tick().unwrap();
+        w.set_logs(attempt(id), vec![b'x'; 123]);
+        let length = LogQuery::length(1);
+        let chunk = q.logs(id, &length).unwrap();
+        assert!(chunk.valid_for(&length) && chunk.bytes.is_empty());
+        assert_eq!(chunk.total, (!secret).then_some(123));
+    }
+}

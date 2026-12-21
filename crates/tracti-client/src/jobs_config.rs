@@ -57,6 +57,19 @@ pub fn load(config: &Path) -> ApiResult<JobClientSettings> {
     }
 }
 
+/// Check the local credential for this endpoint without resolving a host,
+/// contacting Tailscale or opening a network connection. A missing file
+/// returns false. An unsafe or malformed file returns an error.
+#[cfg(unix)]
+pub fn credential_saved(config: &Path, url: &str) -> ApiResult<bool> {
+    let path = crate::JobsClient::token_path(url, config)?;
+    match crate::JobToken::read(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind == tracti_model::ApiErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// An absent credential returns NotFound. Invalid or unsafe credentials
 /// fail separately. Endpoint verification happens before a connection.
 #[cfg(unix)]
@@ -201,5 +214,33 @@ mod tests {
         assert!(crate::JobToken::read(&path).unwrap().expose() == token);
         assert_eq!(err.kind, tracti_model::ApiErrorKind::Internal);
         assert!(err.message.contains("in place"));
+    }
+
+    #[test]
+    fn saved_status_needs_no_endpoint_lookup_and_rejects_invalid_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("jobs.toml");
+        let url = "https://unresolvable.invalid:443";
+        assert!(!credential_saved(&config, url).unwrap());
+        assert!(credential_saved(&config, "not a URL").is_err());
+        let invalid = crate::JobToken::from_reader(b"bad".as_slice())
+            .err()
+            .unwrap();
+        assert!(!invalid.message.contains("stdin"));
+        save_remote(&config, url, "a".repeat(64).as_bytes()).unwrap();
+        assert!(credential_saved(&config, "https://unresolvable.invalid").unwrap());
+        assert!(!credential_saved(&config, "https://unresolvable.invalid:444").unwrap());
+        let path = crate::JobsClient::token_path(url, &config).unwrap();
+        fs::write(&path, b"bad").unwrap();
+        assert_eq!(
+            credential_saved(&config, url).unwrap_err().kind,
+            tracti_model::ApiErrorKind::InvalidArgument
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            credential_saved(&config, url).unwrap_err().kind,
+            tracti_model::ApiErrorKind::Forbidden
+        );
     }
 }

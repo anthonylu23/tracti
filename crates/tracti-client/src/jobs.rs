@@ -140,8 +140,16 @@ impl JobsClient {
         allow: &[String],
         program: Option<&Path>,
     ) -> ApiResult<Self> {
-        let token = JobToken::read(&Self::token_path(url, config)?)?;
         let (base, host, port) = endpoint(url)?;
+        let token = JobToken::read(&Self::token_path(url, config)?).map_err(|e| {
+            if e.kind == ApiErrorKind::NotFound {
+                ApiError::not_found(format!(
+                    "no credential saved for this endpoint {base}. Register it with `tracti jobs remote add {base}`"
+                ))
+            } else {
+                e
+            }
+        })?;
         let allowed = allow
             .iter()
             .any(|u| endpoint(u).is_ok_and(|(b, _, _)| b == base));
@@ -459,14 +467,21 @@ fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
     crate::jobs_config::save_remote(&config, &url, "a".repeat(64).as_bytes()).unwrap();
     let client = JobsClient::new(&url, &config).unwrap();
     let server = std::thread::spawn(move || {
-        for (bytes, total) in [("YWI=", 2), ("", 1), ("Yw==", 2)] {
+        for (bytes, total, next) in [
+            ("", 2, u64::MAX),
+            ("YWI=", 2, 2),
+            ("", 1, 2),
+            ("Yw==", 2, 3),
+        ] {
             let (mut stream, _) = listener.accept().unwrap();
             for line in BufReader::new(&stream).lines() {
                 if line.unwrap().is_empty() {
                     break;
                 }
             }
-            let body = serde_json::json!({"bytes":bytes,"next_offset":if bytes=="Yw==" {3} else {2},"total":total,"eof":true}).to_string();
+            let body =
+                serde_json::json!({"bytes":bytes,"next_offset":next,"total":total,"eof":true})
+                    .to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nx-tracti-job: 1\r\nx-tracti-attempt: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         }
     });
@@ -480,6 +495,8 @@ fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
             },
         )
     };
+    let length = client.logs(JobId(1), &LogQuery::length(1)).unwrap();
+    assert!(length.bytes.is_empty() && length.total == Some(2));
     let first = read(0).unwrap();
     assert_eq!(first.bytes, b"ab");
     let end = read(first.next_offset).unwrap();

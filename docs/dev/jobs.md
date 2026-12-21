@@ -261,6 +261,9 @@ saves credentials on Unix. Linux hosts deserialize the same strict table
 as part of their full settings validation. The desktop and remote CLI
 read only the client table. Both trim the configured orchestrator URL
 and treat a blank value as absent. An explicit CLI URL takes precedence.
+`jobs_config::credential_saved(config, url)` validates the local file
+without network access. Absence returns false. Malformed or unsafe
+credentials return an error.
 
 Saves lock the trusted parent directory and stage one private
 `.tracti-jobs-credential-<random>.tmp` file there. The save removes its
@@ -999,9 +1002,10 @@ also refer to the original bytes.
   The orchestrator and client reject a nonempty chunk ending past its
   total. An empty EOF past the total is valid after rotation. The same
   offset can refer to different bytes even if the length stays the same.
-  To read the last N bytes when a total is present, request one byte, subtract N
-  from the length with saturation at zero and read from there in bounded
-  chunks. Rotation or new writes can change the length. Docker counts the
+  `LogQuery::length(attempt)` uses an empty EOF read at `u64::MAX`
+  with limit 1. No log bytes can be returned at that offset. For a tail,
+  subtract N from the optional total with saturation at zero and read
+  from there in bounded chunks. Rotation or new writes can change the length. Docker counts the
   stream it already drains without buffering the skipped bytes.
 - Artifact presence and sequential upload chunks use SHA-256, verified at
   the final chunk. Tests can stage artifacts directly at the fake.

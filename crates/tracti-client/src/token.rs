@@ -39,7 +39,9 @@ impl JobToken {
         Self::from_reader(file)
     }
     pub fn from_reader(input: impl Read) -> ApiResult<Self> {
-        let denied = || ApiError::invalid("expected one jobs credential on stdin");
+        let denied = || {
+            ApiError::invalid("expected one jobs credential (64 lowercase hexadecimal characters)")
+        };
         let mut bytes = Vec::new();
         input
             .take(66)
