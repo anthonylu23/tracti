@@ -39,30 +39,38 @@ socket, drains a bounded batch of hints at once and falls back to periodic
 ticks when binding fails. No hint carries job data or authority.
 Failed ticks log a fixed diagnostic and back off from 250 ms to 30 seconds.
 
-Dropping the guard requests shutdown, wakes waits, joins the scheduler
-and releases its lock. Check shutdown between worker calls, including
-artifact chunks, and immediately before each launch. Classify the reply
-of a launch already sent as usual. Mark unsent dispatches `not_sent`
-and requeue durably. Other running containers continue. Pending jobs
-need another owner. Restart the scheduler after upgrading the binary.
+At server shutdown the HTTP runtime signals the jobs companion while
+connections drain. It waits at most two seconds for the companion,
+including startup. The companion and scheduler share a stop flag with
+the scheduler's process transport. CLI hosts wake the scheduler and
+allow up to one second for its thread to finish. A detached scheduler
+retains the queue lock until its thread or process exits. A standalone
+`SchedulerHost` joins its thread on drop. The next owner recovers any
+interrupted tick as after a crash. Pending jobs need another owner.
+Restart the scheduler after upgrading the binary.
 
 `run --local` pins placement and drives the entire queue while it owns
 the lock. When another scheduler owns it, a standby connection checks
 for release as the client polls. This also handles two overlapping
 foreground runs. Ctrl-C sets a flag for the client to request cancellation.
-`wait` and `logs --follow` only poll. Terminal log draining uses the same
-bounded byte cursor as ordinary reads.
+Keep the host while retrying transient cancellation errors. As soon as the
+followed job reaches a terminal state, request scheduler shutdown before
+draining the final logs on the separate client connection. `wait` and
+`logs --follow` only poll.
 
 `ProcessWorker` spawns the current executable as `jobs agent` for each
 exchange, in its own process group. The scheduler and SQLite descriptors
 are close-on-exec. Stderr is discarded. Nonblocking writes and reads share
 one deadline. Stdin closes after the request. Require exactly one bounded
 newline-terminated response, matching protocol and request id, EOF and a
-successful exit. Local frame rejection precedes delivery. Spawn failure is
-`Unreachable`. A stall, partial line, malformed or oversized reply or
-abnormal exit is `Lost`. Kill the owned process group on timeout
-or pipe failure and reap the direct child. The Docker daemon may already
-have received an operation.
+successful exit. Local frame rejection precedes delivery. Spawn failure
+returns `Unreachable`. A setup error, deadline or shutdown before the first
+successful write returns `NotSent`. Both prove non-delivery for Launch.
+After a single byte, a stall, partial line, malformed or oversized reply,
+interruption or abnormal exit gives `Lost`. Shutdown can race a write.
+Classify delivery by the write result. Kill the owned process group on
+interruption, timeout or pipe failure and reap the leader in the background.
+The Docker daemon may already have received an operation.
 Allow 180 seconds for Launch, 120 plus grace for Stop/Fence, 60 plus
 the requested wait for Wait, 120 for Inspect, Collect, Logs and final
 artifact chunks, and 60 for other requests.
@@ -140,11 +148,12 @@ explicit files relative to the job directory and record `no-git`. Both
 cases are dirty. File reads are independent, so concurrent edits can
 produce a mixed snapshot.
 
-On Linux, Git metadata queries use `/usr/bin/git` with a 60-second
-deadline per call. Listings are bounded to 8 MiB and other metadata to
+On Linux, packaging runs `/usr/bin/git` unless `TRACTI_GIT` specifies
+another executable. Metadata queries have a 60-second deadline per call. Listings are bounded to 8 MiB and other metadata to
 16 KiB. A failed discovery with an enclosing `.git` marker is an error.
 The batch blob reader has a 120-second deadline, bounded headers and
-exact lengths from the pinned listing.
+exact lengths from the pinned listing. Kill timed-out Git children and
+schedule reaping in the background.
 
 Sort paths by UTF-8 bytes. Write only regular ustar entries with zero
 uid, gid and mtime, modes 0644 or 0755, and two zero records. Check
@@ -167,16 +176,18 @@ A tick probes `HasArtifact` and sends missing archives through bounded
 staged snapshots can enter the reservation transaction. Transfer failure
 or interruption leaves the job queued with no launch attempt.
 
-Before staging, expire archives at the retention age unless a job still
-references them for dispatch or collection. Recheck references under
-the SQLite writer lock. The worker checks age on Inspect under
+Before staging, expire archives at the greater of retention and 60 seconds
+unless a job still references them for dispatch or collection. Recheck
+references under the SQLite writer lock. The worker checks age on Inspect under
 `launch.lock` and tries the digest lock without waiting. New accepted
 records include the mounted snapshot digest or an empty image-only
 marker. Preserve trees for all accepted records. A legacy accepted record
 without mount information or an unfinished Collecting record pins all
-trees. Worker presence checks refresh the tree age. Partial uploads and
-abandoned extractions expire after at least 60 seconds or the configured
-retention, whichever is longer. No aggregate storage cap is enforced.
+trees. Presence checks and chunk replays refresh the worker tree age.
+Published trees get the same minimum 60 seconds as archives, partial
+uploads and abandoned extractions. Sweep the latter two even when all
+trees are pinned. This grace protects publication through submission
+and staging through launch. No aggregate storage cap is enforced.
 
 ## Durable state and transitions
 
@@ -184,9 +195,10 @@ retention, whichever is longer. No aggregate storage cap is enforced.
 has its own migrations, SQLite `user_version`, foreign keys, WAL and
 `synchronous=FULL`. Migration 1 is frozen. Migration 2 appends collection
 state and a removal marker to `jobs`. Migration 3 appends OOM evidence
-to attempts, defaulting to unknown. Writes use immediate transactions.
-Read-only operations use deferred transactions on the same connection. The queue
-never syncs.
+to attempts, defaulting to unknown. Migration 4 adds `unsent`, keyed by
+job and storing the reserved attempt number. Writes use immediate
+transactions. Read-only operations use deferred transactions on the same
+connection. The queue never syncs.
 
 The queue row binds the controller and stores project cursors and a request
 generation. `jobs` enforces uniqueness of (submitter, key). `attempts` is
@@ -204,7 +216,7 @@ table, including self transitions. A repeated observation needs no transition.
 | From | Allowed destinations |
 | --- | --- |
 | Queued (job only) | Dispatching, cancelled |
-| Dispatching | Running, uncertain, cancel requested, succeeded, failed, not sent (attempt only), queued (job only after non-delivery or fenced capacity refusal) |
+| Dispatching | Running, uncertain, cancel requested, succeeded, failed, not sent (attempt only), queued (job only after non-delivery or a fenced capacity or missing-artifact refusal) |
 | Running | Uncertain, cancel requested, succeeded, failed |
 | Uncertain | Running, cancel requested, succeeded, failed, manually lost, forced lost |
 | Cancel requested | Cancelled, uncertain (attempt only after an unconfirmed stop), manually lost or forced lost (job only with an uncertain attempt) |
@@ -221,16 +233,27 @@ owner holds the lock. Overlapping ticks on the same handle also return
 the handle. Only scheduler handles take these locks. API calls can proceed during worker exchanges.
 No database transaction or connection lock spans a worker call.
 
-Each tick retries pending stops, runs due collections, inspects workers
-including exited containers and recovers forced fences. If the number of
+Each tick recovers unsent reservations, retries stops, runs due
+collections, inspects workers including exited containers and recovers
+forced fences. If the number of
 removed job tombstones changed during inspection, discard the sample
 and reconcile on the next wake or tick. Otherwise reconcile outstanding
 attempts first, then stage eligible snapshots. Re-read the queue, node
 identities, drain status and reservations before choosing placements in
 stable order. A staging skip joins the waiting set on each fitting node,
-so later dispatches count toward the bypass limit. It validates each complete launch envelope before committing
-the batch. It commits reservations **before sending any launch**. A launch
-reply can change job state only while its dispatch is current.
+so later dispatches count toward the bypass limit. Validate each complete
+launch envelope and commit reservations **before sending any launch**.
+
+Each prepared launch has a durable `unsent` row in that transaction.
+Consume the row when rechecking the dispatch immediately before delivery.
+Skip attempts already finished or removed by another caller, including
+when recording a reply. On shutdown or error, release the untouched
+reservations as `not_sent`. If cleanup cannot commit, the next tick
+recovers those rows before reconciliation. If saving a proven pre-write
+failure fails, restore its row in a separate transaction before retrying
+cleanup. A crash after consuming a row can leave a dispatch without proof
+either way. Treat that as uncertain.
+A launch reply can change job state only while its dispatch is current.
 
 - A lost or ambiguous launch reply blocks all remaining sends to that
   worker for the rest of the tick. This holds even if cancellation has
@@ -252,13 +275,14 @@ reply can change job state only while its dispatch is current.
   `inspect` or `event`, defaulting to `unknown` for absent evidence.
 - A worker refusal under the launch lock fences that attempt against later
   delivery. A capacity refusal (pressure, CPU or memory pool, free memory,
-  GPU busy or GPU evidence) fails the attempt and returns the job to the
-  queue with that reason. The next dispatch uses the next number.
+  GPU busy or GPU evidence) or a missing artifact before create fails
+  the attempt and returns the job to the queue with that reason. The
+  scheduler stages again and uses the next attempt number.
   `max_launch_refusals` bounds these requeues per job. Zero fails the job
-  on the first refusal, and a bound of N fails it on refusal N+1. Disabled,
-  policy and missing artifact refusals fail the job immediately. There is
-  no user-facing `retries` option.
-- A lost launch reply, unavailable worker, missing container or creation
+  on the first refusal, and a bound of N fails it on refusal N+1. Disabled
+  and policy refusals fail the job immediately. There is no user-facing
+  `retries` option.
+- A lost launch reply, ambiguous worker error, missing container or creation
   without a confirmed start leaves the attempt uncertain. Keep the
   reservation. Never create a replacement or repeat the launch on a guess.
   Both `plan` and `tick` exclude a node while any attempt there remains
@@ -298,8 +322,9 @@ service must enforce ownership.
 - `JobsApi::force_resolve_lost(AttemptId)` reserves
   `POST /v1/jobs/{id}/attempts/{number}/force-resolve-lost`. It probes the
   worker with Hello during this call. Only a transport result of
-  `Unreachable` permits `forced_lost`. Any response, a lost reply, a
-  missing worker mapping or an invalid frame precludes the override.
+  `Unreachable` permits `forced_lost`. Any response, a lost reply,
+  `NotSent`, a missing worker mapping or an invalid frame precludes the
+  override.
   Execution may still be in progress. The attempt retains a durable
   `fence_pending` flag. The worker id carries this block across restarts
   and routing changes. A different worker answering at the recorded
@@ -559,7 +584,8 @@ pre-integration test journals. Use matching builds for protocol 1.
   outside this lock. Reads discard results if the job changed meanwhile.
   A per-job file lock serializes stop, fence and collection for that job.
   After collection, unlink it while holding both locks if only fences
-  and retirement markers remain. Waiters check the inode link count
+  and retirement markers remain. A late Stop or Fence does the same on
+  an already collected attempt. Waiters check the inode link count
   under both locks and reopen a retired lock before doing any work.
 - `journal.json` stores a 128-bit random worker id, enrolled controller
   and an entry per deterministic attempt name. Each change writes a
@@ -570,7 +596,9 @@ pre-integration test journals. Use matching builds for protocol 1.
 - A new launch records a fence before it can return a refusal. The worker
   validates the digest, artifact, exact reservation, current policy,
   inventory and host evidence. It records acceptance with the digest and
-  reservation before create. Only that invocation may start the container.
+  reservation before create. Record the verified full container ID in
+  `container_ids` before start or on later discovery after a lost reply.
+  Only the original launch invocation may start the container.
   Each Docker verification call has a 10-second deadline. Create and
   start each have 30 seconds. Expiry leaves acceptance durable and
   the result uncertain. Inspect reconciles the actual Docker state.
@@ -600,8 +628,10 @@ pre-integration test journals. Use matching builds for protocol 1.
   reopens the path component by component from a pinned parent on ascent.
   Descriptor use stays constant at any depth. Completed unlinks survive
   retries. Only an absent job root at the initial anchored lookup counts
-  as already removed. A failed permission repair, including missing
-  `/proc/self/fd`, or another filesystem failure records
+  as already removed. Sync the pinned `outputs/` parent after the last
+  unlink or an absence-only retry before recording `Collected`. A failed
+  directory sync, a permission repair failure (including missing
+  `/proc/self/fd`) or another filesystem failure records
   `CleanupFailed` and returns `output_cleanup_failed` with the attempt and
   OS error number when available. Fix the cause and retry Collect.
   Cached snapshots remain.
@@ -640,8 +670,15 @@ unconfirmed observation as uncertain even if it also contains timestamps.
 It retains the reservation and blocks new placements on the whole node
 until reconciliation or a confirmed fence. This preserves the same
 fence rules as any other lost launch reply.
-All container operations use verified ids. The result of create must agree
-with the filtered listing, inspection and exact mount set before start.
+The result of create must agree with the filtered listing, inspection
+and exact mount set before start. When a targeted listing comes up
+empty on an accepted attempt, Stop, Fence and Collect independently
+inspect the recorded full ID when available and the deterministic name.
+Require explicit absence for each operand. Verify every positive lookup
+against the attempt, journal ID if present and all five labels. A live
+match must be stopped before cleanup. An inconclusive lookup leaves
+recovery pending. Only this read-only inspection can use a name. Mutations
+and log reads always use verified full IDs.
 
 Bind mounts disable recursive submounts. Sources are a verified snapshot
 at `/work` (also the working directory), `outputs/<job>/` at the requested
@@ -686,7 +723,10 @@ The SHA-256 covers every archive byte including padding. Identical ranges
 can replay in `artifacts/<sha256>.part`. Only a verified
 final chunk can publish a tree at `artifacts/<sha256>/` by atomic rename.
 A per-digest lock protects chunk writes, verification and unpacking.
-Each digest has its own temporary extraction directory.
+Each digest has its own temporary extraction directory. Accepted duplicate
+ranges refresh partial age. After publication any chunk replay succeeds
+under the digest lock and returns the usual final or intermediate
+acknowledgement without starting another partial.
 
 The worker checks raw headers and writes entries into a fresh private
 directory. Absolute paths, empty or dot components, backslashes, all

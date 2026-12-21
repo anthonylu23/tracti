@@ -113,6 +113,9 @@ grace_period: 5
 
 ### What goes into /work
 
+Snapshot packaging uses `/usr/bin/git`. If Git is installed elsewhere,
+set `TRACTI_GIT` to the trusted executable's absolute path.
+
 By default the submitter packages Git-tracked files from the repository
 containing the job file. It includes current modifications, omits deleted
 files and skips untracked files. To add specific untracked files use
@@ -162,11 +165,14 @@ tracti jobs run -f job.yaml --local
 ```
 
 This pins placement to the enrolled local node and streams logs. Ctrl-C
-requests cancellation. If the enabled scheduler has no owner, this command
-drives the **whole queue** until the foreground job finishes. Otherwise
+requests cancellation. If the queue is temporarily busy, the command
+keeps trying to record the request. If the scheduler has no owner,
+`run --local` drives the **whole queue** until the job finishes. Otherwise
 it follows the existing owner and can take over when that owner stops.
-When a foreground owner exits, it finishes any exchange in progress
-and stops dispatching. Other running containers continue. Queued jobs
+When the followed job finishes, the foreground owner stops scheduling
+before reading the last logs. Shutting down the server or foreground
+scheduler interrupts its worker calls. Other running containers continue.
+The next scheduler reconciles interrupted launches. Queued jobs
 wait for another owner. Start `tracti serve` to continue dispatch and
 reconcile any jobs that finished in the meantime.
 
@@ -218,8 +224,12 @@ The queue keeps job details until the worker confirms cleanup.
 
 Unreferenced archives and worker snapshots age out under the retention
 setting. Cleanup runs on scheduler ticks and worker inventory checks.
-Active jobs keep their snapshots. Partials get at least one minute to
-resume. There is no aggregate disk quota. The fence journal persists.
+Active jobs keep their snapshots. Published archives, worker trees and
+partial uploads all get at least one minute of grace, even with
+`retention_secs = 0`. If the worker loses a staged snapshot before
+creating the container, the scheduler stages it again. These retries
+share `max_launch_refusals` with capacity refusals. There is no aggregate
+disk quota. The fence journal persists.
 
 ## Manage the node and resolve uncertainty
 
