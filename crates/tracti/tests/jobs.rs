@@ -2138,7 +2138,8 @@ fn hello_answers_while_create_holds_launch_lock_past_probe_deadline() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let before = Instant::now();
-        let hello = scope.spawn(|| (a.call(AgentCommand::Hello), before.elapsed()));
+        let agent = &a;
+        let hello = scope.spawn(move || (agent.call(AgentCommand::Hello), before.elapsed()));
         std::thread::sleep(Duration::from_secs(16));
         let replied = hello.is_finished();
         let held = !launch.is_finished();
