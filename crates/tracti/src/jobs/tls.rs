@@ -118,6 +118,7 @@ pub(super) fn provision(parent: &File, root: &Path, rotate: bool) -> Result<Stri
     let path = root.join(&stage);
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     let result = (|| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         generate(&path)?;
         let dir = directory(parent, &stage)?;
         let (_, pin) = config(&dir)?;

@@ -1241,8 +1241,10 @@ agent. For Tailscale SSH, enforce access through the tailnet SSH rules.
 `TRACTI_JOBS_STATE` overrides the default `worker/` beside the default
 usage database path (including a `TRACTI_DB` override). Usually this is
 `~/.local/share/tracti/worker`. The directory must be private to its owner
-(mode 0700). Keep this directory and its parents under local administrative
-control. Do not replace it to switch controllers. Losing the directory
+(exactly 0700, including on a worker with no scheduler). Set the mode on
+each new directory even under a restrictive umask. Create the journal
+staging file and launch lock with mode 0600. Keep the directory and its
+parents under local administrative control. Do not replace it to switch controllers. Losing the directory
 also loses the worker identity and fences.
 
 The first integrated version freezes the worker journal format, the

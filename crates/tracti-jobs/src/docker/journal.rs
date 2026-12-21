@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{ErrorKind, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 use tracti_model::jobs::*;
@@ -77,16 +77,16 @@ impl Record {
 
 impl Journal {
     fn prepare(root: &Path) -> Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)?;
+        crate::host::create_private_dirs(root)?;
         let meta = root.symlink_metadata()?;
         ensure!(
             meta.is_dir() && meta.uid() == geteuid().as_raw(),
             "invalid worker directory"
         );
-        ensure!(meta.mode() & 0o077 == 0, "worker directory must be private");
+        ensure!(
+            meta.mode() & 0o7777 == 0o700,
+            "worker directory must be private (0700)"
+        );
         Ok(())
     }
 
@@ -115,12 +115,23 @@ impl Journal {
 
     pub fn lock(root: &Path) -> Result<(File, Self)> {
         Self::prepare(root)?;
-        let lock = File::options()
+        let path = root.join("launch.lock");
+        let lock = match File::options()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("launch.lock"))?;
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(lock) => {
+                lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+                lock
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                File::options().read(true).write(true).open(path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
         lock.lock()?;
         let state = match Self::read(root)? {
             Some(journal) => journal,
@@ -190,7 +201,19 @@ impl Journal {
 
     pub fn save(&self, root: &Path) -> Result<()> {
         let tmp = root.join("journal.tmp");
-        let file = File::create(&tmp)?;
+        // Discard a leftover stage from an interrupted or older writer.
+        // Never reopen it with inherited permissions.
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         serde_json::to_writer(&file, self)?;
         file.sync_all()?;
         fs::rename(tmp, root.join("journal.json"))?;

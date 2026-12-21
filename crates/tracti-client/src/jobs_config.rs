@@ -86,6 +86,25 @@ pub fn open_remote(
     )
 }
 
+#[cfg(unix)]
+// Correct a restrictive umask on each new component before descending.
+// Never change permissions on an existing directory, including a race.
+fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let missing: Vec<_> = path
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.is_dir())
+        .collect();
+    for dir in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Validate one credential before touching the destination. Replacement
 /// is an atomic rename within the same directory. An Internal error
 /// means the new credential is visible but its durability is unknown.
@@ -101,10 +120,7 @@ fn save_with_sync(
     input: impl std::io::Read,
     sync: impl Fn(&fs::File) -> std::io::Result<()>,
 ) -> ApiResult<()> {
-    use std::{
-        io::Write,
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
-    };
+    use std::{io::Write, os::unix::fs::PermissionsExt};
     let dest = crate::JobsClient::token_path(url, config)?;
     let line = crate::token::Registration::parse(input)
         .map_err(|e| crate::jobs::registration_error(url, e))?;
@@ -113,10 +129,7 @@ fn save_with_sync(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let save = || -> std::io::Result<fs::File> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        create_private_dirs(parent)?;
         let directory = fs::File::open(parent)?;
         directory.lock()?;
         // NamedTempFile owns just this staging file, including on a

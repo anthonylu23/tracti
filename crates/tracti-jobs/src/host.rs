@@ -9,7 +9,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+            fs::{FileTypeExt, MetadataExt},
             net::UnixDatagram,
         },
     },
@@ -109,6 +109,24 @@ pub fn validate_local(spec: &JobSpec) -> ApiResult<()> {
     Ok(())
 }
 
+// Correct a restrictive umask on each new component before descending.
+// Never change permissions on an existing directory, including a race.
+pub(crate) fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let missing: Vec<_> = path
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.is_dir())
+        .collect();
+    for dir in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub struct LocalJobs {
     root: PathBuf,
     settings: HostSettings,
@@ -161,11 +179,7 @@ impl LocalJobs {
         // volume mounts, alongside (and independent of) the worker journal.
         let dir = self.root.join("orchestrator");
         for path in [&self.root, &dir] {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(path)
-                .map_err(ApiError::internal)?;
+            create_private_dirs(path).map_err(ApiError::internal)?;
             let meta = fs::symlink_metadata(path).map_err(ApiError::internal)?;
             if !meta.is_dir()
                 || meta.uid() != rustix::process::geteuid().as_raw()

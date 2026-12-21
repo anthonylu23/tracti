@@ -1213,6 +1213,7 @@ fn credential_save_corrects_restrictive_umask() {
     let url = "https://127.0.0.1:1234";
     let out = f
         .env(Command::new("/bin/sh"))
+        .env("TRACTI_JOBS_CONFIG", f.path("new/config/jobs.toml"))
         .args([
             "-c",
             r#"umask 0777; printf "tj1.%064d.%064d" 0 0 | "$1" jobs remote add "$2""#,
@@ -1223,7 +1224,13 @@ fn credential_save_corrects_restrictive_umask() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let path = tracti_client::JobsClient::token_path(url, &f.path("jobs.toml")).unwrap();
+    for dir in ["new", "new/config"] {
+        assert_eq!(
+            f.path(dir).metadata().unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+    let path = tracti_client::JobsClient::token_path(url, &f.path("new/config/jobs.toml")).unwrap();
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o7777,
         0o600

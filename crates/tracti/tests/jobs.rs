@@ -1603,6 +1603,55 @@ fn canonical_home_is_protected_before_ssh_exists() {
 }
 
 #[test]
+fn worker_requires_exact_directory_mode() {
+    let a = Agent::new(false);
+    for mode in [0o1700, 0o2700, 0o500] {
+        fs::set_permissions(a.path("state"), fs::Permissions::from_mode(mode)).unwrap();
+        let out = a.cmd().args(["worker", "--json"]).output().unwrap();
+        assert!(!out.status.success(), "accepted mode {mode:o}");
+    }
+}
+
+#[test]
+fn worker_provisions_under_restrictive_umask() {
+    let a = Agent::new(false);
+    let cmd = a.cmd();
+    let worker = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"umask 0777; exec "$0" jobs worker --json"#,
+            env!("CARGO_BIN_EXE_tracti"),
+        ])
+        .env_clear()
+        .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+        .env("TRACTI_JOBS_STATE", a.path("new/worker"))
+        .output()
+        .unwrap();
+    assert!(worker.status.success());
+    assert!(
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open(a.path("new/worker/launch.lock"))
+            .is_ok()
+    );
+    for dir in ["new", "new/worker"] {
+        assert_eq!(a.path(dir).metadata().unwrap().mode() & 0o7777, 0o700);
+    }
+    assert_eq!(
+        a.path("new/worker/journal.json").metadata().unwrap().mode() & 0o7777,
+        0o600
+    );
+}
+
+#[test]
+fn worker_journal_is_private() {
+    let a = Agent::new(false);
+    let journal = a.path("state/journal.json");
+    assert_eq!(journal.metadata().unwrap().mode() & 0o7777, 0o600);
+}
+
+#[test]
 fn worker_refuses_unversioned_and_unknown_journals() {
     let a = Agent::enrolled();
     let path = a.path("state/journal.json");

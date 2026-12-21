@@ -343,22 +343,27 @@ fn material(f: &Fixture) -> Vec<Vec<u8>> {
 fn bearer_has_exact_mode_despite_restrictive_umask() {
     use std::os::unix::fs::MetadataExt;
     let f = Fixture::new();
-    f.token(&[], true);
     let cmd = f.cmd();
-    let shell = Command::new("/bin/sh")
-        .args(["-c", "umask 0777; exec \"$0\" jobs token --rotate", CLI])
-        .env_clear()
-        .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
-        .output()
-        .unwrap();
-    assert!(shell.status.success());
-    assert_eq!(
-        fs::metadata(f.0.path().join("state/orchestrator/jobs.token"))
-            .unwrap()
-            .mode()
-            & 0o7777,
-        0o600
-    );
+    for options in [&[][..], &["--rotate"], &["--rotate-tls"]] {
+        let shell = Command::new("/bin/sh")
+            .args(["-c", r#"umask 0777; exec "$0" jobs token "$@""#, CLI])
+            .args(options)
+            .env_clear()
+            .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+            .output()
+            .unwrap();
+        assert!(shell.status.success(), "{options:?}");
+        for name in ["state", "state/orchestrator", "state/orchestrator/tls"] {
+            assert_eq!(
+                f.0.path().join(name).metadata().unwrap().mode() & 0o7777,
+                0o700
+            );
+        }
+        for name in ["jobs.token", "tls/key.der", "tls/cert.der"] {
+            let path = f.0.path().join("state/orchestrator").join(name);
+            assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        }
+    }
 }
 
 #[test]
