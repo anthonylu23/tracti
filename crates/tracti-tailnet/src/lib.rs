@@ -124,6 +124,23 @@ impl Lookup {
                     let Slot::Running(child) = &mut *slot else {
                         return None;
                     };
+                    // Pin the group leader until the last signal. After try_wait
+                    // its PID could already belong to another process.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        use rustix::process::{
+                            Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid,
+                        };
+                        let pid = Pid::from_raw(child.id() as i32)?;
+                        let flags =
+                            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+                        if waitid(WaitId::Pid(pid), flags).ok()?.is_none() {
+                            drop(slot);
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        let _ = kill_process_group(pid, Signal::KILL);
+                    }
                     if let Some(status) = child.try_wait().ok()? {
                         // Unregister under the same lock as reap, before PID reuse.
                         *slot = Slot::Idle;
@@ -319,5 +336,26 @@ mod tests {
             )
             .is_none()
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn normal_exit_terminates_a_descendant_that_closed_stdout() {
+    let pid = read(
+        Path::new("/bin/sh"),
+        &["-c", "sleep 3 >/dev/null & echo $!"],
+        deadline(),
+    )
+    .unwrap()
+    .as_u64()
+    .unwrap();
+    let end = Instant::now() + Duration::from_millis(500);
+    while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat.contains(") Z ") || stat.contains(") X ") {
+            return;
+        }
+        assert!(Instant::now() < end, "lookup descendant survived");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
