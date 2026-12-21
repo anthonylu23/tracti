@@ -1,4 +1,5 @@
-//! One child per request. After the first byte any loss is ambiguous.
+//! Bounded agent exchanges. After the first byte any loss is ambiguous.
+pub(crate) mod ssh;
 use crate::{TransportError, Worker};
 use rustix::fs::{OFlags, fcntl_setfl};
 use std::{
@@ -55,7 +56,8 @@ impl ProcessWorker {
     }
 
     fn exchange(
-        &self,
+        shutdown: &AtomicBool,
+        keep_open: bool,
         child: &mut Child,
         mut input: &[u8],
         written: &mut bool,
@@ -69,7 +71,7 @@ impl ProcessWorker {
         let mut buf = [0; 8192];
         let mut eof = false;
         while !input.is_empty() {
-            if self.shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match writer.write(input) {
@@ -85,16 +87,28 @@ impl ProcessWorker {
             }
         }
         // The agent loops until EOF.
-        drop(writer);
-        while !self.shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
+        if keep_open {
+            child.stdin = Some(writer);
+        } else {
+            drop(writer);
+        }
+        while !shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
             if !eof {
                 match reader.read(&mut buf) {
+                    Ok(0) if keep_open => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(0) => eof = true,
                     Ok(n) => {
                         if output.len() + n > MAX_FRAME_BYTES + 1 {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
                         output.extend_from_slice(&buf[..n]);
+                        if keep_open && buf[..n].contains(&b'\n') {
+                            if output.pop() != Some(b'\n') || output.contains(&b'\n') {
+                                return Err(io::ErrorKind::InvalidData.into());
+                            }
+                            child.stdout = Some(reader);
+                            return Ok(output);
+                        }
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -112,6 +126,17 @@ impl ProcessWorker {
         }
         Err(io::ErrorKind::TimedOut.into())
     }
+}
+
+fn terminate(mut child: Child) {
+    // No wait has consumed the leader on this path. Its id cannot
+    // have been reused by another process group.
+    use rustix::process::{Pid, Signal, kill_process_group};
+    if let Some(group) = Pid::from_raw(child.id() as i32) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+    let _ = child.kill();
+    crate::docker::process::reap(child);
 }
 
 fn budget(command: &AgentCommand) -> Duration {
@@ -159,15 +184,15 @@ impl ProcessWorker {
         use TransportError::Lost;
         // An empty slice is used only when a test has already sent a frame.
         let mut written = input.is_empty();
-        let Ok(bytes) = self.exchange(&mut child, input, &mut written, deadline) else {
-            // No wait has consumed the leader on this path. Its id cannot
-            // have been reused by another process group.
-            use rustix::process::{Pid, Signal, kill_process_group};
-            if let Some(group) = Pid::from_raw(child.id() as i32) {
-                let _ = kill_process_group(group, Signal::KILL);
-            }
-            let _ = child.kill();
-            crate::docker::process::reap(child);
+        let Ok(bytes) = Self::exchange(
+            &self.shutdown,
+            false,
+            &mut child,
+            input,
+            &mut written,
+            deadline,
+        ) else {
+            terminate(child);
             return Err(if written {
                 Lost
             } else {

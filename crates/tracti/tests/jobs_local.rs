@@ -282,7 +282,7 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
             &f.call(&["nodes", "add", "box", "--ssh", "owner@box"], 1)
                 .stderr
         )
-        .contains("phase 3")
+        .contains("tracti jobs key")
     );
     assert!(
         String::from_utf8_lossy(&f.call(&["list", "--remote", "http://localhost"], 1).stderr)

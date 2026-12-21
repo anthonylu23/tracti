@@ -4,7 +4,7 @@ mod fetch;
 mod follow;
 mod submit;
 use crate::render;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use std::{
     io::{self, BufRead, Read, Write},
@@ -107,13 +107,13 @@ pub enum WorkerAction {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum NodeAction {
-    /// Enroll the local worker.
+    /// Enroll a local worker or a remote worker over SSH.
     Add {
         #[arg(default_value = "local")]
         name: String,
         #[arg(long, conflicts_with = "ssh")]
         local: bool,
-        #[arg(long, hide = true)]
+        #[arg(long, value_name = "USER@HOST")]
         ssh: Option<String>,
     },
     /// Remove the routing entry. Worker ownership is unchanged.
@@ -508,11 +508,34 @@ fn show(detail: &JobDetail) {
 }
 
 fn nodes(items: &[JobNode]) {
-    let mut table = render::table(&["name", "worker", "draining", "blocked", "last contact"]);
+    let mut table = render::table(&[
+        "name",
+        "worker",
+        "reachable",
+        "enabled",
+        "enrolled",
+        "protocol",
+        "Docker",
+        "NVIDIA registered",
+        "draining",
+        "blocked",
+        "last contact",
+    ]);
     for n in items {
+        let p = n.probe.as_ref();
         table.add_row([
             n.name.clone(),
             n.worker_id.escape_default().to_string(),
+            yes(p.map(|p| p.reachable)).to_string(),
+            yes(p.and_then(|p| p.enabled)).to_string(),
+            yes(p.and_then(|p| p.enrolled)).to_string(),
+            match p.and_then(|p| p.protocol) {
+                Some(v) if v != JOBS_AGENT_PROTOCOL => format!("{v} incompatible"),
+                Some(v) => v.to_string(),
+                None => "unknown".into(),
+            },
+            yes(p.and_then(|p| p.docker)).to_string(),
+            yes(p.and_then(|p| p.nvidia_runtime_registered)).to_string(),
             yes(Some(n.draining)).to_string(),
             n.blocked.map(reason).unwrap_or_default(),
             n.last_contact.map(time).unwrap_or_default(),
@@ -614,12 +637,9 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
         Action::Nodes { action } => match action {
             None => print(json, &api.nodes()?, |items| nodes(items))?,
             Some(NodeAction::Add { name, ssh, .. }) => {
-                if ssh.is_some() {
-                    bail!("remote nodes arrive in phase 3");
-                }
                 node(api.add_node(&JobNodeInput {
                     name: name.clone(),
-                    ssh: "local".into(),
+                    ssh: ssh.clone().unwrap_or_else(|| "local".into()),
                     command: None,
                 })?)?;
             }

@@ -306,7 +306,7 @@ fn host_owns_until_join_and_wakes_on_another_connections_submission() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn host_defaults_off_and_unknown_keys_and_remote_routes_are_rejected() {
+fn host_defaults_off_and_rejects_unknown_settings_and_keyless_ssh() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("jobs.toml");
     let load = || LocalJobs::load(dir.path().join("state"), &file);
@@ -325,7 +325,7 @@ fn host_defaults_off_and_unknown_keys_and_remote_routes_are_rejected() {
         })
         .unwrap_err()
         .message
-        .contains("phase 3")
+        .contains("tracti jobs key")
     );
     q.submit(&request("a")).unwrap();
 }

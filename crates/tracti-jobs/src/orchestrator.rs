@@ -1,5 +1,6 @@
 mod artifacts;
 mod outputs;
+mod routes;
 use crate::{
     Clock, Worker,
     admission::{valid_capabilities, valid_evidence},
@@ -26,6 +27,8 @@ pub struct Orchestrator {
     store: Store,
     settings: OrchestratorSettings,
     workers: BTreeMap<String, Arc<dyn Worker>>,
+    #[cfg(target_os = "linux")]
+    remote: routes::Remote,
     clock: Clock,
     next_request: AtomicU64,
     tick_guard: Mutex<bool>,
@@ -113,6 +116,8 @@ impl Orchestrator {
             store,
             settings,
             workers,
+            #[cfg(target_os = "linux")]
+            remote: Default::default(),
             clock,
             tick_guard: Mutex::new(false),
             scheduler,
@@ -153,8 +158,15 @@ impl Orchestrator {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    fn worker(&self, node: &str) -> Option<&Arc<dyn Worker>> {
-        self.local.as_ref().or_else(|| self.workers.get(node))
+    fn worker(&self, name: &str) -> Option<Arc<dyn Worker>> {
+        if self.local.is_none() {
+            return self.workers.get(name).cloned();
+        }
+        let node = self
+            .store
+            .read(|db| Ok(db.nodes()?.into_iter().find(|n| n.name == name)))
+            .ok()??;
+        self.route(name, &node.ssh)
     }
 
     fn call(
@@ -313,7 +325,7 @@ impl Orchestrator {
             return Ok(());
         }
         let removals = self.store.read(|db| db.removals())?;
-        let mut fleet = self.inspect()?;
+        let mut fleet = self.tick_inventory(removals)?;
         self.recover_forced(&mut fleet)?;
         if self.stopping() {
             return Ok(());
@@ -408,11 +420,13 @@ impl Orchestrator {
                     Some(&node.worker_id),
                     AgentCommand::Launch(Box::new(launch)),
                 );
-                let worker = self.worker(&node.name).ok_or(PendingReason::Unreachable);
+                let worker = self
+                    .route(&node.name, &node.ssh)
+                    .ok_or(PendingReason::Unreachable);
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
                         db.reserve_delivery(attempt)?;
-                        prepared.push((node.worker_id.clone(), attempt, worker.as_ref(), request))
+                        prepared.push((node.worker_id.clone(), attempt, worker, request))
                     }
                     Err(reason) => {
                         let record = records
@@ -1020,19 +1034,25 @@ impl JobsApi for Orchestrator {
     }
 
     fn nodes(&self) -> ApiResult<Vec<JobNode>> {
-        self.store.read(|db| {
+        let mut nodes = self.store.read(|db| {
             let records = db.records()?;
             Ok(db
                 .nodes()?
                 .into_iter()
                 .map(|node| node_status(node, &records))
-                .collect())
-        })
+                .collect::<Vec<_>>())
+        })?;
+        if self.local.is_some() {
+            for node in &mut nodes {
+                self.probe(node)?;
+            }
+        }
+        Ok(nodes)
     }
 
     fn add_node(&self, input: &JobNodeInput) -> ApiResult<JobNode> {
-        if self.local.is_some() && (input.ssh != "local" || input.command.is_some()) {
-            return Err(ApiError::invalid("remote nodes arrive in phase 3"));
+        if self.local.is_some() && input.command.is_some() {
+            return Err(ApiError::invalid("custom worker commands are forbidden"));
         }
         let name = input.name.as_str();
         if input.ssh.is_empty()
@@ -1052,7 +1072,27 @@ impl JobsApi for Orchestrator {
         if let Some(existing) = self.store.read(|db| existing_node(&db, input))? {
             return Ok(existing);
         }
-        let worker_id = match self.call(name, None, AgentCommand::Hello) {
+        #[cfg(target_os = "linux")]
+        if self.local.is_some() && input.ssh != "local" {
+            if !crate::process::ssh::valid(&input.ssh) {
+                return Err(ApiError::invalid(
+                    "invalid SSH destination, expected USER@HOST",
+                ));
+            }
+            if !self.directory.join(crate::process::ssh::KEY).is_file() {
+                return Err(ApiError::invalid(
+                    "create a dedicated key with tracti jobs key first",
+                ));
+            }
+        }
+        let worker = self
+            .route(name, &input.ssh)
+            .ok_or_else(|| ApiError::unavailable("worker unavailable"))?;
+        let send = |id: Option<&str>, command| {
+            let req = self.prepare(id, command)?;
+            Self::response(req.request_id, worker.call(req))
+        };
+        let worker_id = match send(None, AgentCommand::Hello) {
             Ok(AgentReply::Hello(caps)) => caps.worker_id,
             Err(PendingReason::ControllerMismatch) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));
@@ -1062,7 +1102,7 @@ impl JobsApi for Orchestrator {
             }
             _ => return Err(ApiError::unavailable("worker hello protocol error")),
         };
-        match self.call(name, Some(&worker_id), AgentCommand::Enroll) {
+        match send(Some(&worker_id), AgentCommand::Enroll) {
             Ok(AgentReply::Enrolled) => {}
             Err(PendingReason::ControllerMismatch | PendingReason::Disabled) => {
                 return Err(ApiError::forbidden("worker refused enrollment"));

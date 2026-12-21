@@ -193,11 +193,11 @@ impl LocalJobs {
             Arc::new(chrono::Utc::now),
         )?
         .with_retention(s.retention_secs);
-        if q.nodes()?
-            .iter()
-            .any(|node| node.ssh != "local" || node.command.is_some())
-        {
-            return Err(ApiError::invalid("remote nodes arrive in phase 3"));
+        if q.nodes()?.iter().any(|node| {
+            (node.ssh != "local" && !crate::process::ssh::valid(&node.ssh))
+                || node.command.is_some()
+        }) {
+            return Err(ApiError::invalid("invalid stored jobs route"));
         }
         q.shutdown = shutdown;
         q.local = Some(Arc::new(
