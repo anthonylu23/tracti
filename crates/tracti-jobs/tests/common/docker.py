@@ -79,6 +79,16 @@ elif op == 'ps':
             emit([cid, labels['tracti.worker'], labels['tracti.controller']])
         elif mode == 'bad-filter':
             emit([cid, labels.get('tracti.worker', ''), labels.get('tracti.controller', '')])
+elif op == 'events':
+    assert 'type=container' in options('filter') and 'event=oom' in options('filter')
+    cid, = [v.split('=',1)[1] for v in options('filter') if v.startswith('container=')]
+    assert len(cid)==64
+    if (root / 'oom').exists():
+        mode = (root / 'oom').read_text()
+        if mode == 'event':
+            print('oom ' + cid)
+        if mode == 'unrelated':
+            print('oom ' + 'f'*64)
 elif op == 'create':
     command = args[args.index('--')+1:]
     args = args[:args.index('--')]
@@ -111,6 +121,9 @@ else:
     state = data[3]
     if op == 'container':
         assert args[0] == 'inspect'
+        if '{{.State.OOMKilled}}' in args:
+            print('true' if (root / 'oom').exists() and (root / 'oom').read_text()=='late' else 'false')
+            sys.exit(0)
         if mode == 'vanish-inspect' and not (root / 'vanished').exists():
             (root / 'vanished').touch()
             path.unlink()

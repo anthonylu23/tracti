@@ -365,6 +365,33 @@ printf abcdef >&2"#,
             panic!()
         };
         let exit = c.exit.unwrap();
+        eprintln!("case {i} exit evidence {exit:?}");
+        if i == 2 {
+            let ids = guard.list();
+            assert_eq!(ids.len(), 1);
+            let events = docker(&[
+                "events",
+                "--since",
+                "1m",
+                "--until",
+                &chrono::Utc::now().to_rfc3339(),
+                "--filter",
+                "type=container",
+                "--filter",
+                &format!("container={}", ids[0]),
+                "--filter",
+                "event=oom",
+                "--format",
+                "{{.Action}} {{.Actor.ID}}",
+            ]);
+            eprintln!(
+                "filtered oom history available {} matching {}",
+                events.status.success(),
+                String::from_utf8_lossy(&events.stdout)
+                    .lines()
+                    .any(|line| line == format!("oom {}", ids[0]))
+            );
+        }
         assert_eq!(exit.oom, i == 2, "case {i}: {exit:?}");
         assert_eq!(exit.code, [0, 17, 137, 23, 137][i]);
         if i == 1 {
@@ -1807,4 +1834,30 @@ fn worker_snapshot_retention_protects_live_mounts_and_expires_orphans() {
     assert_eq!(a.call(collect(&l)), AgentReply::Collected);
     inspect();
     assert!(!path.exists());
+}
+
+#[test]
+fn oom_requires_positive_evidence_for_the_same_container() {
+    for (mode, expected) in [
+        ("unrelated", "unknown"),
+        ("event", "event"),
+        ("late", "inspect"),
+        ("none", "unknown"),
+    ] {
+        let a = Agent::enrolled();
+        a.write("fault", "exit:137");
+        a.write("oom", mode);
+        let AgentReply::Launched { container, .. } =
+            a.call(AgentCommand::Launch(Box::new(job(1, ""))))
+        else {
+            panic!()
+        };
+        let exit = container.exit.unwrap();
+        assert_eq!(exit.code, 137);
+        assert_eq!(exit.oom, expected != "unknown");
+        assert_eq!(
+            serde_json::to_value(exit).unwrap()["oom_evidence"],
+            expected
+        );
+    }
 }

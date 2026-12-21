@@ -679,13 +679,18 @@ fn exit_during_downtime_is_persisted_once() {
     let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     v[3]["Status"] = "exited".into();
     v[3]["FinishedAt"] = "2026-12-20T00:00:01Z".into();
-    v[3]["ExitCode"] = 21.into();
+    v[3]["ExitCode"] = 137.into();
+    f.write("oom", "event");
     fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
     let host = f.host();
-    f.call(&["wait", "1"], 21);
+    f.call(&["wait", "1"], 137);
     drop(host);
     let d = f.api().get(JobId(1)).unwrap();
     assert_eq!(d.attempts.len(), 1);
+    assert_eq!(
+        d.attempts[0].exit.as_ref().unwrap().oom_evidence,
+        OomEvidence::Event
+    );
     assert_eq!(
         d.events
             .iter()

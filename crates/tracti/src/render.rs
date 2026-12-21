@@ -924,6 +924,7 @@ pub fn schemas() -> serde_json::Value {
         AdmissionEvidence,
         Reservation,
         ExitStatus,
+        OomEvidence,
         Container,
         Inventory,
         Launch,

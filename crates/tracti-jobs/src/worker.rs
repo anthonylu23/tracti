@@ -160,6 +160,7 @@ impl FakeWorker {
             .get_or_insert(ExitStatus {
                 code,
                 oom: false,
+                oom_evidence: OomEvidence::Unknown,
                 finished_at: (self.now)(),
             });
     }
@@ -279,6 +280,7 @@ impl Local {
                     container.exit = Some(ExitStatus {
                         code,
                         oom: false,
+                        oom_evidence: OomEvidence::Unknown,
                         finished_at: now,
                     });
                     self.unresolved.remove(&container.attempt);
@@ -435,6 +437,7 @@ impl Local {
                 c.exit.get_or_insert(ExitStatus {
                     code: 143,
                     oom: false,
+                    oom_evidence: OomEvidence::Unknown,
                     finished_at: now,
                 });
                 c.exit.clone()

@@ -35,7 +35,8 @@ struct State {
     finished_at: DateTime<Utc>,
     exit_code: i32,
     #[serde(rename = "OOMKilled")]
-    oom_killed: bool,
+    #[serde(default)]
+    oom_killed: Option<bool>,
 }
 
 #[derive(Deserialize, Debug, Eq, PartialEq)]
@@ -370,6 +371,63 @@ impl Cli<'_> {
             .ok_or_else(|| anyhow::anyhow!("container missing"))
     }
 
+    // Docker may publish the OOM event before updating State.OOMKilled.
+    // An absent event (bounded history), lookup failure or SIGKILL alone
+    // is inconclusive. Never let a secondary probe invalidate an exit.
+    fn oom_evidence(&self, id: &str, state: &State) -> OomEvidence {
+        if state.oom_killed == Some(true) {
+            return OomEvidence::Inspect;
+        }
+        if state.exit_code != 137 {
+            return OomEvidence::Unknown;
+        }
+        let probe = || -> Result<OomEvidence> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let since = state.started_at.timestamp().saturating_sub(1).to_string();
+            let now = Utc::now();
+            let until = (state.finished_at + chrono::Duration::milliseconds(250))
+                .min(now + chrono::Duration::milliseconds(250))
+                .max(now)
+                .to_rfc3339();
+            let mut events = self.command("events")?;
+            events.args([
+                "--filter=type=container",
+                "--filter=event=oom",
+                &format!("--filter=container={id}"),
+                "--since",
+                &since,
+                "--until",
+                &until,
+                "--format",
+                "{{.Action}} {{.Actor.ID}}",
+            ]);
+            if let Ok((status, out)) = process::output(&mut events, deadline, 64 * 1024)
+                && status.success()
+                && out
+                    .split(|&b| b == b'\n')
+                    .any(|line| line.strip_prefix(b"oom ") == Some(id.as_bytes()))
+            {
+                return Ok(OomEvidence::Event);
+            }
+            let (status, out) = process::output(
+                self.command("container")?.args([
+                    "inspect",
+                    "--format",
+                    "{{.State.OOMKilled}}",
+                    id,
+                ]),
+                deadline,
+                64,
+            )?;
+            Ok(if status.success() && out.trim_ascii() == b"true" {
+                OomEvidence::Inspect
+            } else {
+                OomEvidence::Unknown
+            })
+        };
+        probe().unwrap_or_default()
+    }
+
     fn inspect_if_present(&self, id: &str) -> Result<Option<Owned>> {
         let (status, out) = process::output(
             self.command("container")?
@@ -420,11 +478,15 @@ impl Cli<'_> {
         let exit = match state.status.as_str() {
             "created" if started_at.is_none() => None,
             "running" | "paused" if started_at.is_some() => None,
-            "exited" if started_at.is_some() && state.finished_at.year() > 1 => Some(ExitStatus {
-                code: state.exit_code,
-                oom: state.oom_killed,
-                finished_at: state.finished_at,
-            }),
+            "exited" if started_at.is_some() && state.finished_at.year() > 1 => {
+                let oom_evidence = self.oom_evidence(id, &state);
+                Some(ExitStatus {
+                    code: state.exit_code,
+                    oom: oom_evidence != OomEvidence::Unknown,
+                    oom_evidence,
+                    finished_at: state.finished_at,
+                })
+            }
             _ => {
                 started_at = None;
                 unconfirmed_status = Some(state.status);

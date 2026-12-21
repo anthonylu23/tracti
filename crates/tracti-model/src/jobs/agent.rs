@@ -91,10 +91,22 @@ pub struct Reservation {
     pub devices: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OomEvidence {
+    #[default]
+    Unknown,
+    Inspect,
+    Event,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExitStatus {
     pub code: i32,
+    /// Positive evidence only. False cannot exclude an OOM kill.
     pub oom: bool,
+    #[serde(default)]
+    pub oom_evidence: OomEvidence,
     pub finished_at: DateTime<Utc>,
 }
 

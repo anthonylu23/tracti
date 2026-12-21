@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     // reuse an id that a worker may still have fenced in its journal.
     r#"ALTER TABLE jobs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE jobs ADD COLUMN collection TEXT NOT NULL DEFAULT '"retained"';"#,
+    r#"ALTER TABLE attempts ADD COLUMN oom_evidence TEXT NOT NULL DEFAULT '"unknown"';"#,
 ];
 
 pub(crate) struct Store(Mutex<Connection>);
@@ -252,7 +253,7 @@ impl Db<'_> {
             pending: field(row, 5)?,
             bypasses: row.get(6)?,
         };
-        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id FROM attempts WHERE job=? ORDER BY number")?;
+        let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id,oom_evidence FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
         let mut attempts = Vec::new();
         while let Some(r) = rows.next()? {
@@ -261,6 +262,7 @@ impl Db<'_> {
                 Some(ms) => Some(ExitStatus {
                     code: r.get(5)?,
                     oom: r.get(6)?,
+                    oom_evidence: field(r, 12)?,
                     finished_at: time(ms)?,
                 }),
             };
@@ -388,12 +390,12 @@ impl Db<'_> {
             ],
         )?;
         if let Some(a) = record.attempts.last() {
-            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal, fence_pending=excluded.fence_pending,
-                    code=excluded.code,oom=excluded.oom,finished=excluded.finished",
+            self.0.execute("INSERT INTO attempts(job,node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id,oom_evidence)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job,number) DO UPDATE SET state=excluded.state,started=excluded.started,refusal=excluded.refusal, fence_pending=excluded.fence_pending,
+                    code=excluded.code,oom=excluded.oom,finished=excluded.finished,oom_evidence=excluded.oom_evidence",
                 params![i64::try_from(job.id.0)?, a.node, json(&a.reservation)?, json(&a.state)?, a.dispatched_at.timestamp_millis(),
                     a.started_at.map(|t| t.timestamp_millis()), a.exit.as_ref().map(|e| e.code),
-                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending, a.worker_id])?;
+                    a.exit.as_ref().map(|e| e.oom), a.exit.as_ref().map(|e| e.finished_at.timestamp_millis()), a.id.number, json(&a.refusal)?, a.fence_pending, a.worker_id,json(&a.exit.as_ref().map(|e|e.oom_evidence).unwrap_or_default())?])?;
         }
         self.event(record, now, reason)
     }
