@@ -686,8 +686,7 @@ impl Orchestrator {
                 // state transition and its Stop has not yet returned.
                 let result = match &reply {
                     Ok(AgentReply::Launched { container, .. })
-                        if container.unconfirmed_status.is_none()
-                            && container.started_at.is_some()
+                        if confirmed(container)
                             && record
                                 .attempts
                                 .last()
@@ -1072,6 +1071,12 @@ fn retryable_refusal(reason: PendingReason) -> bool {
     )
 }
 
+// A confirmed exit can stand alone. A created container with neither
+// endpoint and an indeterminate status still require reconciliation.
+fn confirmed(c: &Container) -> bool {
+    c.unconfirmed_status.is_none() && (c.started_at.is_some() || c.exit.is_some())
+}
+
 /// A changed raw start is evidence even if the attempt is still running.
 fn observe(
     db: &Db<'_>,
@@ -1081,7 +1086,7 @@ fn observe(
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
     let observation = observation.and_then(|c| {
-        if c.unconfirmed_status.is_none() && c.started_at.is_some() {
+        if confirmed(c) {
             Ok(c)
         } else {
             Err(PendingReason::InventoryConflict)
@@ -1233,13 +1238,7 @@ impl JobsApi for Orchestrator {
                             a.worker_id == inv.capabilities.worker_id
                                 && a.state != AttemptState::CancelRequested
                         })
-                        .any(|a| {
-                            !inv.containers.iter().any(|c| {
-                                matches(a, c)
-                                    && c.unconfirmed_status.is_none()
-                                    && c.started_at.is_some()
-                            })
-                        });
+                        .any(|a| !inv.containers.iter().any(|c| matches(a, c) && confirmed(c)));
                     if missing
                         || schedule::blocked_by_attempt(&inv.capabilities.worker_id, &records)
                         || schedule::check_inventory(inv, &records, &stopped).is_err()

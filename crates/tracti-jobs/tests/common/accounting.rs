@@ -731,3 +731,57 @@ fn changed_running_reading_is_evidence_only_and_receipt_precedes_application() {
     q.tick().unwrap();
     check_interval(&dir, &q, id, 100, Some(180), 80);
 }
+
+#[test]
+fn confirmed_exit_without_a_start_is_visible_but_charges_nothing() {
+    struct ExitOnly(Arc<FakeWorker>);
+    impl Worker for ExitOnly {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let mut reply = self.0.call(request)?;
+            match &mut reply.reply {
+                AgentReply::Launched { container, .. } => container.started_at = None,
+                AgentReply::Inventory(i) => {
+                    for c in &mut i.containers {
+                        c.started_at = None;
+                    }
+                }
+                _ => {}
+            }
+            Ok(reply)
+        }
+    }
+    for fast in [true, false] {
+        let dir = tempdir().unwrap();
+        let time = Time::default();
+        let worker = time.worker();
+        let q = time.open(&dir, Arc::new(ExitOnly(worker.clone())));
+        let id = q.submit(&request("no-start")).unwrap().id;
+        time.set(100);
+        worker.next_launch(if fast {
+            LaunchFault::FastExit(0)
+        } else {
+            LaunchFault::LoseAfter
+        });
+        q.tick().unwrap();
+        if !fast {
+            time.set(150);
+            worker.finish(attempt(id), 0);
+            time.set(200);
+            q.tick().unwrap();
+        }
+        let detail = q.get(id).unwrap();
+        assert_eq!(detail.job.state, JobState::Succeeded);
+        let a = &detail.attempts[0];
+        assert!(a.started_at.is_none());
+        assert_eq!(
+            a.exit.as_ref().unwrap().finished_at,
+            at(if fast { 100 } else { 150 })
+        );
+        let rows = q.list().unwrap();
+        assert_eq!(
+            rows[0].summary.as_ref().unwrap().last_attempt.as_ref(),
+            Some(a)
+        );
+        assert_eq!(stats(&q).nodes["node"].core_ms, 0);
+    }
+}

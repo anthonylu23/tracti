@@ -689,7 +689,8 @@ A launch reply can change job state only while its dispatch is current.
   uncertain, including an attempt whose job has a pending cancellation.
   Node responses show this block even when draining or resuming. A tick
   can reconcile uncertainty from a matching start or exit when there is
-  no pending cancellation or resolution.
+  no pending cancellation or resolution. A confirmed exit without any
+  reported start records only the end and contributes no compute.
 - Queued cancellation completes locally. Otherwise commit cancel intent
   first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
