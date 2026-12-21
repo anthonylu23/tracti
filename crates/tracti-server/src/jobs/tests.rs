@@ -1327,3 +1327,121 @@ fn duplicate_listeners_canonicalize_only_mapped_addresses() {
             .map(|s| s.parse::<SocketAddr>().unwrap())
     );
 }
+
+#[tokio::test]
+async fn partial_hello_and_tiny_records_cannot_extend_handshake_deadline() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client =
+        ClientConnection::new(tls().1.clone(), JOBS_TLS_NAME.try_into().unwrap()).unwrap();
+    let mut hello = vec![];
+    client.write_tls(&mut hello).unwrap();
+    tokio::spawn(serve(listener, Router::new()));
+    let start = Instant::now();
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(&hello[..12]).await.unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let (mut rx, mut tx) = stream.split();
+    let mut buf = [0u8];
+    let tiny = async {
+        for byte in &hello[5..] {
+            if tx.write_all(&[22, 3, 3, 0, 1, *byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::select! {
+            _=tiny=> unreachable!(),
+            result=rx.read(&mut buf)=>assert!(matches!(result,Ok(0)|Err(_))),
+        }
+        assert_eq!(partial.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(4900));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_cancels_an_active_owner_lookup() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "TRACTI_TEST_OWNER_CHILD";
+    let Some(pid_file) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("tailscale");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+if [ "$1" = status ]; then echo '{}'; exit; fi
+[ "$1" = whois ] || exit 1
+echo $$ > "$TRACTI_TEST_OWNER_CHILD"
+exec sleep 8
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--test-threads=4",
+            ])
+            .env(CHILD, dir.path().join("pid"))
+            .env("TRACTI_TAILSCALE", cli)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let (publisher, runtime) = channel("server".into(), vec![]);
+    let routes = publisher.jobs.clone();
+    publisher.publish(vec![], tls().0.clone(), Arc::new(Stub::default()), || {
+        Some(TOKEN)
+    });
+    let run = tokio::spawn(runtime.run(crate::shutdown_signal()));
+    let request = Request::builder()
+        .uri("/v1/jobs")
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
+        .extension(ConnectInfo(
+            "100.64.0.2:1234".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let reply = tokio::spawn(routes.router(Arc::new(vec![])).oneshot(request));
+    let start = Instant::now();
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(
+        Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(std::process::id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        run.await.unwrap();
+        assert_eq!(reply.await.unwrap().unwrap().status(), 403);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

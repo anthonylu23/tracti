@@ -161,3 +161,24 @@ fn read_across_atomic_replacement_reopens_the_unlinked_inode() {
     assert_eq!(error.kind, tracti_model::ApiErrorKind::Forbidden);
     assert_eq!(retries, 3);
 }
+
+#[test]
+fn registration_consumes_one_exact_line() {
+    let valid = synthetic("a");
+    for line in [&valid, &format!("{valid}\n")] {
+        assert!(Registration::parse(line.as_bytes()).is_ok());
+    }
+    for bad in [
+        format!("{valid}x"),
+        format!("{valid}\n{valid}"),
+        format!("{valid}\r\n"),
+        valid.replace(".f", "..f"),
+        valid.replacen('a', "", 1),
+        synthetic("A"),
+        valid.replace('f', "F"),
+        valid.replacen("aa", "é", 1),
+        valid.replacen('f', "\0", 1),
+    ] {
+        assert!(Registration::parse(bad.as_bytes()).is_err());
+    }
+}

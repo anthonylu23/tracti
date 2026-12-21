@@ -61,7 +61,7 @@ impl JobIdentity {
 }
 
 pub struct JobPublisher {
-    jobs: JobRoutes,
+    pub(super) jobs: JobRoutes,
     ready: oneshot::Sender<(Vec<SocketAddr>, JobIdentity)>,
 }
 

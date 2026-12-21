@@ -115,12 +115,31 @@ def check_trace(trace, *fields):
     # in rustls handshake fields. Check 16 digits everywhere, including
     # those fields, and keep the eight-digit check for all other output.
     # Also check hex dumps of eight ASCII bytes across whitespace.
-    compact = re.sub(rb'\s', b'', trace.lower())
+    trace = trace.lower()
+    for marker in (b'/v1/jobs', b'?attempt=', b'?path=', b'payload, not a credential',
+                   b'trace-denied', b'trace-malformed', b'cat /work/data', b'trace-body',
+                   base64.b64encode(payload[:18]).lower()):
+        assert marker not in trace, 'request path or payload in trace'
+    key = (jobs_tls.Connection.directory / 'key.der').read_bytes()
+    # PKCS#8 embeds an ECPrivateKey sequence whose first two fields
+    # are version 1 and a 32-byte privateKey OCTET STRING.
+    scalar = key.split(b'\x02\x01\x01\x04\x20', 1)[1][:32]
+    assert len(scalar) == 32
+    compact = re.sub(rb'\s', b'', trace)
+    for secret in (key, scalar):
+        assert secret.lower() not in trace and secret.hex().encode() not in compact
+        assert base64.b64encode(secret).lower() not in compact
+    for i in range(len(scalar) - 7):
+        assert scalar[i:i+8].lower() not in trace
+        assert scalar[i:i+8].hex().encode() not in compact
+    fields = (*fields, scalar.hex().encode())
     short = b''.join(re.sub(rb'[0-9a-f]{64,}', b'-', line)
                      if b'rustls::' in line else line
                      for line in trace.splitlines(keepends=True))
     for field in fields:
         assert len(field) == 64
+        assert base64.b64encode(field).lower() not in compact
+        assert base64.b64encode(bytes.fromhex(field.decode())).lower() not in compact
         for i in range(len(field) - 15):
             assert field[i:i+16] not in trace
         for i in range(len(field) - 7):
@@ -137,7 +156,10 @@ def call(*args, host=client, status=0, trace=False, stdin=None):
         assert token not in proc.stderr and token not in proc.stdout
         assert pin not in proc.stderr and pin not in proc.stdout
     if trace:
-        check_trace(proc.stderr, token, pin)
+        if args[0] == 'token':
+            check_trace(proc.stderr, *proc.stdout.strip().split(b'.')[1:])
+        else:
+            check_trace(proc.stderr, token, pin)
     assert proc.returncode == status, (args, proc.returncode, proc.stderr[-500:])
     return proc
 
@@ -196,7 +218,7 @@ def terminal_logs(raw):
 
 def setup():
     global token, pin
-    prefix, token, pin = call('token', host=server).stdout.strip().split(b'.')
+    prefix, token, pin = call('token', host=server, trace=True).stdout.strip().split(b'.')
     assert prefix == b'tj1' and len(token) == len(pin) == 64
     assert api('token', host=server).encode() == registration()
     assert hashlib.sha256((jobs_tls.Connection.directory / 'cert.der').read_bytes()).hexdigest().encode() == pin
@@ -325,7 +347,7 @@ def lifecycle():
             call('list', *via, status=1)
             assert LoseReplies.received == 0
             call('remote', 'add', via[-1], stdin=registration())
-            job = api('submit', '-f', 'job.yaml', *via)
+            job = api('submit', '-f', 'job.yaml', *via, trace=True)
             assert job['id'] == 1 and job['context']['submitter'] == 'owner' and job['context']['transport'] == 'loopback'
             assert len(set(LoseReplies.keys)) == 1 and len(LoseReplies.keys) == 2
             assert len(api('list')) == 1
@@ -352,8 +374,8 @@ def lifecycle():
                 assert token not in (state / 'environment').read_bytes()
                 assert token not in (state / 'calls').read_bytes()
                 assert token not in (state / (cid + '.container')).read_bytes()
-            assert call('logs', '1', '--follow').stdout == payload
-            manifest = api('fetch', '1', '--to', 'verified', *via)
+            assert call('logs', '1', '--follow', trace=True).stdout == payload
+            manifest = api('fetch', '1', '--to', 'verified', *via, trace=True)
             assert manifest['files'][0]['sha256']
             assert (code / 'verified/result').read_bytes() == payload
             if not real:
@@ -899,9 +921,19 @@ try:
             break
         assert reply.status == 404, reply.status
         time.sleep(.02)
+    if scenario == 'fake':
+        conn = jobs_tls.Connection('127.0.0.1', port, timeout=3)
+        conn.request('POST', '/v1/jobs?trace-denied', b'trace-body', {'Authorization': 'Bearer wrong'})
+        assert conn.getresponse().status == 403
+        conn.close()
+        conn = jobs_tls.Connection('127.0.0.1', port, timeout=3)
+        conn.connect()
+        conn.sock.sendall(b'GET /v1/jobs?trace-malformed HTTP/1.1\r\ninvalid header\r\n\r\n')
+        assert conn.sock.makefile('rb').readline().startswith(b'HTTP/1.1 400')
+        conn.close()
     # Even the legacy token next to jobs.toml cannot authorize a new URL.
     call('list', status=1)
-    call('remote', 'add', url, stdin=registration() + b'\n')
+    call('remote', 'add', url, stdin=registration() + b'\n', trace=True)
     credential = client / ('jobs-' + hashlib.sha256(url.encode()).hexdigest() + '.token')
     assert credential.stat().st_mode & 0o777 == 0o600
     if scenario == 'fake':
@@ -955,7 +987,7 @@ try:
         (one / 'hold').touch()
     if scenario == 'replace':
         (one / 'old').touch()
-    api('nodes', 'add', 'main', '--ssh', 'user@one')
+    api('nodes', 'add', 'main', '--ssh', 'user@one', trace=True)
     hello = lambda: (one / 'requests').read_text().count(' hello ')
     before = hello()
     assert 'probe' not in api('nodes')[0]
@@ -997,6 +1029,3 @@ finally:
         assert not containers()
     trace = (server / 'log').read_bytes()
     check_trace(trace, pin, *(bearers | {token}))
-    key = (jobs_tls.Connection.directory / 'key.der').read_bytes()
-    assert key not in trace and key.hex().encode() not in trace.lower()
-    assert base64.b64encode(key) not in trace

@@ -19,6 +19,14 @@ fn leaf(key: &rcgen::KeyPair, name: &str, expired: bool) -> CertificateDer<'stat
 }
 
 fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> Arc<ServerConfig> {
+    serve_chain(vec![cert], key, rustls::DEFAULT_VERSIONS)
+}
+
+fn serve_chain(
+    certs: Vec<CertificateDer<'static>>,
+    key: &rcgen::KeyPair,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
     // Permit a deliberately mismatched signing key in the negative case.
     use rustls::sign::{CertifiedKey, SingleCertAndKey};
     let provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -26,10 +34,10 @@ fn server(cert: CertificateDer<'static>, key: &rcgen::KeyPair) -> Arc<ServerConf
         .key_provider
         .load_private_key(PrivatePkcs8KeyDer::from(key.serialize_der()).into())
         .unwrap();
-    let resolver = SingleCertAndKey::from(CertifiedKey::new(vec![cert], signer));
+    let resolver = SingleCertAndKey::from(CertifiedKey::new(certs, signer));
     Arc::new(
         ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver)),
@@ -70,7 +78,36 @@ fn every_dial_requires_the_exact_leaf_validity_name_and_signing_key() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = open(&listener, &cert);
     let success = server(cert.clone(), &key);
+    let mut params = rcgen::CertificateParams::new(vec![JOBS_TLS_NAME.into()]).unwrap();
+    params.not_before = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+    let future = params.clone().self_signed(&key).unwrap().der().clone();
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = params.self_signed(&key).unwrap().der().clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let url = client.base_url();
+    crate::jobs_config::save_remote(&config, url, crate::token::synthetic("f").as_bytes()).unwrap();
+    let exception = JobsClient::configured(url, &config, &[url.into()], None).unwrap();
     let cases = [
+        (&exception, success.clone(), false),
+        (
+            &client,
+            serve_chain(
+                vec![cert.clone(), ca.clone()],
+                &key,
+                rustls::DEFAULT_VERSIONS,
+            ),
+            false,
+        ),
+        (
+            &client,
+            serve_chain(vec![cert.clone()], &key, &[&rustls::version::TLS12]),
+            false,
+        ),
+        (&open(&listener, &future), server(future, &key), false),
+        (&open(&listener, &ca), server(ca, &key), false),
         (&client, success.clone(), true),
         (&client, success, true),
         (
@@ -218,6 +255,7 @@ fn stalled_tls_only_receives_client_hello_on_every_attempt() {
                 hello.len(),
                 u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize + 4
             );
+            check_extensions(&hello);
             for needle in [
                 b"/v1/jobs".as_slice(),
                 b"payload",
@@ -233,4 +271,62 @@ fn stalled_tls_only_receives_client_hello_on_every_attempt() {
         }
         run.join().unwrap();
     });
+}
+
+#[test]
+fn endpoint_boundaries() {
+    for url in [
+        "https://peer:0",
+        "https://peer:",
+        "https://me@peer",
+        "https://peer/path",
+        "https://peer?x",
+        "https://peer#here",
+    ] {
+        assert!(endpoint(url).is_err(), "{url}");
+    }
+    assert_eq!(endpoint("HTTPS://Peer").unwrap().0, "https://peer:443");
+    let (url, host, _) = endpoint("https://[::ffff:7f00:1]").unwrap();
+    assert_eq!(url, "https://[::ffff:127.0.0.1]:443");
+    assert!(
+        checked_ip(&host, false, None)
+            .unwrap()
+            .to_canonical()
+            .is_loopback()
+    );
+}
+
+// Parse the actual ClientHello, including extensions rustls does not expose
+// through the server's certificate resolver.
+fn check_extensions(hello: &[u8]) {
+    fn vector<'a>(bytes: &mut &'a [u8], width: usize) -> &'a [u8] {
+        let len = bytes
+            .split_off(..width)
+            .unwrap()
+            .iter()
+            .fold(0, |n, b| n * 256 + usize::from(*b));
+        bytes.split_off(..len).unwrap()
+    }
+    let mut bytes = &hello[4 + 2 + 32..];
+    vector(&mut bytes, 1); // session id
+    vector(&mut bytes, 2); // cipher suites
+    vector(&mut bytes, 1); // compression
+    let mut ext = vector(&mut bytes, 2);
+    assert!(bytes.is_empty());
+    let mut sni = None;
+    while !ext.is_empty() {
+        let kind = u16::from_be_bytes(ext.split_off(..2).unwrap().try_into().unwrap());
+        let mut data = vector(&mut ext, 2);
+        match kind {
+            0 => {
+                let mut names = vector(&mut data, 2);
+                assert_eq!(names.split_off(..1).unwrap(), [0]);
+                assert!(sni.replace(vector(&mut names, 2)).is_none());
+                assert!(data.is_empty() && names.is_empty());
+            }
+            16 | 42 => panic!("unexpected ALPN or early data"),
+            _ => {}
+        }
+    }
+    assert_eq!(sni, Some(JOBS_TLS_NAME.as_bytes()));
 }

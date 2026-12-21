@@ -52,6 +52,9 @@ impl Fixture {
         result.stdout
     }
     fn serve(&self, listen: &str) -> Server {
+        self.serve_at(listen, "127.0.0.1:0")
+    }
+    fn serve_at(&self, listen: &str, usage_addr: &str) -> Server {
         let d = self.0.path();
         fs::write(
             d.join("jobs.toml"),
@@ -67,7 +70,7 @@ impl Fixture {
             .args([
                 "serve",
                 "--listen",
-                "127.0.0.1:0",
+                usage_addr,
                 "--no-pull",
                 "--no-poll",
                 "--machine",
@@ -253,7 +256,14 @@ fn tls_is_exclusive_and_a_restart_requires_the_new_pin() {
     let mut buf = [0; 25];
     held.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let mut partial = f.tls(addr, &rustls::version::TLS13);
+    partial
+        .write_all(b"GET /v1/jobs HTTP/1.1\r\nHost: loc")
+        .unwrap();
     let _stalled = TcpStream::connect(addr).unwrap();
+    let before = material(&f);
+    f.token(&["--rotate", "--rotate-tls"], false);
+    assert!(before == material(&f));
     f.token(&["--rotate-tls"], false);
     server.stop();
     let log = server.log();
@@ -403,4 +413,77 @@ fn state_directories_require_exact_mode() {
         f.token(&[], false);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+#[test]
+fn usage_address_collision_holds_identity_through_bind_retry() {
+    let f = Fixture::new();
+    f.token(&[], true);
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut server = f.serve_at(&format!("listen=['{addr}','{addr}']"), &addr.to_string());
+    server.wait(&format!("cannot bind {addr}"));
+    assert_eq!(usage(addr, "/v1/jobs"), usage(addr, "/unknown"));
+    let before = material(&f);
+    f.token(&["--rotate-tls"], false);
+    assert!(before == material(&f));
+    server.stop();
+    assert_eq!(
+        server.log().matches(&format!("cannot bind {addr}")).count(),
+        1
+    );
+}
+
+#[test]
+fn reject_unsafe_files_and_ignore_unpublished_identity() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let root = f.0.path().join("state/orchestrator");
+    let stage = root.join(".tls-leftover");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .create(&stage)
+        .unwrap();
+    for dir in [&root, root.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(stage.join("key.der"), b"untouched").unwrap();
+    let line = f.token(&[], true);
+    let tls = root.join("tls");
+    fs::set_permissions(&tls, fs::Permissions::from_mode(0o750)).unwrap();
+    f.token(&[], false);
+    fs::set_permissions(&tls, fs::Permissions::from_mode(0o700)).unwrap();
+    let saved = root.join("saved");
+    for file in ["jobs.token", "tls/key.der", "tls/cert.der"] {
+        let path = root.join(file);
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        f.token(&[], false);
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&saved, &path).unwrap();
+        f.token(&[], false);
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        f.token(&[], false);
+        fs::remove_file(&path).unwrap();
+        fs::copy(&saved, &path).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(16385)
+            .unwrap();
+        f.token(&[], false);
+        fs::rename(&saved, &path).unwrap();
+        assert!(f.token(&[], true) == line);
+    }
+    f.token(&["--rotate-tls"], true);
+    assert_eq!(fs::read(stage.join("key.der")).unwrap(), b"untouched");
 }
