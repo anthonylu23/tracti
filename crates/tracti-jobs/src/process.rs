@@ -122,21 +122,27 @@ struct ExchangeState<'a> {
     expiry: Option<PathBuf>,
 }
 impl ExchangeState<'_> {
-    fn read_diagnostics(&mut self, pipe: &mut std::process::ChildStderr, buf: &mut [u8]) {
+    fn read_diagnostics(&mut self, pipe: &mut impl Read, buf: &mut [u8]) -> bool {
         // Never fail an exchange because stderr was noisy. Limit work per
         // poll and discard an oversized diagnostic rather than classifying
         // a partial line as if it were the last one.
-        while let Ok(n) = pipe.read(buf) {
+        let mut progress = false;
+        for _ in 0..32 {
+            let Ok(n) = pipe.read(buf) else { break };
             if n == 0 {
                 break;
             }
-            if self.truncated || self.diagnostics.len() + n > 16 * 1024 {
-                self.truncated = true;
-                self.diagnostics.clear();
-                break;
+            progress = true;
+            if !self.truncated {
+                if self.diagnostics.len() + n > 16 * 1024 {
+                    self.truncated = true;
+                    self.diagnostics.clear();
+                } else {
+                    self.diagnostics.extend_from_slice(&buf[..n]);
+                }
             }
-            self.diagnostics.extend_from_slice(&buf[..n]);
         }
+        progress
     }
     fn expired(&self, end: Instant) -> bool {
         #[cfg(feature = "test-deadlines")]
@@ -263,9 +269,9 @@ impl ProcessWorker {
                 }
                 check = Instant::now() + Duration::from_millis(50);
             }
-            if let Some(pipe) = stderr.as_mut() {
-                state.read_diagnostics(pipe, &mut buf);
-            }
+            let drained = stderr
+                .as_mut()
+                .is_some_and(|pipe| state.read_diagnostics(pipe, &mut buf));
             if !eof {
                 match reader.read(&mut buf) {
                     Ok(0) if keep_open => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -304,7 +310,9 @@ impl ProcessWorker {
                 // Already reaped. An empty response fails JSON decoding.
                 return Ok(Vec::new());
             }
-            thread::sleep(Duration::from_millis(1));
+            if !drained {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         Err(io::ErrorKind::TimedOut.into())
     }
@@ -386,6 +394,20 @@ impl ProcessWorker {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn oversized_diagnostics_drain_multiple_reads_but_yield_to_stdout() {
+        let mut pipe = io::Cursor::new(vec![0; 1024 * 1024]);
+        let mut state = ExchangeState::default();
+        let mut buf = [0; 8192];
+        state.read_diagnostics(&mut pipe, &mut buf);
+        assert!(state.truncated && state.diagnostics.is_empty());
+        let offset = pipe.position();
+        assert!((4 * 8192..1024 * 1024).contains(&offset), "{offset}");
+        state.read_diagnostics(&mut pipe, &mut buf);
+        assert!(pipe.position() >= offset + 2 * 8192);
+        assert!(state.truncated && state.diagnostics.is_empty());
+    }
 
     #[test]
     fn shutdown_stops_an_idle_group_and_prevents_new_spawns() {
