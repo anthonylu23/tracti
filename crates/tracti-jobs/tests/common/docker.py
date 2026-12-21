@@ -29,6 +29,11 @@ def emit(value):
     print(json.dumps(value))
 
 
+def stall_reply():
+    (root / 'expire').touch()
+    time.sleep(30)
+
+
 if (root / 'observe-lock').exists():
     with (root / 'state/launch.lock').open('r') as lock:
         try:
@@ -89,7 +94,7 @@ elif op == 'create':
     with (root / (cid + '.container')).open('x') as f:
         json.dump([cid, '/' + name, labels, state, mounts], f)
     if mode == 'hang-create':
-        time.sleep(6)
+        stall_reply()
     if mode != 'lost-create':
         print(cid)
 else:
@@ -105,7 +110,7 @@ else:
             path.unlink()
             sys.exit(1)
         if mode == 'hang-verify' and state['Status'] == 'created':
-            time.sleep(6)
+            stall_reply()
         if mode == 'bad-inspect':
             data[2]['tracti.worker'] = 'wrong'
         emit(data)
@@ -135,7 +140,7 @@ else:
             state.update(Status='exited', FinishedAt=now, ExitCode=143)
         path.write_text(json.dumps(data))
         if mode == 'hang-start' and op == 'start':
-            time.sleep(6)
+            stall_reply()
         if mode == 'stop-error' and op == 'stop':
             sys.exit(1)
         if mode != 'lost-' + op:

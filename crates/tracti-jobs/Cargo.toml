@@ -11,6 +11,10 @@ categories.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
+[features]
+# Used by tracti's Linux integration tests, which run a separate agent process.
+test-deadlines = []
+
 [dependencies]
 anyhow = "1.0.105"
 chrono = "0.4.45"

@@ -12,14 +12,44 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(1);
 
+#[cfg(feature = "test-deadlines")]
+fn expiry_marker() -> Option<std::path::PathBuf> {
+    std::env::var_os("TRACTI_TEST_JOBS_EXPIRY").map(Into::into)
+}
+
+pub(super) fn deadline(timeout: Duration) -> Instant {
+    // The in-process contract suite and fake agent subprocesses only need
+    // a hang guard. The opt-in Docker suite uses the normal deadlines.
+    let hermetic = cfg!(test);
+    #[cfg(feature = "test-deadlines")]
+    let hermetic = hermetic || expiry_marker().is_some();
+    Instant::now()
+        + if hermetic {
+            Duration::from_secs(120)
+        } else {
+            timeout
+        }
+}
+
 struct Pipe<R> {
     reader: R,
     deadline: Instant,
+    #[cfg(feature = "test-deadlines")]
+    marker: Option<std::path::PathBuf>,
 }
 
 impl<R: Read> Read for Pipe<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while Instant::now() < self.deadline {
+            // Start the short test deadline only once the fake has made
+            // its side effect and is deliberately holding stdout open.
+            #[cfg(feature = "test-deadlines")]
+            if self.marker.as_ref().is_some_and(|path| path.exists()) {
+                self.marker = None;
+                self.deadline = self
+                    .deadline
+                    .min(Instant::now() + Duration::from_millis(10));
+            }
             match self.reader.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
                 result => return result,
@@ -45,7 +75,12 @@ fn drain<R: AsFd + Read, T>(
 ) -> Result<(ExitStatus, T)> {
     let result = (|| {
         fcntl_setfl(&reader, OFlags::NONBLOCK)?;
-        let value = read(Pipe { reader, deadline })?;
+        let value = read(Pipe {
+            reader,
+            deadline,
+            #[cfg(feature = "test-deadlines")]
+            marker: expiry_marker(),
+        })?;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 return Ok((status, value));

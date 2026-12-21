@@ -80,7 +80,7 @@ fn query(arg: &str, deadline: Instant) -> Option<String> {
 }
 
 pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = process::deadline(Duration::from_secs(5));
     let Some(cards) = query("--query-gpu=uuid,memory.total,memory.free", deadline) else {
         return vec![];
     };

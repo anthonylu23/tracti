@@ -80,6 +80,9 @@ impl Agent {
                 },
             )
             .arg("jobs");
+        if !self.real {
+            cmd.env("TRACTI_TEST_JOBS_EXPIRY", self.path("expire"));
+        }
         cmd
     }
 
@@ -1319,11 +1322,19 @@ fn gpu_probe_deadline_gives_no_evidence() {
     let a = Agent::new(false);
     let path = a.path("nvidia-smi");
     fs::remove_file(&path).unwrap();
-    a.write("nvidia-smi", "#!/bin/sh\nexec sleep 4\n");
+    a.write(
+        "nvidia-smi",
+        "#!/usr/bin/python3
+from pathlib import Path
+import time
+Path(__file__).with_name('expire').touch()
+time.sleep(30)
+print('GPU-late, 128, 64')
+",
+    );
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    let start = std::time::Instant::now();
     assert!(a.status().evidence.devices.is_empty());
-    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert!(a.path("expire").exists());
 }
 
 #[test]
@@ -1661,17 +1672,13 @@ fn create_verification_and_start_timeouts_preserve_acceptance() {
         let a = Agent::enrolled();
         a.write("fault", &format!("hang-{phase}"));
         a.write("observe-lock", "");
-        let start = std::time::Instant::now();
         let result = a.launch(1, "");
         assert_eq!(
             result,
             AgentReply::Refused(PendingReason::Unreachable),
             "{phase}"
         );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "{phase}"
-        );
+        fs::remove_file(a.path("expire")).unwrap();
         a.write("fault", "");
         let AgentReply::Inventory(i) = a.call(AgentCommand::Inspect) else {
             panic!("{phase}")

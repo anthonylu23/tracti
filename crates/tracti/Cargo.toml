@@ -40,6 +40,7 @@ tracti-jobs = { version = "0.1.0", path = "../tracti-jobs" }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 sha2 = "0.10.9"
 tar = { version = "0.4.46", default-features = false }
+tracti-jobs = { version = "0.1.0", path = "../tracti-jobs", features = ["test-deadlines"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

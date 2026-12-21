@@ -405,8 +405,8 @@ pre-integration test journals. Use matching builds for protocol 1.
   validates the digest, artifact, exact reservation, current policy,
   inventory and host evidence. It records acceptance with the digest and
   reservation before create. Only that invocation may start the container.
-  Each Docker verification call has a two-second deadline. Create and
-  start each have three seconds. Expiry leaves acceptance durable and
+  Each Docker verification call has a 10-second deadline. Create and
+  start each have 30 seconds. Expiry leaves acceptance durable and
   the result uncertain. Inspect reconciles the actual Docker state.
   A timed-out CLI cannot keep the launch lock. Host I/O errors during
   preparation also leave the exchange uncertain. A missing accepted
@@ -453,8 +453,8 @@ option. Restart and auto-removal are off. Memory and memory-plus-swap
 are equal. Shared memory uses the resolved request. CPUs use a quota, or
 1024 shares per requested CPU (capped at 262144) without quota for burst.
 The image and argv follow an explicit end of options. Docker stop has
-the requested grace period plus three seconds to return. Removal has
-three seconds and log retrieval has thirty. On timeout the worker sends
+the requested grace period plus 30 seconds to return. Removal and log
+retrieval each have 30 seconds. On timeout the worker sends
 SIGKILL and schedules reaping separately. A timeout cannot establish
 the outcome of an operation already submitted to Docker.
 
@@ -484,7 +484,7 @@ roots and their parents trusted and stable throughout create. The worker
 checks both original and canonical paths and excludes the Docker socket,
 `~/.ssh`, `~/.config`, worker state and their ancestors and descendants.
 It protects both the environment home and the account home returned by
-`/usr/bin/getent passwd` for the effective uid. The lookup has two seconds
+`/usr/bin/getent passwd` for the effective uid. The lookup has 10 seconds
 to return exactly one matching account record with an absolute home.
 It canonicalizes each home before appending protected names, even if
 those directories are absent. A dangling or unresolvable protected link
@@ -501,7 +501,7 @@ Either missing reading gives zero credit. A ten-second full memory
 stall average of at least 1% or zero available memory pauses admission.
 Docker info, host evidence and account lookup failures leave the worker
 unavailable. Invalid pressure readings, including non-finite values, fail
-closed. The two optional NVIDIA queries share a two-second deadline
+closed. The two optional NVIDIA queries share a five-second deadline
 independent of child reaping. A failed query gives no evidence for its fields.
 Blank process rows are skipped. Missing runtime registration
 means unavailable. Registration without qualification means unknown.

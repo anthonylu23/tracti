@@ -17,7 +17,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracti_model::jobs::*;
 
@@ -75,11 +75,11 @@ impl Mount {
     }
 }
 
-const VERIFY: Duration = Duration::from_secs(2);
-const MUTATE: Duration = Duration::from_secs(3);
+const VERIFY: Duration = Duration::from_secs(10);
+const MUTATE: Duration = Duration::from_secs(30);
 
 fn run(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
-    let (status, bytes) = process::output(cmd, Instant::now() + timeout, MAX_FRAME_BYTES)?;
+    let (status, bytes) = process::output(cmd, process::deadline(timeout), MAX_FRAME_BYTES)?;
     ensure!(status.success());
     Ok(bytes)
 }
@@ -374,7 +374,7 @@ impl Cli<'_> {
         let (status, out) = process::output(
             self.command("container")?
                 .args(["inspect", "--format", INSPECT, id]),
-            Instant::now() + VERIFY,
+            process::deadline(VERIFY),
             MAX_FRAME_BYTES,
         )?;
         if !status.success() {
@@ -492,7 +492,7 @@ impl Cli<'_> {
         // bounded memory and discard even the partial result on CLI error.
         process::merged(
             self.command("logs")?.arg(&owned.id),
-            Instant::now() + Duration::from_secs(30),
+            process::deadline(Duration::from_secs(30)),
             |reader| files::logs(reader, offset, limit, secrets),
         )
     }
