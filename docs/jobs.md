@@ -346,8 +346,8 @@ disk quota. The fence journal persists.
     is refused, unreachable or times out on every address. If any address
     would have less than 500 ms to connect, the check stops without evidence.
   - TCP connects and OpenSSH reports a changed host key for that exact
-    destination host. A missing
-    known-host entry does not qualify. Investigate key changes independently.
+    destination host. A missing known-host entry does not qualify.
+    Investigate key changes independently.
   - SSH authenticates and the probe receives no answer by its deadline.
 
   A timeout proves only that no answer arrived. An unusable local key,

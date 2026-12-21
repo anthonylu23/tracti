@@ -1119,7 +1119,21 @@ async fn one_peer_cannot_fill_the_listener() {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpSocket,
     };
-    for (path, count) in [("events", 64), ("jobs", 256)] {
+    // Run production loopback pooling first. Keep the separate peer case
+    // too, mapping only the load generator to a synthetic non-loopback IP.
+    fn distinct(ip: IpAddr) -> IpAddr {
+        if ip == IpAddr::from([127, 0, 0, 2]) {
+            peer_key(IpAddr::from([192, 0, 2, 1]))
+        } else {
+            peer_key(ip)
+        }
+    }
+    for (path, count, separate) in [
+        ("events", 64, false),
+        ("jobs", 256, false),
+        ("events", 64, true),
+        ("jobs", 256, true),
+    ] {
         let (_dir, state, jobs) = handoff();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1137,7 +1151,7 @@ async fn one_peer_cannot_fill_the_listener() {
             router(state),
             std::future::pending(),
             slots.clone(),
-            peer_key,
+            if separate { distinct } else { peer_key },
         ));
         let mut held = vec![];
         for _ in 0..count {
@@ -1149,7 +1163,20 @@ async fn one_peer_cannot_fill_the_listener() {
                 .await;
             held.push(s);
         }
-        if path == "events" {
+        let check_access = || async {
+            let (_, h) = request(
+                addr,
+                &format!(
+                    "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+                    auth()
+                ),
+            )
+            .await;
+            assert!(h.starts_with("HTTP/1.1 200"));
+        };
+        if separate {
+            check_access().await;
+        } else if path == "events" {
             // 127.0.0.1 shares the production peer limit with 127.0.0.2.
             let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
             let n = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut [0]))
@@ -1196,15 +1223,9 @@ async fn one_peer_cannot_fill_the_listener() {
         })
         .await
         .expect("listener slots were not released");
-        let (_, h) = request(
-            addr,
-            &format!(
-                "HEAD /v1/jobs HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
-                auth()
-            ),
-        )
-        .await;
-        assert!(h.starts_with("HTTP/1.1 200"));
+        if !separate {
+            check_access().await;
+        }
     }
 }
 
