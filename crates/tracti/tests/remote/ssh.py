@@ -81,6 +81,17 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e
         agent.stdin.flush()
         result = agent.stdout.readline()
         assert result
+        if name in ('stop', 'collect', 'fence'):
+            # Count completed agent calls, including an idempotent replay.
+            reply = json.loads(result)['reply']
+            outcome = reply if isinstance(reply, str) else next(iter(reply))
+            with (host / 'completed').open('a') as f:
+                print(name, cmd[name]['attempt']['job'], outcome, file=f)
+            stall = host / ('stall-reply-' + name)
+            if stall.exists():
+                (host / ('waiting-reply-' + name + '-' + str(os.getpid()))).touch()
+                while stall.exists():
+                    time.sleep(.02)
         if name == 'inspect' and (host / 'old').exists():
             (host / 'old').rename(host / 'captured')
             while (host / 'captured').exists():

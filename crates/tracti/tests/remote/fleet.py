@@ -663,12 +663,29 @@ def reuse_archives():
         assert raw('GET', f'/{large}')[0] == 404
 
 
-def restart_after(op):
+def check_completed(job, op, count):
+    # Two successful worker acknowledgements, one Docker effect. Fence
+    # stops the second job, Collect removes the first job's container.
+    outcome = {'stop': 'stopped', 'collect': 'collected', 'fence': 'fenced'}[op]
+    history = one / 'completed'
+    completed = history.read_text().splitlines() if history.exists() else []
+    assert completed.count(f'{op} {job} {outcome}') == count, completed
+    cid = (state / 'starts').read_text().splitlines()[-1]
+    effect = 'rm' if op == 'collect' else 'stop'
+    calls = [json.loads(line) for line in (state / 'calls').read_text().splitlines()]
+    assert sum(c[2] == effect and c[-1] == cid for c in calls) == 1, (op, count)
+
+
+def restart_after(job, op):
     global serving
-    waiting(op)
+    end = time.monotonic() + 15
+    while not any(one.glob('waiting-reply-' + op + '-*')):
+        assert serving.poll() is None and time.monotonic() < end, op
+        time.sleep(.02)
+    check_completed(job, op, 1)
     serving.terminate()
     assert serving.wait(timeout=10) == 0
-    (one / ('stall-' + op)).unlink()
+    (one / ('stall-reply-' + op)).unlink()
     serving = start_server(port)
     end = time.monotonic() + 10
     while time.monotonic() < end:
@@ -697,30 +714,33 @@ def restart():
         assert status == 200 and 'total' not in chunk
         assert base64.b64decode(chunk['bytes']) == (b'visible' if offset == 0 else b'')
     assert (one / 'checked-secret-logs').exists()
-    (one / 'stall-stop').touch()
+    (one / 'stall-reply-stop').touch()
     assert api('cancel', job)['state'] == 'cancel_requested'
-    restart_after('stop')
+    restart_after(job, 'stop')
     call('wait', job, status=130)
     assert api('show', job)['job']['state'] == 'cancelled'
-    (one / 'stall-collect').touch()
+    check_completed(job, 'stop', 2)
+    (one / 'stall-reply-collect').touch()
     api('rm', job)
     assert api('show', job)['removal_requested']
-    restart_after('collect')
+    restart_after(job, 'collect')
     end = time.monotonic() + 15
     while api('list'):
         assert time.monotonic() < end
         time.sleep(.05)
+    check_completed(job, 'collect', 2)
     (one / 'failure').write_text('drop')
     job = str(api('submit', '-f', 'sleep.yaml')['id'])
     until(job, ['uncertain'])
     (one / 'failure').unlink()
-    (one / 'stall-fence').touch()
+    (one / 'stall-reply-fence').touch()
     assert api('resolve-lost', job + '.1', '--yes')['state'] == 'uncertain'
     assert api('show', job)['resolution_requested']['number'] == 1
     (one / 'hold').unlink()
-    restart_after('fence')
+    restart_after(job, 'fence')
     call('wait', job, status=126)
     assert api('show', job)['job']['state'] == 'manually_lost'
+    check_completed(job, 'fence', 2)
     assert len((state / 'starts').read_text().splitlines()) == 2
     remove(job)
 
