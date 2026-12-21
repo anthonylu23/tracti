@@ -1,4 +1,6 @@
 //! Bounded local daemon queries. Jobs use stricter identity rules than usage.
+pub mod child;
+use child::SpawnManaged;
 #[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_setfl};
 use std::path::PathBuf;
@@ -44,7 +46,7 @@ pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_js
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_managed()
         .ok()?;
     let result = (|| {
         let mut stdout = child.stdout.take()?;
@@ -82,9 +84,6 @@ pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_js
         let _ = kill_process_group(pid, Signal::KILL);
     }
     let _ = child.kill();
-    let _ = std::thread::Builder::new().spawn(move || {
-        let _ = child.wait();
-    });
     None
 }
 
@@ -95,7 +94,7 @@ pub fn read(program: &Path, args: &[&str], deadline: Instant) -> Option<serde_js
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_managed()
         .ok()?;
     let result = (|| {
         let stdout = child.stdout.take()?;

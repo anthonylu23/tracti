@@ -5,10 +5,11 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use std::{
     io::{self, Read},
     os::fd::AsFd,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
+use tracti_tailnet::child::{ManagedChild as Child, SpawnManaged};
 
 const POLL: Duration = Duration::from_millis(1);
 
@@ -59,14 +60,6 @@ impl<R: Read> Read for Pipe<R> {
     }
 }
 
-pub(crate) fn reap(mut child: Child) {
-    // Even SIGKILL need not complete immediately. An exiting agent can
-    // leave final reaping to the system.
-    let _ = thread::Builder::new().spawn(move || {
-        let _ = child.wait();
-    });
-}
-
 fn drain<R: AsFd + Read, T>(
     mut child: Child,
     reader: R,
@@ -91,7 +84,7 @@ fn drain<R: AsFd + Read, T>(
     })();
     if result.is_err() {
         let _ = child.kill();
-        reap(child);
+        drop(child);
     }
     result
 }
@@ -106,7 +99,7 @@ pub(crate) fn output(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn_managed()?;
     let reader = child.stdout.take().expect("piped stdout");
     drain(child, reader, deadline, |pipe| {
         let mut bytes = Vec::new();
@@ -132,7 +125,10 @@ pub(super) fn merged_status<T>(
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<(ExitStatus, T)> {
     let (reader, writer) = io::pipe()?;
-    let child = cmd.stdout(writer.try_clone()?).stderr(writer).spawn()?;
+    let child = cmd
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn_managed()?;
     // Drop the command's copies of the writers so EOF is observable.
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     drain(child, reader, deadline, |mut pipe| read(&mut pipe))
@@ -143,11 +139,11 @@ fn reap_does_not_wait_on_the_reply_path() {
     // This child cannot exit until the caller has returned from reap.
     let mut child = Command::new("/usr/bin/cat")
         .stdin(Stdio::piped())
-        .spawn()
+        .spawn_managed()
         .unwrap();
     let input = child.stdin.take().unwrap();
     let pid = child.id();
-    reap(child);
+    drop(child);
     assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
     drop(input);
     while std::path::Path::new(&format!("/proc/{pid}")).exists() {

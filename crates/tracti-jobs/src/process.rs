@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
+use tracti_tailnet::child::{ManagedChild as Child, SpawnManaged};
 
 #[derive(Clone)]
 pub(crate) struct Lease(pub crate::store::Store, pub JobNode);
@@ -193,7 +194,7 @@ fn terminate(mut child: Child) {
         let _ = kill_process_group(group, Signal::KILL);
     }
     let _ = child.kill();
-    crate::docker::process::reap(child);
+    drop(child);
 }
 
 fn budget(command: &AgentCommand) -> Duration {
@@ -225,7 +226,7 @@ impl Worker for ProcessWorker {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(NotSent);
         }
-        let child = self.command().spawn().map_err(|_| Unreachable)?;
+        let child = self.command().spawn_managed().map_err(|_| Unreachable)?;
         self.receive(child, &input, deadline, request.request_id)
     }
 }
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     fn prewrite_deadline_proves_non_delivery() {
         let worker = ProcessWorker::local("/usr/bin/cat".into());
-        let child = worker.command().spawn().unwrap();
+        let child = worker.command().spawn_managed().unwrap();
         assert_eq!(
             worker.receive(child, b"{}\n", Instant::now(), 0),
             Err(TransportError::NotSent)
@@ -305,7 +306,7 @@ time.sleep(120)
             script: Some(script.clone()),
             shutdown: Default::default(),
         };
-        let child = worker.command().spawn().unwrap();
+        let child = worker.command().spawn_managed().unwrap();
         thread::scope(|scope| {
             let result = scope.spawn(|| {
                 worker.receive(child, b"{", Instant::now() + Duration::from_secs(120), 0)
@@ -338,7 +339,7 @@ time.sleep(60)
             lease: None,
             script: Some(script),
         };
-        let mut child = worker.command().spawn().unwrap();
+        let mut child = worker.command().spawn_managed().unwrap();
         let leader = child.id();
         child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();
         let mut line = String::new();
@@ -434,7 +435,7 @@ mod recovery {
                     .unwrap()
                     .contains("ready")
                 {
-                    let mut child = self.1.command().spawn().unwrap();
+                    let mut child = self.1.command().spawn_managed().unwrap();
                     let input = serde_json::to_vec(&req).unwrap();
                     child.stdin.as_mut().unwrap().write_all(&input).unwrap();
                     child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();

@@ -3041,6 +3041,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tracti-model",
+ "tracti-tailnet",
 ]
 
 [[package]]

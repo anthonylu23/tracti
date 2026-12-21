@@ -112,7 +112,7 @@ impl Endpoint {
             .stderr(if probe { Stdio::piped() } else { Stdio::null() })
             // Missing local program or identity does not prove a remote
             // worker is down. Never authorize forced loss on this evidence.
-            .spawn()
+            .spawn_managed()
             .map_err(|_| TransportError::NotSent)
     }
 
@@ -350,7 +350,7 @@ mod tests {
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
+            .spawn_managed()
             .unwrap();
         let error = ProcessWorker::exchange(
             &AtomicBool::new(false),
@@ -375,7 +375,7 @@ mod tests {
                 } else {
                     "import sys,time; assert sys.stdin.readline()=='{}\\n'; print('!',flush=True); time.sleep(600)"
                 })
-                .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn_managed().unwrap();
             let mut written = false;
             if !refused {
                 child.stdin.as_mut().unwrap().write_all(b"{}\n").unwrap();

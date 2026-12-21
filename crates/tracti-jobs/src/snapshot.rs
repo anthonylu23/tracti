@@ -9,10 +9,11 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
 use tracti_model::jobs::*;
+use tracti_tailnet::child::{ManagedChild as Child, SpawnManaged};
 
 pub struct Snapshot {
     pub artifact: SourceArtifact,
@@ -202,7 +203,7 @@ impl Blobs {
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn_managed()?;
         let stdout = child.stdout.take().unwrap();
         let batch = Self(
             Some(child),
@@ -251,7 +252,7 @@ impl Drop for Blobs {
         let mut child = self.0.take().unwrap();
         drop(child.stdin.take());
         let _ = child.kill();
-        crate::docker::process::reap(child);
+        drop(child);
     }
 }
 
