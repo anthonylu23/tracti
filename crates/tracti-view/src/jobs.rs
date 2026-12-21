@@ -705,9 +705,15 @@ pub fn resources_long(r: &Resources) -> String {
     s
 }
 
-/// A node's reservations: CPUs, memory, GPUs.
+/// A node's reservations as table figures (the headers name the unit):
+/// CPUs, memory, GPUs.
 pub fn reserved_parts(r: &Reserved) -> (String, String, String) {
-    (cpus(r.cpus), size(r.memory), gpus(r.gpus))
+    let memory = if r.memory == 0 {
+        "0".into()
+    } else {
+        size(r.memory)
+    };
+    (r.cpus.to_string(), memory, r.gpus.to_string())
 }
 
 /// A duration to the second: `42s`, `3m 12s`, `2h 05m`, `3d 4h`.
@@ -746,10 +752,11 @@ pub fn time_text(row: &Row, now: DateTime<Utc>) -> String {
     }
 }
 
-/// `exit 0`, `exit 1`, `exit 137 · out of memory`.
+/// `exit 0`, `exit 1`, `exit 137 · OOM` (killed out of memory, on
+/// positive evidence only).
 pub fn exit_text(e: &ExitStatus) -> String {
     if e.oom {
-        format!("exit {} · out of memory", e.code)
+        format!("exit {} · OOM", e.code)
     } else {
         format!("exit {}", e.code)
     }
@@ -1191,7 +1198,7 @@ mod tests {
             oom_evidence: OomEvidence::Event,
             finished_at: Utc::now(),
         };
-        assert_eq!(exit_text(&e), "exit 137 · out of memory");
+        assert_eq!(exit_text(&e), "exit 137 · OOM");
         assert_eq!(oom_text(&e), "OOM (event)");
     }
 }
