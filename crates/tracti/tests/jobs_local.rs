@@ -1268,3 +1268,17 @@ fn shutdown_during_launch(ssh: bool) {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn fetch_collision_and_target_use_single_line_cleaning() {
+    let f = Fixture::new(false);
+    f.enroll();
+    f.write("fault", "exit:0");
+    f.call(&["run", "--local", "-f", "image.yaml"], 0);
+    f.write("state/outputs/1/café\u{202e}", "abc");
+    let args = ["fetch", "1", "--to", "répertoire\u{202e}"];
+    let ok = f.call(&args, 0);
+    let err = f.call(&args, 1);
+    assert!(String::from_utf8_lossy(&err.stderr).contains("café\\u{202e}"));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("répertoire\\u{202e}"));
+}

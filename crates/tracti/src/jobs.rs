@@ -363,7 +363,7 @@ fn configured(
             }
             let caps = status.capabilities;
             println!("Enabled  {}", yes(Some(caps.enabled)));
-            println!("Worker   {}", caps.worker_id);
+            println!("Worker   {}", clean(&caps.worker_id));
             println!(
                 "Controller  {}",
                 clean(status.controller_id.as_deref().unwrap_or("(none)"))
@@ -857,7 +857,11 @@ fn client(
                 .unwrap_or_else(|| PathBuf::from(format!("job-{id}")));
             let manifest = fetch::download(api, JobId(*id), &target, *force, *max_size)?;
             print(json, &manifest, |m| {
-                println!("Fetched {} files to {target:?}", m.files.len())
+                println!(
+                    "Fetched {} files to {}",
+                    m.files.len(),
+                    clean(&target.to_string_lossy())
+                )
             })?;
         }
         Action::Rm { id } => {

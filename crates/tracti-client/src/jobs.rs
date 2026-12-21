@@ -274,7 +274,15 @@ impl JobsApi for JobsClient {
         same(m, ok)
     }
     fn read_output(&self, a: AttemptId, q: &OutputQuery) -> ApiResult<OutputChunk> {
-        self.replayable(Method::GET, &query(attempt(routes::OUTPUT, a), q)?, &[])
+        if !(1..=MAX_CHUNK_BYTES).contains(&q.limit) {
+            return Err(ApiError::invalid("output limit out of range"));
+        }
+        let chunk: OutputChunk =
+            self.replayable(Method::GET, &query(attempt(routes::OUTPUT, a), q)?, &[])?;
+        if !chunk.valid_for(q) {
+            return Err(ApiError::unavailable("invalid output chunk"));
+        }
+        Ok(chunk)
     }
     fn remove(&self, id: JobId) -> ApiResult<()> {
         self.request(Method::DELETE, &job(routes::JOB, id), &[])
@@ -503,4 +511,51 @@ fn log_total_rejects_overrun_but_allows_rotation_between_reads() {
     assert!(end.eof && end.bytes.is_empty() && end.total == Some(1));
     assert!(read(2).is_err());
     server.join().unwrap();
+}
+
+#[test]
+fn client_rejects_bad_output_chunks() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    crate::jobs_config::save_remote(&config, &url, "a".repeat(64).as_bytes()).unwrap();
+    let client = JobsClient::new(&url, &config).unwrap();
+    let server = std::thread::spawn(move || {
+        for (bytes, next, eof) in [
+            ("YQ==", 3, true),
+            ("YWI=", 4, true),
+            ("YQ==", 7, true),
+            ("", 2, false),
+            ("YQ==", 0, true),
+            ("", 2, true),
+        ] {
+            let (mut s, _) = listener.accept().unwrap();
+            for line in BufReader::new(&s).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = serde_json::json!({"bytes":bytes,"next_offset":next,"eof":eof}).to_string();
+            write!(s,"HTTP/1.1 200 OK\r\nx-tracti-job: 1\r\nx-tracti-attempt: 1\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let results = [2, 2, 2, 2, u64::MAX, 2].map(|offset| {
+        client
+            .read_output(
+                AttemptId {
+                    job: JobId(1),
+                    number: 1,
+                },
+                &OutputQuery {
+                    path: "file".to_owned().try_into().unwrap(),
+                    offset,
+                    limit: 1,
+                },
+            )
+            .is_ok()
+    });
+    server.join().unwrap();
+    assert_eq!(results, [true, false, false, false, false, true]);
 }

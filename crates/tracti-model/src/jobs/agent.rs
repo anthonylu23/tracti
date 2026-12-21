@@ -267,6 +267,15 @@ pub struct OutputChunk {
     pub eof: bool,
 }
 
+impl OutputChunk {
+    pub fn valid_for(&self, query: &super::OutputQuery) -> bool {
+        (1..=MAX_CHUNK_BYTES).contains(&query.limit)
+            && self.bytes.len() <= query.limit as usize
+            && (!self.bytes.is_empty() || self.eof)
+            && query.offset.checked_add(self.bytes.len() as u64) == Some(self.next_offset)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentResponse {
     pub protocol: u32,

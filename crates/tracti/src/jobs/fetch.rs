@@ -66,19 +66,14 @@ fn transfer(
     let mut hash = Sha256::new();
     let mut offset = 0;
     loop {
-        let chunk = api.read_output(
-            attempt,
-            &OutputQuery {
-                path: item.path.clone(),
-                offset,
-                limit: MAX_CHUNK_BYTES,
-            },
-        )?;
+        let query = OutputQuery {
+            path: item.path.clone(),
+            offset,
+            limit: MAX_CHUNK_BYTES,
+        };
+        let chunk = api.read_output(attempt, &query)?;
         ensure!(
-            chunk.bytes.len() <= MAX_CHUNK_BYTES as usize
-                && offset.checked_add(chunk.bytes.len() as u64) == Some(chunk.next_offset)
-                && chunk.next_offset <= item.size
-                && (chunk.eof || !chunk.bytes.is_empty()),
+            chunk.valid_for(&query) && chunk.next_offset <= item.size,
             "output size changed"
         );
         hash.update(&chunk.bytes);
@@ -139,7 +134,7 @@ pub(super) fn download(
         ) {
             Ok(_) if !force => bail!(
                 "output \"{}\" exists, pass --force to overwrite",
-                item.path.as_str().escape_default()
+                super::clean(item.path.as_str())
             ),
             Ok(fd) => ensure!(
                 File::from(fd).metadata()?.is_file(),

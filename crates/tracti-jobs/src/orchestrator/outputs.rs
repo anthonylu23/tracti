@@ -54,13 +54,7 @@ impl Orchestrator {
             limit: query.limit,
         };
         match self.retained_call(attempt, cmd)? {
-            AgentReply::OutputChunk(c)
-                if c.bytes.len() <= query.limit as usize
-                    && (!c.bytes.is_empty() || c.eof)
-                    && query.offset.checked_add(c.bytes.len() as u64) == Some(c.next_offset) =>
-            {
-                Ok(c)
-            }
+            AgentReply::OutputChunk(c) if c.valid_for(query) => Ok(c),
             AgentReply::NotFound => Err(ApiError::not_found("no such retained output")),
             _ => Err(ApiError::unavailable("invalid worker output chunk")),
         }
