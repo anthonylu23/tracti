@@ -35,10 +35,21 @@ impl JobIdentity {
         WebPkiServerVerifier::builder_with_provider(roots.into(), provider.clone())
             .build()?
             .verify_server_cert(&cert, &[], &JOBS_TLS_NAME.try_into()?, &[], UnixTime::now())?;
+        let pair = rustls::sign::CertifiedKey::from_der(
+            vec![cert],
+            PrivatePkcs8KeyDer::from(key).into(),
+            &provider,
+        )?;
+        anyhow::ensure!(
+            pair.key
+                .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+                .is_some(),
+            "expected an ECDSA P-256 jobs key"
+        );
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
-            .with_single_cert(vec![cert], PrivatePkcs8KeyDer::from(key).into())?;
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(pair)));
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         config.max_early_data_size = 0;
@@ -77,13 +88,15 @@ pub(crate) fn channel(local: String, hosts: Vec<String>) -> (JobPublisher, Runti
 }
 
 fn address(value: &str, allow_unspecified: bool) -> Option<SocketAddr> {
-    let addr = value.parse::<SocketAddr>().ok().or_else(|| {
+    let mut addr = value.parse::<SocketAddr>().ok().or_else(|| {
         value
             .parse::<IpAddr>()
             .ok()
             .map(|ip| SocketAddr::new(ip, 7879))
     })?;
-    (allow_unspecified || !addr.ip().to_canonical().is_unspecified()).then_some(addr)
+    // Keep native IPv6 scope IDs and distinct loopback bind targets.
+    addr.set_ip(addr.ip().to_canonical());
+    (allow_unspecified || !addr.ip().is_unspecified()).then_some(addr)
 }
 
 impl JobPublisher {

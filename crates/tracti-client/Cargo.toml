@@ -18,7 +18,7 @@ workspace = true
 tempfile = "3.27.0"
 sha2 = "0.10.9"
 httparse = "1.10.1"
-rustls = { version = "0.23.48", default-features=false, features=["std","aws_lc_rs","tls12"] }
+rustls = { version = "0.23.48", default-features=false, features=["std","aws_lc_rs"] }
 webpki-roots = "1.0.12"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 tracti-tailnet = { version = "0.1.0", path = "../tracti-tailnet" }

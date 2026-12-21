@@ -200,6 +200,7 @@ impl Inner {
     // Rate-limit the failed response path only. A shared address is
     // never evidence against a request with the correct credential.
     fn throttled(&self, ip: IpAddr) -> bool {
+        let ip = peer_key(ip);
         let now = Instant::now();
         let mut callers = self.callers.lock().unwrap();
         if callers.len() >= 4096 && !callers.contains_key(&ip) {
@@ -324,7 +325,11 @@ fn job_host(host: &str, hosts: &[String], dns: Option<&str>) -> bool {
         && (name.parse::<std::net::Ipv4Addr>().is_ok()
             || name.eq_ignore_ascii_case("localhost")
             || hosts.iter().any(|h| name.eq_ignore_ascii_case(h))
-            || dns.is_some_and(|h| name.eq_ignore_ascii_case(h)))
+            || dns.is_some_and(|h| {
+                name.eq_ignore_ascii_case(h)
+                    || h.split_once('.')
+                        .is_some_and(|(label, _)| name.eq_ignore_ascii_case(label))
+            }))
 }
 
 fn worker_call(path: &str, method: &Method) -> bool {

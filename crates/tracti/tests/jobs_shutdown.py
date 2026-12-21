@@ -113,6 +113,7 @@ echo '{"Self":{"DNSName":"queue.ours.ts.net."}}'
         until((root / 'retries').exists, 36)
         if not stall:
             until(lambda: status('Queue.Ours.ts.net:7878') == 200)
+            assert status('QUEUE:7879') == 200
             assert status('queue.other.ts.net') == 403
             assert len((root / 'retries').read_text().splitlines()) == 1
             return

@@ -401,6 +401,9 @@ fn every_route_is_absent_on_usage_and_owner_and_token_only_on_tls() {
             ("100.64.0.5", cred.clone()),
             ("172.17.0.1", cred.clone()),
             ("127.0.0.1", format!("{cred}Forwarded: for=localhost\r\n")),
+            (OWNER, format!("{cred}X-Forwarded-Other: localhost\r\n")),
+            (OWNER, format!("{cred}Tailscale-User-Other: admin\r\n")),
+            (OWNER, format!("{cred}{cred}")),
             (OWNER, format!("{cred}Origin: null\r\n")),
         ] {
             assert_eq!(
@@ -446,7 +449,10 @@ fn limits_rotation_and_slow_calls_leave_usage_available() {
         assert!(publisher.addresses(&[addr.into()], false).is_empty());
         assert_eq!(
             publisher.addresses(&[addr.into()], true),
-            [addr.parse::<SocketAddr>().unwrap()]
+            [addr
+                .replace("[::ffff:0.0.0.0]", "0.0.0.0")
+                .parse::<SocketAddr>()
+                .unwrap()]
         );
     }
     assert_eq!(
@@ -1259,4 +1265,65 @@ async fn stalled_handshakes_hold_both_caps_only_until_the_deadline() {
     assert_eq!(slots.available_permits(), 256);
     stop.send_replace(true);
     task.await.unwrap();
+}
+
+#[test]
+fn identity_requires_a_p256_key() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![JOBS_TLS_NAME.to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    assert!(
+        JobIdentity::new(
+            cert.der().to_vec(),
+            key.serialize_der(),
+            tempfile::tempfile().unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn late_dns_label_is_accepted_without_startup_hosts() {
+    assert!(!job_host("queue:7879", &[], None));
+    for host in ["QUEUE:7879", "queue.ours.ts.net"] {
+        assert!(job_host(host, &[], Some("queue.ours.ts.net")));
+    }
+    assert!(!job_host(
+        "queue.other.ts.net",
+        &[],
+        Some("queue.ours.ts.net")
+    ));
+}
+
+#[test]
+fn failure_budget_pools_all_loopbacks() {
+    let jobs = JobRoutes::new("test".into(), None);
+    for _ in 0..16 {
+        assert!(!jobs.0.throttled("127.0.0.2".parse().unwrap()));
+    }
+    for alias in ["::1", "::ffff:127.0.0.3", "127.0.0.1"] {
+        assert!(jobs.0.throttled(alias.parse().unwrap()));
+    }
+    assert!(!jobs.0.throttled("192.0.2.1".parse().unwrap()));
+}
+
+#[test]
+fn duplicate_listeners_canonicalize_only_mapped_addresses() {
+    let (publisher, _) = channel("test".into(), vec![]);
+    let addrs = [
+        "[::ffff:127.0.0.1]:7879",
+        "127.0.0.1",
+        "127.0.0.1",
+        "[::1]:7879",
+        "127.0.0.2",
+        "::ffff:0.0.0.0",
+    ]
+    .map(str::to_string);
+    assert_eq!(
+        publisher.addresses(&addrs, false),
+        ["127.0.0.1:7879", "[::1]:7879", "127.0.0.2:7879"]
+            .map(|s| s.parse::<SocketAddr>().unwrap())
+    );
 }

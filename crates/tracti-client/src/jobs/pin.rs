@@ -51,6 +51,11 @@ impl ServerCertVerifier for Pinned {
         leaf: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
+        if signature.scheme != SignatureScheme::ECDSA_NISTP256_SHA256 {
+            return Err(Error::General(
+                "unsupported jobs handshake signature".into(),
+            ));
+        }
         verify_tls13_signature(
             message,
             leaf,
@@ -84,4 +89,54 @@ pub(super) fn config(digest: [u8; 32]) -> Result<Arc<ClientConfig>, Error> {
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
+}
+
+#[test]
+fn only_the_advertised_scheme_can_verify_certificate_verify() {
+    use rustls::{internal::msgs::codec::Codec, pki_types::PrivatePkcs8KeyDer};
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let msg = b"synthetic handshake";
+    for (algorithm, scheme, allowed) in [
+        (
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            true,
+        ),
+        (
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            false,
+        ),
+    ] {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![JOBS_TLS_NAME.into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let verifier = Pinned {
+            digest: Sha256::digest(cert.der()).into(),
+            provider: provider.clone(),
+        };
+        let signer = provider
+            .key_provider
+            .load_private_key(PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+            .unwrap();
+        let bytes = signer.choose_scheme(&[scheme]).unwrap().sign(msg).unwrap();
+        let mut wire = scheme.get_encoding();
+        (bytes.len() as u16).encode(&mut wire);
+        wire.extend(bytes);
+        let mut proof = DigitallySignedStruct::read_bytes(&wire).unwrap();
+        assert_eq!(
+            verifier
+                .verify_tls13_signature(msg, cert.der(), &proof)
+                .is_ok(),
+            allowed
+        );
+        proof.scheme = SignatureScheme::ED25519;
+        assert!(
+            verifier
+                .verify_tls13_signature(msg, cert.der(), &proof)
+                .is_err()
+        );
+    }
 }
