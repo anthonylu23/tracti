@@ -99,7 +99,8 @@ are no peers yet, the Machines view offers **Find machines** too.
 The **Jobs** group has one field, **Orchestrator**: the address of the
 `tracti serve` that runs your [job queue](jobs.md#more-than-one-machine),
 such as `http://antpc:7878` (or `http://127.0.0.1:7878` on that machine).
-**Save** stores it and the Jobs view uses it at once; empty means none.
+**Save** stores it and the Jobs view uses it at once. An empty field
+uses `[client] orchestrator` from [jobs.toml](jobs.md#client), if set.
 `--jobs URL` overrides it for one run.
 
 The Data group shows where the data comes from (database or server), this
@@ -108,7 +109,7 @@ machine, and the config file.
 ## Jobs
 
 **Jobs** (⌘9) shows the [compute job queue](jobs.md) of the orchestrator
-chosen in Settings › Jobs. The app is only a client: it never runs jobs or
+selected by the flag, setting or shared configuration. The app never runs jobs or
 opens the jobs database, and needs the orchestrator's credential saved on
 this machine, as for `tracti jobs --remote`. Without one, the view shows
 the command that saves it; run it on the orchestrator machine itself (for

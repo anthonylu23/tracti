@@ -85,7 +85,7 @@ desktop app, agents through the CLI).
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
 | `tracti-release` | GitHub release lookup, version comparison and local package installation. |
-| `tracti-client` | Blocking HTTP clients for `TractiApi` and `JobsApi`. |
+| `tracti-client` | Blocking HTTP clients for `TractiApi` and `JobsApi`, shared jobs client configuration, paths and endpoint credentials. |
 | `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
 | `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
@@ -97,7 +97,10 @@ something, it becomes a `TractiApi` method (with its types in
 on every number and label; it computes from API responses, never from the
 store.
 
-Compute jobs have their own `JobsApi` and unsynced `jobs.db`. On Linux, the
+Compute jobs have their own `JobsApi` and unsynced `jobs.db`, including
+append-only records for queue wait and compute by project and node.
+The CLI and desktop share `tracti_client::jobs_config` and the model's
+pure text escaping routines. The desktop has no worker dependency. On Linux, the
 CLI submits and manages CPU jobs locally or over HTTP. An enabled
 scheduler runs in `tracti serve` or a foreground `jobs run --local` and
 contacts Docker workers through `jobs agent` locally or over dedicated

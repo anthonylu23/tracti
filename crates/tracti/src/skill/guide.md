@@ -11,7 +11,7 @@ installed `tracti` version.
 - Add `--json` when you need to read numbers; the output is the API
   response unchanged (types: `tracti schema`). Show the user the plain-text
   output, or a summary of it.
-- Every command below only reads, except `tracti alloc set` and `tracti alloc rm`,
+- Usage commands below only read, except `tracti alloc set` and `tracti alloc rm`,
   which change allocations on every machine, and `tracti peers add` and
   `tracti peers rm`, which edit the config's machines. Ask the user before
   running them, and say exactly what you will set.
@@ -26,6 +26,22 @@ installed `tracti` version.
   Say "API-equivalent" when you quote them. Price changes apply to past
   usage too. Check `unpriced_requests` and `estimated_requests` in
   `tracti usage --since all -b provider,model --json` for coverage.
+
+## Compute jobs (Linux)
+
+Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
+queue instead of ad hoc SSH and tmux. If it fails, report the error.
+Keep remote execution disabled pending review. Never put secrets in a job file.
+
+Run `tracti jobs plan -f job.yaml --json` first. Check the inputs, resources
+and eligible nodes. Then use `tracti jobs submit -f job.yaml --json` and the
+returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
+(base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
+Check consumption with `tracti jobs stats --since 7d --json`.
+
+Ask the user before submitting at `high` priority, cancelling or removing
+a job you did not submit, draining or resuming a node, or resolving a lost
+attempt.
 
 ## Time ranges
 

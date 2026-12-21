@@ -102,15 +102,14 @@ The Jobs view is a client of an orchestrator, on every platform, through
 `tracti_client::JobsClient` ([jobs.md](jobs.md)). The desktop does not
 depend on `tracti-jobs`, never opens `jobs.db` and never starts an agent.
 The orchestrator is `--jobs URL`, else `jobs_orchestrator` in
-`desktop.toml` (Settings › Jobs); empty means not configured. `--remote`
-does not choose it.
+`desktop.toml` (Settings › Jobs), else `[client] orchestrator` in
+`jobs.toml` for interactive runs. The usage flag `--remote` is independent.
 
-`backend::jobs_opener` is the one place the client is built:
-`JobsClient::configured(url, jobs_config, &[], tailscale_bin)`, with
-`jobs_config` found as the CLI does (`$TRACTI_JOBS_CONFIG`, else
-`jobs.toml` beside the default config). A missing credential file is told
-apart (`Problem::NoCredential`) so the view can show the command that saves
-one; the app never enters, shows or stores the token.
+`backend::jobs_opener` uses `tracti_client::jobs_config` for the shared
+path, settings, exact endpoint exceptions and remote open. A missing
+credential returns `NotFound` at open, mapped to `Problem::NoCredential`
+so the view can show the command that saves one. The app never enters,
+shows or stores the token.
 
 Requests go to a second worker thread (`tracti-jobs`,
 `tracti_view::jobs::serve`), separate from the usage worker, so a slow or

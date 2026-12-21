@@ -77,6 +77,9 @@ git clone https://github.com/anthonylu23/tracti && cd tracti
 cargo install --locked --path crates/tracti
 tracti usage            # last 7 days by provider and project
 tracti tui              # the terminal UI
+tracti jobs nodes       # enrolled workers and reserved capacity (Linux)
+tracti jobs list --finished-limit 20
+tracti jobs stats --since 7d  # reserved compute by project and node
 ```
 
 `tracti tree` shows each account's projects and plan usage over the range.

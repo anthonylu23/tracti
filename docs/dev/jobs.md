@@ -117,7 +117,8 @@ Responses are the corresponding `JobsApi` results in JSON with the usual
 
 | Method | Suffix | Input | JobsApi |
 | --- | --- | --- | --- |
-| GET | empty | | `list` |
+| GET | empty | optional `JobListQuery` | `list_filtered` (default `list`) |
+| GET | `/stats` | optional `JobStatsQuery` | `stats` |
 | POST | empty | `SubmitJob` | `submit_screened` |
 | POST | `/plan` | `SubmitJob` | `plan` |
 | POST | `/preflight` | `SubmitJob` | `preflight` |
@@ -141,6 +142,34 @@ Responses are the corresponding `JobsApi` results in JSON with the usual
 Enabled jobs paths enter a common handler for every verb. HEAD uses
 the GET checks and suppresses the response body. Unsupported methods
 get the usual denial. Other paths still use the original router.
+
+### Queue reads
+
+List and stats use the existing authenticated queue permits and deadlines.
+Neither contacts a worker. For example,
+`GET /v1/jobs?states=running&states=queued&newest_first=true` filters
+before returning rows. A single SQL statement selects the matching IDs and
+the last attempt for each. `finished_limit` caps only terminal jobs by
+finish time (first terminal observation if no exit), breaking ties by
+descending ID. Ordering defaults to ID ascending. Newest first orders by
+submission time and then ID, both descending.
+
+The result remains a JSON array of `Job`. A list row adds `summary` with
+the last `Attempt`, including its reservation, start and exit evidence,
+the job's finish time and outstanding cancellation, removal and resolution
+intent. The existing `pending` gives the wait reason. Clients accept absent
+summaries, apply filters locally if an old server ignores the query and
+use submission time if finish time is unavailable. They reject duplicate
+IDs, last attempts with a different job or digest or a zero number, and
+resolution references other than the last attempt.
+
+`JobNode.capacity` records the CPU and memory pool and the union of observed
+and permitted GPU UUIDs from the last successful inventory. Names are
+optional. Only `in_pool` GPUs count toward scheduling capacity. The locked
+CPU-only agent skips device probes. `reserved` sums active reservations
+by worker identity, including uncertain holds. `fence_pending` distinguishes
+an outstanding fence even when the legacy block is `inventory_conflict`.
+All additions default to absent or false on old responses.
 
 ### Who can use it
 
@@ -217,6 +246,16 @@ Aggregate spool quotas and upload reservations remain open.
 
 ### Client and recovery
 
+`tracti_client::jobs_config` resolves config and state paths, reads the
+shared `JobClientSettings` table, opens the pinned remote and atomically
+saves credentials on Unix. Linux hosts deserialize the same strict table
+as part of their full settings validation. The desktop reads the client
+table alone. Only a missing file at credential open gives `NotFound`.
+Unsafe file metadata and malformed contents still fail separately.
+Callers never need to stat the credential to decide what to display.
+`tracti_model::jobs::text` holds the I/O-free streaming and single-line
+escaping rules re-exported by the client and view.
+
 `--remote` overrides `[client] orchestrator`. Without either the CLI opens
 the local queue. `run --local` always stays local, as do worker, agent
 and credential commands. Human output names the selected orchestrator.
@@ -254,7 +293,7 @@ other results at 2 MiB. Successful job-specific calls include
 `x-tracti-job` and attempt-specific calls also include `x-tracti-attempt`,
 including logs. Require matching headers and verify identities carried
 in JSON, including detail attempts, digests, event references, manifests
-and named nodes. JSON shapes for byte chunks stay unchanged.
+and named nodes. Log chunks add an optional length to the existing byte payload.
 
 Use a two-second connect limit within one deadline per operation,
 including any automatic replay.
@@ -526,7 +565,9 @@ job and storing the reserved attempt number. Migration 5 seeds enrollment
 generations from existing node rowids, adds the monotonic queue counter
 and indexes keys across principals. Migration 6 adds removal intent and
 the requested resolution attempt number to jobs. Migration 7 adds optional
-forced-loss evidence to events. Writes use immediate
+forced-loss evidence to events. Migration 8 adds nullable inventory
+capacity to nodes. Migration 9 adds the accounting history described
+below. Writes use immediate
 transactions. Read-only operations use deferred transactions on the same
 connection. The queue never syncs.
 
@@ -696,6 +737,42 @@ worker later reports a matching live container for a forced loss, restore
 the flag and repeat the fence and stop through the current verified route
 for that worker id. Planning never sends a fence.
 
+## Compute accounting
+
+`GET /v1/jobs/stats` accepts optional UTC instants `since` and `until`.
+The CLI parses `--since` like usage, defaulting to seven days. The end
+defaults to the queue clock and is capped there. Times are milliseconds.
+Durations intersect the half-open range. Counts use the latest outcome of
+each job or attempt active in the interval, including instantaneous events
+starting in it and events in the current millisecond for a live read.
+An item can appear in both adjacent windows. Only its time splits.
+
+`job_accounting` contains an immutable projection of each queue event,
+keyed by event sequence. The same transaction saves the attempt, appends
+the event and fires the insert trigger. A view supplies the same projection
+for backfill on upgrade. It preserves project, priority class, original
+node, numeric job and attempt IDs, reservation quantities, timestamps and
+outcomes. It omits job names, commands, environment, logs, device IDs,
+submission keys and worker credentials. Previously removed jobs have no
+remaining spec or attempts to backfill and are skipped. Subsequent output
+collection and removal leave this history intact.
+
+Fold the history in job and sequence order. A later observation replaces
+the previous one for that attempt. Count a job once per project and once
+per participating node, even across retries. Sum each spell in `queued`
+up to dispatch, cancellation or now. Credit that wait to the project and,
+when dispatched, to the chosen node. A pending-reason change does not
+restart a wait. A queue-only interval contributes no attempt count.
+
+Charge reservation times elapsed time from confirmed start to confirmed
+exit. A running attempt, including one still running under a cancellation
+request, counts through the query end. Missing start, missing terminal
+exit, non-delivery, refusal, uncertainty and loss yield no inferred runtime.
+Reconciliation can replace that outcome. Compute sums use checked integer
+arithmetic. JSON gives `core_ms`, `memory_byte_ms` and `gpu_ms` as decimal
+strings for exact wide integers, `queue_wait_ms` in milliseconds, and
+floating-point hour totals converted once per group after aggregation.
+
 ## Output access and retention
 
 `JobsApi::output_manifest` and `read_output` route by the attempt's durable
@@ -853,6 +930,11 @@ also refer to the original bytes.
   offset and a limit from 1 through 65536. Replies return bytes, the next
   offset and an end-of-file flag. At or beyond the end of a log, return an
   empty chunk with the requested offset unchanged and `eof` set.
+  `LogChunk.total` is the byte count of the worker's current stream, absent
+  on older workers. To read the last N bytes, request one byte, subtract N
+  from the length with saturation at zero and read from there in bounded
+  chunks. Rotation or new writes can change the length. Docker counts the
+  stream it already drains without buffering the skipped bytes.
 - Artifact presence and sequential upload chunks use SHA-256, verified at
   the final chunk. Tests can stage artifacts directly at the fake.
 - `OutputManifest` lists the job's files by relative path and size. The

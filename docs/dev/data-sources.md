@@ -480,8 +480,8 @@ on 2026-12-20. These observations stay on the jobs side of the API.
   `/proc/<pid>/cgroup` locates cgroup v2 under `/sys/fs/cgroup`. Credit
   `memory.stat`'s `anon` bytes only when a path component matches the full
   container id or `docker-<id>.scope`.
-- The worker requests NVIDIA UUID, total and free memory in MiB with
-  `nvidia-smi --query-gpu=uuid,memory.total,memory.free` and busy UUIDs
+- The worker requests NVIDIA UUID, total and free memory in MiB and name with
+  `nvidia-smi --query-gpu=uuid,memory.total,memory.free,name` and busy UUIDs
   with `--query-compute-apps=gpu_uuid`, both CSV without headers or units.
   All compute processes are outside work in this CPU-only phase. These
   formats were exercised with synthetic responses only.

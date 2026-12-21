@@ -146,7 +146,8 @@ and show `unborn` or `no-git` in the commit field.
 ```sh
 tracti jobs plan -f job.yaml
 tracti jobs submit -f job.yaml --idempotency-key demo-001
-tracti jobs list
+tracti jobs list --finished-limit 20 --newest-first
+tracti jobs list --state running --state uncertain
 tracti jobs show 1
 tracti jobs logs 1 --follow
 tracti jobs wait 1
@@ -180,11 +181,20 @@ The next scheduler reconciles interrupted launches. Queued jobs
 wait for another owner. Start `tracti serve` to continue dispatch and
 reconcile any jobs that finished in the meantime.
 
-`list` shows state, node, exit code and pending reason. `show ID` adds
+`list` shows state, node, exit code and pending reason in one queue read.
+Repeat `--state` for multiple states. `--finished-limit N` keeps the N most
+recent completions among matches, including failures and cancellations.
+Use zero to see only unfinished jobs. `--newest-first` sorts by submission
+time. Without flags the list contains every visible job in ID order.
+Each JSON row includes the last attempt if any, its reservation, timestamps
+and exit evidence, and pending cancellation, removal and resolution flags.
+An older server may omit this summary.
+
+`show ID` adds
 attempts, recent events, inputs and collection status. Use `show ID --json`
 for the full detail. `logs ID` reads retained logs.
 On a terminal, logs preserve printable text, newlines and tabs. They
-escape other controls, invalid bytes and all Unicode format characters,
+escape other controls, invalid bytes, line and paragraph separators and all Unicode format characters,
 including direction marks and zero-width characters. Human-readable job
 fields and errors also escape format characters. Redirection and pipes preserve the
 original bytes. Use `logs ID --raw` only if you trust everything that
@@ -210,9 +220,36 @@ In JSON, `oom_evidence` is `inspect`, `event` or `unknown`. The legacy
 All commands except the protocol endpoint support `--json`. The token,
 public key and authorization line print as JSON strings. The CLI
 prints the API response. `logs` emits one compact JSON object per chunk
-with base64 bytes. `run --json` streams logs on stderr and prints the
+with base64 bytes. Its optional `total` is the current byte length, so
+API clients can start a bounded tail read near the end. `run --json` streams logs on stderr and prints the
 final job detail on stdout. An accepted removal prints JSON `null`,
 including when remote cleanup is still pending.
+
+## Compute by project and node
+
+```sh
+tracti jobs stats --since 24h
+tracti jobs stats --since all --json
+```
+
+The default is seven days. The same durations as `tracti usage --since`
+work here, including `today`. Each group shows job and attempt counts by
+latest outcome, queue wait and reserved core-hours, memory GiB-hours and
+GPU-hours. A retry adds an attempt. A job counts once per project and
+once on each node it used. A worker that never received a queued job
+gets no share of that job's unassigned wait.
+
+Time is split at the range boundary. Two cores reserved for half an hour
+in range contribute one core-hour regardless of CPU utilization. A running
+attempt with a confirmed start counts through the current time. Finished
+compute requires a confirmed start and end. Uncertain and lost attempts
+have separate counts and contribute no estimated runtime. Reconciliation
+can replace an uncertain result with a confirmed one.
+
+The queue keeps accounting history across output expiry and `jobs rm`.
+An upgrade includes jobs still present at migration time. Jobs removed
+before that upgrade have already lost the data needed for accounting.
+The report stays separate from usage, plan meters and sync.
 
 ## Retrieve and clean up
 
@@ -256,7 +293,11 @@ disk quota. The fence journal persists.
 
 - `drain NODE` pauses new placements. Existing jobs continue.
   `resume NODE` allows placement again when the node is healthy.
-- `nodes` lists saved state. Use `nodes probe` to contact workers.
+- `nodes` compares reservations with the last reported CPU, memory and
+  GPU pools. A question mark means unknown. A pending fence is shown
+  separately from other inventory conflicts. JSON includes device names
+  when reported and `in_pool` for each GPU. A visible GPU alone does
+  not enable GPU jobs. Use `nodes probe` to contact workers.
 - `nodes remove NODE` requires all active reservations to clear. Fetch or
   remove finished jobs first if possible. An SSH route can be retired
   with a pending forced-loss fence. Re-enrolling the same worker restores
@@ -451,6 +492,11 @@ Tailscale reports for another device of the same owner. It checks the
 exact address it will dial. Human output names the orchestrator on
 stderr. Foreground `run --local`, worker, agent, token, remote registration
 and key commands always use local state.
+
+The desktop shares this file, the exact endpoint exceptions and saved
+credentials. Its `--jobs URL` flag takes precedence over Settings › Jobs,
+then `[client] orchestrator`. If all three are empty, the Jobs view stays
+unconfigured.
 
 If you have independently secured another endpoint, you can add
 `allow_unverified = ["https://queue.example.org:8443"]` under `[client]`.
