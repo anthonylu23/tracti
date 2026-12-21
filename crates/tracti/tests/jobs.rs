@@ -55,7 +55,14 @@ impl Agent {
     }
 
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tracti"));
+        let bin = env!("CARGO_BIN_EXE_tracti");
+        let mut cmd = if self.path("limit-fds").exists() {
+            let mut limited = Command::new("prlimit");
+            limited.args(["--nofile=40:40", "--", bin]);
+            limited
+        } else {
+            Command::new(bin)
+        };
         cmd.env_clear()
             .env(
                 "PATH",
@@ -1034,6 +1041,7 @@ fn manifest_caps_hashes_and_reports_truncation_without_fd_fanout() {
         4
     );
     assert_eq!(m["truncated"], false);
+    a.write("limit-fds", "");
     for i in 0..4200 {
         fs::create_dir(root.join(i.to_string())).unwrap();
     }
@@ -1527,4 +1535,51 @@ fn worker_refuses_unversioned_and_unknown_journals() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
     assert_eq!(original["version"], 1);
+}
+
+#[test]
+fn collecting_holds_capacity_until_removal_is_recorded() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    let path = a.path(&format!("{:056x}00000001.container", 1));
+    let mut c: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    c[3]["Status"] = "removing".into();
+    fs::write(&path, serde_json::to_vec(&c).unwrap()).unwrap();
+    a.write("fault", "pause-rm");
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| a.call(collect(&l)));
+        for _ in 0..200 {
+            if a.path("waiting").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(a.path("waiting").exists());
+        let reply = a.launch(2, "");
+        let blocked = task.is_finished();
+        a.write("resume", "");
+        assert_eq!(task.join().unwrap(), AgentReply::Collected);
+        assert!(!blocked);
+        assert_eq!(reply, AgentReply::Refused(PendingReason::CpuPool));
+    });
+    assert!(matches!(a.launch(3, ""), AgentReply::Launched { .. }));
+}
+
+#[test]
+fn deep_collection_with_a_low_descriptor_limit() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    a.write("fault", "exit:0");
+    run_job(&a, &l);
+    let root = a.path("state/outputs/1");
+    let mut dir = root.clone();
+    for _ in 0..100 {
+        dir.push("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("file"), b"x").unwrap();
+    }
+    a.write("limit-fds", "");
+    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+    assert!(!root.exists());
 }

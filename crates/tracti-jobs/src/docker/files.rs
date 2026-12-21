@@ -150,18 +150,22 @@ fn open(root: &File, path: &OutputPath) -> io::Result<File> {
 // O_PATH pins even a mode-000 directory. chmod via our own descriptor
 // works on kernels without fchmodat2(AT_EMPTY_PATH). No guest path is
 // resolved again after checking the type, owner and mount.
-fn repair(parent: impl AsFd, name: &CStr) -> io::Result<Dir> {
-    let pinned = File::from(openat2(
+fn pin(parent: impl AsFd, name: &CStr) -> io::Result<File> {
+    Ok(openat2(
         parent,
         name,
         OFlags::PATH | DIRECTORY,
         Mode::empty(),
         CONTAINED,
-    )?);
+    )?
+    .into())
+}
+
+fn repair(pinned: File, proc_fd: &Path) -> io::Result<Dir> {
     let meta = pinned.metadata()?;
     if meta.uid() == geteuid().as_raw() && meta.mode() & 0o700 != 0o700 {
         fs::set_permissions(
-            format!("/proc/self/fd/{}", pinned.as_raw_fd()),
+            proc_fd.join(pinned.as_raw_fd().to_string()),
             fs::Permissions::from_mode(0o700),
         )?;
     }
@@ -174,9 +178,13 @@ fn repair(parent: impl AsFd, name: &CStr) -> io::Result<Dir> {
     )?)?)
 }
 
-// Keep just the ancestors open. unlinkat removes links and special files
-// as directory entries, without opening or following them.
+// Keep ancestor names, not open directories. On ascent reopen from the
+// trusted parent, never via "..". Each completed unlink survives a retry.
 pub(super) fn clean(state: &Path, job: JobId) -> io::Result<()> {
+    clean_at(state, job, Path::new("/proc/self/fd"))
+}
+
+fn clean_at(state: &Path, job: JobId, proc_fd: &Path) -> io::Result<()> {
     let parent = openat2(
         File::open(state)?,
         "outputs",
@@ -185,12 +193,15 @@ pub(super) fn clean(state: &Path, job: JobId) -> io::Result<()> {
         CONTAINED,
     )?;
     let name = CString::new(job.0.to_string()).unwrap();
-    let root = match repair(&parent, &name) {
+    // Only the initial anchored lookup can establish absence. In
+    // particular, ENOENT while repairing an existing root is an error.
+    let root = match pin(&parent, &name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let mut stack = vec![(name, root)];
-    while let Some((_, dir)) = stack.last_mut() {
+    let mut dir = repair(root, proc_fd)?;
+    let mut path = vec![name];
+    loop {
         if let Some(entry) = dir.next() {
             let entry = entry?;
             let name = entry.file_name();
@@ -200,18 +211,23 @@ pub(super) fn clean(state: &Path, job: JobId) -> io::Result<()> {
             match unlinkat(dir.fd()?, name, AtFlags::empty()) {
                 Ok(()) => {}
                 Err(rustix::io::Errno::ISDIR) => {
-                    let child = repair(dir.fd()?, name)?;
-                    stack.push((name.to_owned(), child));
+                    dir = repair(pin(dir.fd()?, name)?, proc_fd)?;
+                    path.push(name.to_owned());
                 }
                 Err(e) => return Err(e.into()),
             }
         } else {
-            let (name, _) = stack.pop().unwrap();
-            let at = match stack.last() {
-                Some((_, dir)) => dir.fd()?,
-                None => parent.as_fd(),
-            };
-            unlinkat(at, name.as_c_str(), AtFlags::REMOVEDIR)?;
+            let name = path.pop().unwrap();
+            if path.is_empty() {
+                unlinkat(&parent, name.as_c_str(), AtFlags::REMOVEDIR)?;
+                break;
+            }
+            let mut at = pin(&parent, &path[0])?;
+            for component in &path[1..] {
+                at = pin(at, component)?;
+            }
+            unlinkat(&at, name.as_c_str(), AtFlags::REMOVEDIR)?;
+            dir = repair(at, proc_fd)?;
         }
     }
     Ok(())
@@ -342,4 +358,15 @@ pub(super) fn logs(
     let result = chunk(&mut reader, offset, limit, secrets);
     io::copy(&mut reader, &mut io::sink())?;
     result
+}
+
+#[test]
+fn missing_proc_fd_during_repair_is_not_an_absent_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let job = tmp.path().join("outputs/1");
+    fs::create_dir_all(&job).unwrap();
+    fs::set_permissions(&job, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = clean_at(tmp.path(), JobId(1), &tmp.path().join("missing"));
+    assert!(job.exists());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
 }

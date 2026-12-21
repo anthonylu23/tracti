@@ -548,17 +548,25 @@ impl Session<'_> {
             .attempts
             .iter()
             .filter_map(|(name, record)| {
-                let Record::Accepted {
-                    reservation,
-                    stopped,
-                    ..
-                } = record
-                else {
-                    return None;
+                let (reservation, stopped) = match record {
+                    Record::Accepted {
+                        reservation,
+                        stopped,
+                        ..
+                    } => (reservation, *stopped),
+                    // Until removal is recorded even a missing id can be
+                    // the result of an interrupted or concurrent rm.
+                    Record::Collecting { reservation, .. } => {
+                        return Some(Held {
+                            reservation,
+                            resident: None,
+                        });
+                    }
+                    _ => return None,
                 };
                 let observed = by_name.get(name.as_str());
                 // Missing attempts without a confirmed exit still hold their limit.
-                if observed.map_or(*stopped, |c| c.exit.is_some()) {
+                if observed.map_or(stopped, |c| c.exit.is_some()) {
                     return None;
                 }
                 Some(Held {
