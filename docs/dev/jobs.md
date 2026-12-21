@@ -1,10 +1,10 @@
 # Compute job contracts
 
-**Nothing runs yet. No command reaches the scheduler or a worker.**
-`tracti schema` prints the new types. There are no HTTP handlers, execution
-drivers, configuration sections or UI changes. The only implementation of
-`Worker` is an in-memory fake. Tests supply the clock, worker map and database
-directory.
+On Linux, `tracti jobs agent` runs a local CPU worker and
+`tracti jobs worker [--json]` reports local policy, identity and probes.
+The worker is disabled by default. The scheduler remains in-process only.
+There is no submit command, orchestrator service, SSH transport, HTTP route
+or jobs UI. `tracti schema` includes the agent messages and `WorkerStatus`.
 
 `tracti_model::jobs` owns the types and reserved paths. Job interfaces go
 through `JobsApi`. The queue has a different authority and lifetime from
@@ -26,7 +26,7 @@ collects semantic errors in one `InvalidArgument` with field paths.
   relative untracked paths. Both `worktree` and `head` require a snapshot
   description at submission, with a lowercase SHA-256, commit and dirty
   flag. `head` must be clean. Image-only jobs use `none` and omit the artifact.
-  No snapshots are read or built here.
+  Submission records metadata. The Linux worker receives the archive separately.
 - Empty placement allows any enrolled node. Network defaults to `on`,
   with `none` to disable it. Grace defaults to 30 seconds and accepts
   0 through 300 seconds inclusive.
@@ -35,7 +35,7 @@ collects semantic errors in one `InvalidArgument` with field paths.
   from one another, `/work` and `/run/secrets`.
 - All ordinary fields, including argv and `env`, are public job metadata.
   `secrets` contains only variable names. A mapping, assignment or path is
-  invalid. The worker would supply values locally. To guard against
+  invalid. The worker supplies values locally. To guard against
   accidental disclosure, the environment type checks credential names
   case-insensitively and checks known credential value prefixes. It rejects
   `TOKEN`, names ending in `_TOKEN` and credential forms such as
@@ -257,15 +257,14 @@ oversized identifiers and device lists in Hello or inventory as protocol
 errors before the worker can influence placement, provisional reservations
 or bypass counts. The controller still checks the complete launch frame
 before dispatch. Malformed and oversized frames are protocol errors. Fail
-an oversized inventory or manifest as a whole. A future transport must
-check the frame size before decoding. Log, artifact and output byte fields
+an oversized inventory or manifest as a whole. Check frame size before decoding. Log, artifact and output byte fields
 use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
 artifact limit apply to decoded bytes. Offsets, file sizes and digests
 also refer to the original bytes.
 
 - Hello reports capabilities, including the worker's stable random
   `worker_id` and whether it is enabled. The fake generates its id once
-  and keeps it for its lifetime. A real worker must persist it. Initial
+  and keeps it for its lifetime. The Linux worker persists it. Initial
   Hello discovers the id. Subsequent requests specify the expected worker
   id and a different recipient rejects them before acting. Inventory
   must agree with the enrolled id. Enrollment binds one controller.
@@ -277,7 +276,7 @@ also refer to the original bytes.
   if the worker is disabled or offline. A different mapping under the same
   name is rejected. A new enrollment checks Hello, rejects duplicate worker
   identities under different names and rechecks the mapping at commit.
-  This phase uses injected workers by name and executes no command.
+  The in-process scheduler uses injected workers by name and does not run SSH.
   Removing a routing entry never transfers ownership.
 - Launch verifies the spec digest, policy, artifact presence and reservation.
   Admission, create and start share the worker lock with stop. Launch returns
@@ -289,8 +288,7 @@ also refer to the original bytes.
   vanished, previously started container. Fence can confirm its absence
   for explicit loss resolution. `Fenced` echoes attempt id and digest, with
   an exit status for a stopped container. The fake keeps these records in memory
-  across orchestrator reopens. A real worker will need durable local records
-  across worker restarts.
+  across orchestrator reopens. The Linux worker journals them across processes.
 - Logs use a flat query, e.g. `GET /v1/jobs/7/logs?attempt=2&offset=0&limit=4096`.
   The worker receives the full attempt id. Log and output reads take a byte
   offset and a limit from 1 through 65536. Replies return bytes, the next
@@ -307,9 +305,183 @@ also refer to the original bytes.
 - Collect acknowledges a retained exited container after the caller has
   durably recorded its outcome. Collect, Wait and Logs on missing or
   already collected attempts return `not_found` without changing state.
-  Missing outputs also return `not_found`. Retention scheduling, artifact
-  storage and actual log streaming are future driver work.
+  Missing outputs also return `not_found`. Retention scheduling is future work.
 
 The synthetic tests in `crates/tracti-jobs/tests` exercise these contracts,
 including separate SQLite connections, crash boundaries, cancellation
 during launch, missing evidence and delayed delivery.
+
+## Linux Docker worker
+
+### Entry points and settings
+
+The two jobs commands bypass the usage engine entirely. Global CLI options
+cannot redirect the agent. Set the environment locally in a trusted process.
+Each request rereads `jobs.toml` under the worker lock. `TRACTI_JOBS_CONFIG`
+overrides its path. Otherwise use the directory of `TRACTI_CONFIG`, falling
+back to `$XDG_CONFIG_HOME/tracti` or `~/.config/tracti`. No worker settings
+go in the usage config. Unknown fields fail at every level. An absent file
+or section gives the disabled default.
+
+Example for a machine with the listed image already installed, with all
+policy sizes in bytes.
+
+```toml
+[worker]
+enabled = true
+pool = { cpus = 4, memory = 8589934592 }
+reserve = 2147483648
+allowed_images = ["busybox"]
+
+[worker.volumes.data]
+path = "/srv/datasets"
+read_only = true
+```
+
+The local status JSON flattens the effective capabilities and adds
+`controller_id`, `cpu_count`, `nvidia_runtime_registered`, `nvidia_runtime`
+and admission evidence. A volume maps to its read-only bit. No status or
+Hello field contains a volume's host path.
+
+The agent consumes newline-delimited v1 JSON until EOF and flushes one
+compact response per line. It drains oversized lines without buffering the
+rest or acting on a prefix. A frame that cannot be decoded receives
+`invalid` with request id 0. A failed worker exchange receives
+`refused: unreachable` with the original id. This leaves a potentially
+delivered launch uncertain. Only fixed diagnostics reach the log filter
+on stderr. Worker and controller checks precede Docker access. Controller
+identity fences an already trusted connection. It provides no transport
+authentication. Keep the agent local until the remote trust boundary is
+implemented and reviewed.
+
+### State and recovery
+
+`TRACTI_JOBS_STATE` overrides the default `worker/` beside the default
+usage database path (including a `TRACTI_DB` override). Usually this is
+`~/.local/share/tracti/worker`. The directory must be private to its owner
+(mode 0700). Keep this directory and its parents under local administrative
+control. Do not replace it to switch controllers. Losing the directory
+also loses the worker identity and fences.
+
+- `launch.lock` serializes requests across processes. Wait releases the
+  lock between polls. Docker subprocesses inherit a duplicate of the lock
+  as stdin so an interrupted agent leaves the lock with the executing CLI.
+- `journal.json` stores a 128-bit random worker id, enrolled controller
+  and an entry per deterministic attempt name. Each change writes a
+  temporary file, syncs it, renames it and syncs the directory. Failure
+  to decode an existing journal stops the exchange. Entries are retained
+  indefinitely. This file is independent of the orchestrator's SQLite
+  database and of usage sync.
+- A new launch records a fence before it can return a refusal. The worker
+  validates the digest, artifact, exact reservation, current policy,
+  inventory and host evidence. It records acceptance with the digest and
+  reservation before create. Only that invocation may start the container.
+  A missing accepted attempt holds its full reservation until resolved.
+  A Docker `created` observation has neither start nor exit. A replay may
+  observe the same container, including a fast exit. It cannot start it.
+- Stop removes a created container or stops a live one and confirms exit.
+  A missing accepted attempt needs Fence for loss resolution. Ambiguous
+  CLI failures return no positive acknowledgement. Reconcile with Inspect
+  before making any terminal decision.
+- Collect requires a matching exited attempt. It records removal intent
+  before `docker rm --volumes` and records completion after output cleanup.
+  A retry can finish interrupted cleanup even after the container vanished.
+  Completed collection returns `not_found` on repetition. Protocol 1 has
+  no output retention switch. The last retained attempt's collection
+  removes the job's shared output directory. Cached snapshots remain.
+
+### Docker boundary and admission
+
+`src/docker/cli.rs` in `tracti-jobs` constructs argv directly. The program
+is `docker` or `TRACTI_DOCKER`, with a clean environment, private client
+config and fixed local socket `unix:///var/run/docker.sock`. Use an exact
+allowlist of trusted, locally installed images. The worker never pulls at
+launch. It selects runc, the worker's effective uid and gid, no capabilities,
+no new privileges, init, 256 PIDs, private IPC and cgroup namespaces and
+bridge or no network. There is no host namespace, device or privileged
+option. Restart and auto-removal are off. Memory and memory-plus-swap
+are equal. Shared memory uses the resolved request. CPUs use a quota, or
+1024 shares per requested CPU (capped at 262144) without quota for burst.
+The image and argv follow an explicit end of options.
+
+`docker ps` always filters by both `tracti.worker` and `tracti.controller`.
+The worker verifies those labels again in the listing before using a
+full 64-digit hex id. Inspect must confirm the id, owner labels,
+`tracti.job`, `tracti.attempt`, `tracti.digest`, expected name and journal
+entry. Unknown or conflicting observations fail the exchange. All
+container operations use verified ids. The result of create must agree
+with the filtered listing, inspection and exact mount set before start.
+
+Bind mounts disable recursive submounts. Sources are a verified snapshot
+at `/work` (also the working directory), `outputs/<job>/` at the requested
+output path, and named policy paths. Source is read-only and outputs are
+writable. Both policy and request must allow a writable volume. An
+explicit write request against read-only policy is refused. Keep volume
+roots and their parents trusted and stable throughout create. The worker
+checks both original and canonical paths and excludes the Docker socket,
+`~/.ssh`, `~/.config`, worker state and their ancestors and descendants.
+Only regular files and directories qualify. Mount fields containing CSV
+delimiters, quotes or line breaks are refused.
+
+The effective CPU pool is capped at Docker's logical CPU count. Docker
+must report Linux, runc and support for memory, swap, CPU quota, shares
+and PID limits. Admission uses MemAvailable and credits only anonymous
+memory in a matching container cgroup. Missing attribution gives zero
+credit. A ten-second full memory stall average of at least 1%, missing
+pressure evidence or zero available memory pauses admission.
+NVIDIA probes only report device evidence. Missing runtime registration
+means unavailable. Registration without qualification means unknown.
+This phase advertises no allocatable GPU ids and never requests devices.
+See [data sources](data-sources.md#linux-jobs-worker) for fields and units.
+
+### Snapshot wire format
+
+Send uncompressed tar as sequential chunks of the raw archive. Use
+UTF-8 relative ustar paths, regular files and directories, with at least
+two zero records at the end and only zero padding thereafter. Omit the
+root entry and leading `./`. Directory names may end in one slash.
+The SHA-256 covers every archive byte including padding. Offset zero
+restarts a partial upload in `artifacts/<sha256>.part`. Only a verified
+final chunk can publish a tree at `artifacts/<sha256>/` by atomic rename.
+
+The worker checks raw headers and writes entries into a fresh private
+directory. Absolute paths, empty or dot components, backslashes, all
+links, special files, sparse files and extension records (including pax
+and GNU long names) are rejected. File creation is exclusive. Only the
+executable bit affects extraction. Ownership, timestamps and special
+mode bits are discarded. Limits are 50 MiB each for the archive and
+expanded file bytes, 16384 entries and 64 components per path.
+
+### Secrets, logs and outputs
+
+`secrets.toml` in the worker directory is a flat TOML map of names to
+nonempty strings. The opened file must be regular, owned by the worker,
+mode 0600, at most 1 MiB and opened without following a symlink.
+Secret values are limited to 64 KiB each. Names that could control
+the Docker client, loader or program search are restricted. Values
+are supplied only to the create subprocess via its environment and
+`-e NAME`. Docker's container configuration therefore contains those
+values. Treat Docker access as privileged. The worker only inspects
+selected fields and never requests the environment.
+
+The journal keeps names and the store's inode, device and change time
+for secret-bearing attempts. Reads fail closed after store rotation or
+if literal secret bytes occur in the requested data including adjacent
+chunk boundaries. A job can still disclose credentials itself, including
+through transformed data, the network or Docker's own logs. Trust the
+workload with every secret named in the job.
+
+Every container uses the json-file driver with three 50 MiB log files.
+The worker merges Docker's stdout and stderr, skips to the requested
+offset and drains the rest with bounded memory. A failed command yields
+no payload. Offsets refer to the currently retained stream and may shift
+on rotation. Output reads and manifest traversal use Linux `openat2`
+beneath the job's directory descriptor, rejecting symlinks, mount
+crossings and multiply linked files. Hashes stream up to the observed
+file size. Manifest and inventory frames are never truncated to fit.
+Read after exit for stable contents.
+
+The CPU contract tests run with both the in-memory worker and a fake
+Docker executable. The CLI suite exercises fresh agent processes. Set
+`TRACTI_TEST_DOCKER=1` for its optional real BusyBox test. It uses a unique
+controller label, serial containers and a cleanup guard.
