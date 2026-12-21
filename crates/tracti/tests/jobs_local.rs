@@ -696,8 +696,20 @@ fn plain_shutdown_local() {
 
 #[test]
 fn plain_shutdown_joins_an_active_startup_scan_with_jobs() {
+    shutdown_during_scan(true);
+}
+
+#[test]
+fn plain_shutdown_joins_an_active_startup_scan_without_jobs() {
+    shutdown_during_scan(false);
+}
+
+fn shutdown_during_scan(enabled: bool) {
     use rustix::fs::{CWD, Mode, mkfifoat};
     let f = Fixture::new(false);
+    if !enabled {
+        fs::remove_file(f.path("jobs.toml")).unwrap();
+    }
     symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
     // The server's first account discovery reads this synthetic profile
@@ -710,6 +722,7 @@ fn plain_shutdown_joins_an_active_startup_scan_with_jobs() {
         .open(path)
         .unwrap();
     plain_serve(&f, 300, Some(gate));
+    assert_eq!(f.path("state/orchestrator/jobs.db").exists(), enabled);
 }
 
 fn await_stall(f: &Fixture) -> u32 {
