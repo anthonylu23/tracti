@@ -17,6 +17,9 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
     Unreachable,
+    /// Transport setup failed or stopped before any request bytes left.
+    /// This is not evidence for a forced loss.
+    NotSent,
     Lost,
     InvalidFrame,
 }

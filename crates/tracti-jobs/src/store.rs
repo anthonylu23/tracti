@@ -41,6 +41,9 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     r#"ALTER TABLE jobs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE jobs ADD COLUMN collection TEXT NOT NULL DEFAULT '"retained"';"#,
     r#"ALTER TABLE attempts ADD COLUMN oom_evidence TEXT NOT NULL DEFAULT '"unknown"';"#,
+    // A reservation remains here until the scheduler commits intent to
+    // deliver this particular attempt. Only the scheduler owner consumes it.
+    "CREATE TABLE unsent (job INTEGER PRIMARY KEY REFERENCES jobs(id), number INTEGER NOT NULL);",
 ];
 
 pub(crate) struct Store(Mutex<Connection>);
@@ -232,15 +235,49 @@ impl Db<'_> {
         Ok(records)
     }
 
+    pub fn reserve_delivery(&self, id: AttemptId) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO unsent(job,number) VALUES(?,?)",
+            params![i64::try_from(id.job.0)?, id.number],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_delivery(&self, id: AttemptId) -> Result<()> {
+        ensure!(
+            self.0.execute(
+                "DELETE FROM unsent WHERE job=? AND number=?",
+                params![i64::try_from(id.job.0)?, id.number]
+            )? == 1,
+            "missing delivery reservation"
+        );
+        Ok(())
+    }
+
+    pub fn unsent(&self) -> Result<Vec<AttemptId>> {
+        let mut stmt = self.0.prepare("SELECT job,number FROM unsent")?;
+        let mut rows = stmt.query([])?;
+        let mut entries = Vec::new();
+        while let Some(r) = rows.next()? {
+            entries.push(AttemptId {
+                job: JobId(r.get::<_, i64>(0)?.try_into()?),
+                number: r.get(1)?,
+            });
+        }
+        Ok(entries)
+    }
+
     pub fn get(&self, id: JobId) -> Result<Record> {
+        self.batch_record(id)?
+            .ok_or_else(|| ApiError::not_found("unknown job").into())
+    }
+
+    pub fn batch_record(&self, id: JobId) -> Result<Option<Record>> {
         let mut stmt = self.0.prepare(
             "SELECT id,resolved,context,submitted,state,pending,bypasses FROM jobs WHERE id=? AND removed=0",
         )?;
         let mut rows = stmt.query([i64::try_from(id.0)?])?;
-        self.record(
-            rows.next()?
-                .ok_or_else(|| ApiError::not_found("unknown job"))?,
-        )
+        rows.next()?.map(|row| self.record(row)).transpose()
     }
 
     fn record(&self, row: &Row<'_>) -> Result<Record> {

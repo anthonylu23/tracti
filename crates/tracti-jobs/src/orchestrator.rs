@@ -36,6 +36,29 @@ pub struct Orchestrator {
     pub(crate) local: Option<Arc<dyn Worker>>,
 }
 
+// Release every unsent reservation on early returns and unwind. If the
+// database itself is unavailable the durable rows are retried before the
+// next owner's first inspection. A delivery already begun has no such row.
+struct Batch<'a> {
+    queue: &'a Orchestrator,
+    known_unsent: Option<AttemptId>,
+    complete: bool,
+}
+impl Batch<'_> {
+    fn finish(&mut self) -> ApiResult<()> {
+        self.queue.release_unsent(self.known_unsent)?;
+        self.complete = true;
+        Ok(())
+    }
+}
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if !self.complete && self.finish().is_err() {
+            eprintln!("tracti jobs: unsent reservation cleanup pending");
+        }
+    }
+}
+
 impl Drop for Orchestrator {
     fn drop(&mut self) {
         // A forked child may still share the open file description. Release
@@ -137,7 +160,8 @@ impl Orchestrator {
             return Err(PendingReason::AwaitingTick);
         }
         let worker = self.worker(node).ok_or(PendingReason::Unreachable)?;
-        Self::exchange(worker.as_ref(), self.prepare(worker_id, command)?)
+        let request = self.prepare(worker_id, command)?;
+        Self::response(request.request_id, worker.call(request))
     }
 
     fn prepare(
@@ -156,11 +180,15 @@ impl Orchestrator {
         Ok(request)
     }
 
-    fn exchange(worker: &dyn Worker, request: AgentRequest) -> Result<AgentReply, PendingReason> {
-        let request_id = request.request_id;
-        let response = worker.call(request).map_err(|e| match e {
+    fn response(
+        request_id: u64,
+        response: Result<AgentResponse, TransportError>,
+    ) -> Result<AgentReply, PendingReason> {
+        let response = response.map_err(|e| match e {
             TransportError::InvalidFrame => PendingReason::ProtocolMismatch,
-            TransportError::Lost | TransportError::Unreachable => PendingReason::Unreachable,
+            TransportError::Lost | TransportError::NotSent | TransportError::Unreachable => {
+                PendingReason::Unreachable
+            }
         })?;
         if response.protocol != JOBS_AGENT_PROTOCOL
             || response.request_id != request_id
@@ -236,10 +264,30 @@ impl Orchestrator {
         Ok(owns_schedule)
     }
 
+    fn release_unsent(&self, extra: Option<AttemptId>) -> ApiResult<()> {
+        self.store.tx(|db| {
+            let mut unsent = db.unsent()?;
+            for &id in &unsent {
+                db.take_delivery(id)?;
+            }
+            unsent.extend(extra);
+            for id in unsent {
+                if let Some(mut record) = db.batch_record(id.job)?
+                    && dispatching(&record, id)
+                {
+                    record.not_sent(PendingReason::AwaitingTick)?;
+                    db.save(&record, (self.clock)(), record.job.pending)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Retry durable stop intents, reconcile a complete inventory, reserve in
     /// scheduling order, then send each new attempt *once*. No implicit retry.
     pub fn tick(&self) -> ApiResult<()> {
         let _guard = self.acquire()?;
+        self.release_unsent(None)?;
         let cancellations = self.store.read(|db| {
             let cancellations = db
                 .records()?
@@ -360,6 +408,7 @@ impl Orchestrator {
                 let worker = self.worker(&node.name).ok_or(PendingReason::Unreachable);
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
+                        db.reserve_delivery(attempt)?;
                         prepared.push((node.worker_id.clone(), attempt, worker.as_ref(), request))
                     }
                     Err(reason) => {
@@ -379,13 +428,27 @@ impl Orchestrator {
             }
             Ok(prepared)
         })?;
+        if launches.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Batch {
+            queue: self,
+            known_unsent: None,
+            complete: false,
+        };
         let mut blocked = BTreeSet::new();
         for (worker_id, attempt, worker, request) in launches {
+            if self.stopping() {
+                break;
+            }
             let id = attempt.job;
             // Block the remainder of a node's batch even if the owner
             // resolves uncertainty before this loop reaches the next send.
             let send = self.store.tx(|db| {
-                let mut record = db.get(id)?;
+                db.take_delivery(attempt)?;
+                let Some(mut record) = db.batch_record(id)? else {
+                    return Ok(false);
+                };
                 if !dispatching(&record, attempt) {
                     return Ok(false);
                 }
@@ -402,23 +465,33 @@ impl Orchestrator {
             if !send {
                 continue;
             }
-            // Last cancellation point. Once delivery begins the usual
-            // reconciliation rules apply even during shutdown.
-            if self.stopping() {
+            // Leaving a committed delivery intent is the crash boundary.
+            // Only a proven local failure before the first byte can undo it.
+            let request_id = request.request_id;
+            let raw = worker.call(request);
+            if matches!(
+                raw,
+                Err(TransportError::Unreachable | TransportError::NotSent)
+            ) {
+                batch.known_unsent = Some(attempt);
                 self.store.tx(|db| {
-                    let mut record = db.get(id)?;
-                    if dispatching(&record, attempt) {
-                        record.not_sent(PendingReason::AwaitingTick)?;
+                    if let Some(mut record) = db.batch_record(id)?
+                        && dispatching(&record, attempt)
+                    {
+                        record.not_sent(PendingReason::Unreachable)?;
                         db.save(&record, (self.clock)(), record.job.pending)?;
                     }
                     Ok(())
                 })?;
+                batch.known_unsent = None;
                 continue;
             }
-            let reply = Self::exchange(worker, request);
+            let reply = Self::response(request_id, raw);
             let at = (self.clock)();
             self.store.tx(|db| {
-                let mut record = db.get(id)?;
+                let Some(mut record) = db.batch_record(id)? else {
+                    return Ok(());
+                };
                 // Classify the delivery even when cancellation owns the
                 // state transition and its Stop has not yet returned.
                 let result = match &reply {
@@ -436,13 +509,8 @@ impl Orchestrator {
                     _ => Err(PendingReason::InventoryConflict),
                 };
                 let refusal = result.err().filter(|reason| {
-                    capacity_refusal(*reason)
-                        || matches!(
-                            reason,
-                            PendingReason::Policy
-                                | PendingReason::ArtifactMissing
-                                | PendingReason::Disabled
-                        )
+                    retryable_refusal(*reason)
+                        || matches!(reason, PendingReason::Policy | PendingReason::Disabled)
                 });
                 if (result.is_err() && refusal.is_none())
                     || schedule::blocked_by_attempt(&worker_id, std::slice::from_ref(&record))
@@ -458,7 +526,7 @@ impl Orchestrator {
                         .iter()
                         .filter(|a| a.refusal.is_some())
                         .count();
-                    let requeue = capacity_refusal(reason)
+                    let requeue = retryable_refusal(reason)
                         && refusals < self.settings.max_launch_refusals as usize
                         && attempt.number < u32::MAX;
                     let state = if requeue {
@@ -477,7 +545,7 @@ impl Orchestrator {
                 Ok(())
             })?;
         }
-        Ok(())
+        batch.finish()
     }
 
     fn stop(&self, record: Record) -> ApiResult<Job> {
@@ -717,13 +785,13 @@ fn dispatching(record: &Record, attempt: AttemptId) -> bool {
     record.job.state == JobState::Dispatching && record.active().is_some_and(|a| a.id == attempt)
 }
 
-// Only a fenced capacity refusal proves the script never ran and can
+// Only a fenced capacity or missing-artifact refusal proves the script never ran and can
 // safely be offered on a new attempt. Lost replies never take this edge.
-fn capacity_refusal(reason: PendingReason) -> bool {
+fn retryable_refusal(reason: PendingReason) -> bool {
     use PendingReason::*;
     matches!(
         reason,
-        Pressured | CpuPool | MemoryPool | FreeMemory | GpuEvidence | GpuBusy
+        Pressured | CpuPool | MemoryPool | FreeMemory | GpuEvidence | GpuBusy | ArtifactMissing
     )
 }
 

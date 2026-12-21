@@ -90,11 +90,7 @@ impl Orchestrator {
             if valid_digest(hash)
                 && let Ok(time) = item.metadata().and_then(|m| m.modified())
             {
-                let ttl = if name.ends_with(".part") {
-                    retention.max(60)
-                } else {
-                    retention
-                };
+                let ttl = retention.max(60);
                 if now
                     .signed_duration_since(chrono::DateTime::<chrono::Utc>::from(time))
                     .num_seconds()

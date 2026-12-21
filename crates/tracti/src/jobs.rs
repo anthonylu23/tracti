@@ -280,7 +280,9 @@ fn serve(worker: &dyn Worker, mut input: impl BufRead, mut output: impl Write) -
                 request_id,
                 reply: match error {
                     TransportError::InvalidFrame => AgentReply::Invalid,
-                    TransportError::Lost | TransportError::Unreachable => {
+                    TransportError::NotSent
+                    | TransportError::Lost
+                    | TransportError::Unreachable => {
                         AgentReply::Refused(PendingReason::Unreachable)
                     }
                 },

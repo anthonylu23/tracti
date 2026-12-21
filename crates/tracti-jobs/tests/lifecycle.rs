@@ -13,6 +13,8 @@ struct Faults {
     pause: std::sync::Mutex<Option<Pause>>,
     chunks: AtomicU32,
     missing: AtomicBool,
+    spawn_failure: AtomicBool,
+    evictions: AtomicU32,
     fail_upload: AtomicBool,
     uploads: AtomicU32,
     unconfirmed: AtomicBool,
@@ -23,6 +25,23 @@ struct Observed(Arc<TestWorker>, Arc<Faults>);
 
 impl Worker for Observed {
     fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+        if matches!(req.command, AgentCommand::Launch(_)) {
+            if self.1.spawn_failure.swap(false, SeqCst) {
+                return Err(TransportError::Unreachable);
+            }
+            if self
+                .1
+                .evictions
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Ok(AgentResponse {
+                    protocol: req.protocol,
+                    request_id: req.request_id,
+                    reply: AgentReply::Refused(PendingReason::ArtifactMissing),
+                });
+            }
+        }
         let kind = match &req.command {
             AgentCommand::PutArtifact { .. } => "put",
             AgentCommand::Launch(_) => "launch",
@@ -570,4 +589,109 @@ fn identical_interleaved_chunks_and_archive_retention() {
     age(3600);
     q.tick().unwrap();
     assert!(!pending.exists() && !archive.exists() && retained.exists());
+}
+
+#[test]
+fn removal_during_committed_batch_skips_the_retired_job_and_dispatches_the_rest() {
+    for removed in [0, 1] {
+        let (_dir, w, f, q) = setup();
+        let ids = ["a", "b", "c"].map(|key| q.submit(&request(key)).unwrap().id);
+        let (rx, tx) = pause(&f, "launch");
+        std::thread::scope(|scope| {
+            let tick = scope.spawn(|| q.tick());
+            rx.recv().unwrap();
+            assert_eq!(q.get(ids[2]).unwrap().job.state, JobState::Dispatching);
+            assert_eq!(q.cancel(ids[removed]).unwrap().state, JobState::Cancelled);
+            q.remove(ids[removed]).unwrap();
+            tx.send(()).unwrap();
+            tick.join().unwrap().unwrap();
+        });
+        q.tick().unwrap();
+        assert_eq!(q.get(ids[2]).unwrap().job.state, JobState::Running);
+        assert_eq!(w.starts(), if removed == 0 { 3 } else { 2 });
+        assert!(q.nodes().unwrap()[0].blocked.is_none());
+    }
+}
+
+#[test]
+fn batch_error_durably_releases_only_the_unsent_tail() {
+    for block_cleanup in [false, true] {
+        let (dir, w, f, q) = setup();
+        let ids = ["a", "b", "c"].map(|key| q.submit(&request(key)).unwrap().id);
+        let (rx, tx) = pause(&f, "launch");
+        let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+        std::thread::scope(|scope| {
+            let tick = scope.spawn(|| q.tick());
+            rx.recv().unwrap();
+            db.execute_batch(&format!("CREATE TRIGGER fail_reply BEFORE UPDATE ON jobs WHEN NEW.id=1 OR {} BEGIN SELECT RAISE(FAIL,'synthetic reply error'); END;",i32::from(block_cleanup))).unwrap();
+            tx.send(()).unwrap();
+            assert!(tick.join().unwrap().is_err());
+        });
+        db.execute_batch("DROP TRIGGER fail_reply").unwrap();
+        assert_eq!(q.get(ids[0]).unwrap().job.state, JobState::Dispatching);
+        if !block_cleanup {
+            for id in &ids[1..] {
+                let d = q.get(*id).unwrap();
+                assert_eq!(d.job.state, JobState::Queued);
+                assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+            }
+        }
+        q.tick().unwrap();
+        for id in &ids[1..] {
+            assert_eq!(q.get(*id).unwrap().attempts[0].state, AttemptState::NotSent);
+        }
+        assert_eq!(w.starts(), 3);
+        assert!(
+            q.list()
+                .unwrap()
+                .iter()
+                .all(|j| j.state == JobState::Running)
+        );
+    }
+}
+
+#[test]
+fn spawn_failure_requeues_a_provably_unsent_launch() {
+    let (_dir, w, f, q) = setup();
+    let id = q.submit(&request("a")).unwrap().id;
+    f.spawn_failure.store(true, SeqCst);
+    q.tick().unwrap();
+    let d = q.get(id).unwrap();
+    assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(d.job.state, JobState::Queued);
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().job.state, JobState::Running);
+    assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn zero_retention_preserves_publication_and_retries_evicted_artifacts_to_the_bound() {
+    for misses in [1, 2] {
+        let (dir, w, f, q) = setup();
+        let r = snapshot(&q, "a");
+        q.tick().unwrap();
+        assert!(
+            dir.path()
+                .join("snapshots")
+                .join(&r.artifact.as_ref().unwrap().sha256)
+                .is_file()
+        );
+        let id = q.submit(&r).unwrap().id;
+        f.evictions.store(misses, SeqCst);
+        q.tick().unwrap();
+        assert_eq!(q.get(id).unwrap().job.state, JobState::Queued);
+        q.tick().unwrap();
+        let d = q.get(id).unwrap();
+        assert_eq!(d.attempts.len(), 2);
+        assert_eq!(d.attempts[0].refusal, Some(PendingReason::ArtifactMissing));
+        assert_eq!(
+            d.job.state,
+            if misses == 1 {
+                JobState::Running
+            } else {
+                JobState::Failed
+            }
+        );
+        assert_eq!(w.starts(), usize::from(misses == 1));
+    }
 }
