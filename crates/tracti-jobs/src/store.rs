@@ -148,15 +148,18 @@ impl Db<'_> {
     ) -> Result<Job> {
         let user = &request.context.submitter;
         let key = &request.idempotency_key;
-        if let Some(id) = self
+        if let Some((id, removed)) = self
             .0
             .query_row(
-                "SELECT id FROM jobs WHERE submitter=? AND idem=?",
+                "SELECT id,removed FROM jobs WHERE submitter=? AND idem=?",
                 params![user, key],
-                |row| row.get::<_, i64>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?
         {
+            if removed {
+                return Err(ApiError::invalid("idempotency_key belongs to a removed job").into());
+            }
             let job = self.get(JobId(id.try_into()?))?.job;
             if job.resolved.digest != resolved.digest {
                 return Err(ApiError::invalid("idempotency_key: different resolved job").into());
@@ -309,7 +312,8 @@ impl Db<'_> {
         let mut stmt = self.0.prepare(
             "SELECT id FROM jobs WHERE removed=0 AND collection<>?
              AND state IN (?,?,?,?,?) AND
-             (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?",
+             NOT EXISTS (SELECT 1 FROM attempts WHERE job=jobs.id AND fence_pending=1)
+             AND (collection<>? OR (SELECT at FROM events WHERE job=jobs.id ORDER BY seq DESC LIMIT 1)<=?)",
         )?;
         let rows = stmt.query_map(
             params![
@@ -319,6 +323,7 @@ impl Db<'_> {
                 json(&JobState::Cancelled)?,
                 json(&JobState::ManuallyLost)?,
                 json(&JobState::ForcedLost)?,
+                json(&Collection::Retained)?,
                 cutoff
             ],
             |r| r.get::<_, i64>(0),

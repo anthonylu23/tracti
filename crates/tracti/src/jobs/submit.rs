@@ -75,18 +75,7 @@ impl Input {
             };
         }
         spec.validate()?;
-        ensure!(spec.resources.gpus == 0, "GPU launches arrive in phase 3");
-        // Linux limits individual exec strings to 32 pages including NUL.
-        ensure!(
-            spec.command.iter().all(|a| a.len() < 131072)
-                && spec.image.len() < 131072
-                && spec
-                    .env
-                    .values()
-                    .iter()
-                    .all(|(k, v)| k.len() + v.len() + 1 < 131072),
-            "Docker argument exceeds Linux exec limit"
-        );
+        tracti_jobs::validate_local(&spec)?;
         let key = match &self.idempotency_key {
             Some(k) => k.clone(),
             None => nonce()?,

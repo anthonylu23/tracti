@@ -170,7 +170,7 @@ impl Blobs {
         self.1.read_exact(&mut bytes)?;
         let mut newline = [0];
         self.1.read_exact(&mut newline)?;
-        ensure!(newline == [b'\n'], "incomplete Git blob");
+        ensure!(newline[0] == b'\n', "incomplete Git blob");
         Ok(bytes)
     }
 }
@@ -256,8 +256,21 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
         let path = String::from_utf8(location.stdout)?;
         let root = Path::new(path.strip_suffix('\n').context("invalid Git root")?).to_owned();
         ensure!(directory.starts_with(&root), "job file outside repository");
-        let commit = query(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .context("snapshot requires a reproducible Git commit")?;
+        let commit = match query(&root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(id) => id,
+            Err(_)
+                if !head
+                    && query(&root, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+                    && git(&root)
+                        .args(["show-ref", "--head", "--verify", "--quiet", "HEAD"])
+                        .status()?
+                        .code()
+                        == Some(1) =>
+            {
+                "unborn".into()
+            }
+            Err(e) => return Err(e.context("snapshot requires a reproducible Git commit")),
+        };
         let tracked = if head {
             String::new()
         } else {
@@ -271,8 +284,15 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
         );
         (directory, "no-git".into(), String::new())
     };
-    let root_fd = File::open(&root)?;
-    let tree = if commit == "no-git" {
+    let root_fd = File::from(openat2(
+        CWD,
+        &root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?);
+    let no_commit = matches!(commit.as_str(), "no-git" | "unborn");
+    let tree = if no_commit {
         Entries::new()
     } else {
         committed(&root, &commit, head)?
@@ -285,7 +305,7 @@ pub fn package(file: &Path, source: &Source) -> Result<Option<Snapshot>> {
         &files
     };
     check_limits(entries)?;
-    let mut dirty = commit == "no-git" || entries.len() != tree.len();
+    let mut dirty = no_commit || entries.len() != tree.len();
     let mut blobs = (!dirty).then(|| Blobs::new(&root)).transpose()?;
     let mut tar = tar::Builder::new(Vec::new());
     for (path, entry) in entries {
@@ -457,4 +477,27 @@ mod tests {
                 .contains("path0")
         );
     }
+}
+
+#[test]
+fn unborn_worktree_includes_the_index_but_cannot_reproduce_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("job.yaml");
+    std::fs::write(&path, "example").unwrap();
+    for args in [["init", "-q"], ["add", "job.yaml"]] {
+        assert!(git(dir.path()).args(args).status().unwrap().success());
+    }
+    let work = package(&path, &Source::default()).unwrap().unwrap();
+    assert_eq!(work.artifact.git_commit, "unborn");
+    assert!(work.artifact.dirty);
+    assert!(
+        package(
+            &path,
+            &Source {
+                mode: SourceMode::Head,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
 }

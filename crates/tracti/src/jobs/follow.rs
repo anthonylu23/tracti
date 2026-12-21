@@ -113,10 +113,17 @@ pub(super) fn logs(api: &dyn JobsApi, id: JobId, json: bool, follow: bool) -> Re
     }
 }
 
-pub(super) fn run(api: &dyn JobsApi, id: JobId, json: bool, interrupt: &AtomicBool) -> Result<i32> {
+pub(super) fn run(
+    api: &dyn JobsApi,
+    id: JobId,
+    json: bool,
+    interrupt: &AtomicBool,
+    mut host: tracti_jobs::ForegroundHost,
+) -> Result<i32> {
     let mut cursor = Cursor::default();
     let mut warned = false;
     loop {
+        host.poll()?;
         if interrupt.swap(false, Ordering::AcqRel) {
             api.cancel(id)?;
         }

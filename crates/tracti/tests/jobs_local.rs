@@ -142,7 +142,7 @@ impl Fixture {
                 "--exact",
                 "scheduler_child",
                 "--nocapture",
-                "--test-threads=1",
+                "--test-threads=4",
             ])
             .env("TEST_CONTROLLER", &self.controller)
             .stdin(Stdio::piped())

@@ -107,6 +107,16 @@ impl Orchestrator {
         result
     }
 
+    fn resolve_request(&self, request: &SubmitJob) -> ApiResult<ResolvedJob> {
+        #[cfg(target_os = "linux")]
+        if self.local.is_some() {
+            crate::host::validate_local(&request.spec)?;
+            check_frame(request)
+                .map_err(|_| ApiError::invalid("submission exceeds frame limit"))?;
+        }
+        resolve(request)
+    }
+
     fn worker(&self, node: &str) -> Option<&Arc<dyn Worker>> {
         self.local.as_ref().or_else(|| self.workers.get(node))
     }
@@ -706,7 +716,7 @@ impl JobsApi for Orchestrator {
         if request.idempotency_key.trim().is_empty() {
             return Err(ApiError::invalid("idempotency_key required"));
         }
-        let resolved = resolve(request)?;
+        let resolved = self.resolve_request(request)?;
         let now = (self.clock)();
         self.changed(self.store.tx(|db| {
             db.submit(
@@ -719,7 +729,7 @@ impl JobsApi for Orchestrator {
     }
 
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan> {
-        let resolved = resolve(request)?;
+        let resolved = self.resolve_request(request)?;
         let mut fleet = self.inspect()?;
         let (nodes, records) = self.store.read(|db| {
             let nodes = db.nodes()?;

@@ -283,3 +283,47 @@ fn host_defaults_off_and_unknown_keys_and_remote_routes_are_rejected() {
     );
     q.submit(&request("a")).unwrap();
 }
+
+#[test]
+fn early_remove_cleanup_failure_retries_before_retention() {
+    let (_dir, w, f, q) = setup();
+    let q = q.with_retention(86400);
+    let id = q.submit(&request("a")).unwrap().id;
+    q.tick().unwrap();
+    w.finish(AttemptId { job: id, number: 1 }, 0);
+    q.tick().unwrap();
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().collection, Collection::Retained);
+    f.cleanup_failure.store(true, SeqCst);
+    assert!(q.remove(id).is_err());
+    assert_eq!(
+        q.get(id).unwrap().collection,
+        Collection::OutputCleanupFailed { errno: Some(13) }
+    );
+    q.tick().unwrap();
+    assert_eq!(q.get(id).unwrap().collection, Collection::Collected);
+    q.remove(id).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn foreground_follows_then_assumes_ownership_after_another_host_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.toml");
+    std::fs::write(&path, "[orchestrator]\ncontroller_id='test'\nenabled=true").unwrap();
+    let local = LocalJobs::load(dir.path().join("state"), &path).unwrap();
+    let first = local.start().unwrap();
+    let mut follower = local.foreground().unwrap();
+    drop(first);
+    follower.poll().unwrap();
+    assert!(
+        local
+            .start()
+            .err()
+            .unwrap()
+            .message
+            .contains("another scheduler")
+    );
+    drop(follower);
+    drop(local.start().unwrap());
+}

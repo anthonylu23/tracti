@@ -25,7 +25,7 @@ pub use process::ProcessWorker;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
-pub use host::{LocalJobs, SchedulerHost};
+pub use host::{ForegroundHost, LocalJobs, SchedulerHost, validate_local};
 #[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]

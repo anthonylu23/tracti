@@ -69,6 +69,35 @@ impl Default for HostSettings {
     }
 }
 
+/// Reject unsupported local jobs before uploading or persisting them.
+/// Linux limits individual exec strings to 32 pages including NUL. Leave
+/// room for the mount prefix and worker path in generated Docker arguments.
+pub fn validate_local(spec: &JobSpec) -> ApiResult<()> {
+    const ARG: usize = 128 * 1024;
+    if spec.resources.gpus != 0 {
+        return Err(ApiError::invalid("GPU launches arrive in phase 3"));
+    }
+    if spec.command.iter().any(|a| a.len() >= ARG)
+        || spec.image.len() >= ARG
+        || spec
+            .env
+            .values()
+            .iter()
+            .any(|(k, v)| k.len() + 1 + v.len() >= ARG)
+        || spec
+            .secrets
+            .iter()
+            .any(|n| n.as_str().len() + 1 + MAX_CHUNK_BYTES as usize >= ARG)
+        || spec.volumes.iter().any(|v| v.target.len() > 4095)
+        || spec.outputs.len() > 4095
+    {
+        return Err(ApiError::invalid(
+            "Docker argument exceeds Linux exec or path limit",
+        ));
+    }
+    Ok(())
+}
+
 pub struct LocalJobs {
     root: PathBuf,
     settings: HostSettings,
@@ -138,6 +167,22 @@ impl LocalJobs {
         Ok(q)
     }
 
+    /// Another foreground run may own the lock only briefly. Keep a
+    /// standby connection so the follower can take over without polling
+    /// SQLite with new writable connections.
+    pub fn foreground(&self) -> ApiResult<ForegroundHost> {
+        if !self.enabled() {
+            return Err(ApiError::invalid("set orchestrator.enabled in jobs.toml"));
+        }
+        let mut host = ForegroundHost {
+            standby: Some(self.open()?),
+            running: None,
+            interval: Duration::from_millis(self.settings.tick_ms.into()),
+        };
+        host.poll()?;
+        Ok(host)
+    }
+
     pub fn start(&self) -> ApiResult<SchedulerHost> {
         if !self.enabled() {
             return Err(ApiError::invalid("set orchestrator.enabled in jobs.toml"));
@@ -146,6 +191,30 @@ impl LocalJobs {
             self.open()?,
             Duration::from_millis(self.settings.tick_ms.into()),
         )
+    }
+}
+
+pub struct ForegroundHost {
+    standby: Option<Orchestrator>,
+    running: Option<SchedulerHost>,
+    interval: Duration,
+}
+
+impl ForegroundHost {
+    pub fn poll(&mut self) -> ApiResult<()> {
+        let Some(queue) = &self.standby else {
+            return Ok(());
+        };
+        match queue.acquire() {
+            Err(e) if e.kind == tracti_model::ApiErrorKind::Unavailable => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(guard) => drop(guard),
+        }
+        self.running = Some(SchedulerHost::start(
+            self.standby.take().unwrap(),
+            self.interval,
+        )?);
+        Ok(())
     }
 }
 

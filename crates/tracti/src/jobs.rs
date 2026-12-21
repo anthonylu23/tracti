@@ -345,14 +345,10 @@ fn client(local: &LocalJobs, api: &dyn JobsApi, action: &Action, json: bool) -> 
             let request = input.prepare(api, true, Some(&name))?;
             let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
-            let _host = match local.start() {
-                Ok(host) => Some(host),
-                Err(e) if e.kind == tracti_model::ApiErrorKind::Unavailable => None,
-                Err(e) => return Err(e.into()),
-            };
+            let host = local.foreground()?;
             let j = api.submit(&request)?;
             eprintln!("tracti jobs: following job {}", j.id.0);
-            return follow::run(api, j.id, json, &interrupted);
+            return follow::run(api, j.id, json, &interrupted, host);
         }
         Action::List => print(json, &api.list()?, |items| jobs(items))?,
         Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
