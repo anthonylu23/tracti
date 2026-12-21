@@ -485,9 +485,9 @@ tracti jobs remote add http://queue.example.ts.net:7878 < /private/queue.token
 
 This stores a mode 0600 file beside `jobs.toml`, keyed by scheme, host
 and port. Equivalent IPv6 spellings use one file. Omit the final dot
-from DNS names. Keep the directory private. A crash during a save can
-leave a private `.tracti-jobs-credential-<random>.tmp` file there. Later
-saves leave that file alone. If directory sync fails
+from DNS names. Keep the directory private. A crash or a filesystem that refuses
+cleanup during a save can leave a private `.tracti-jobs-credential-<random>.tmp` file there.
+Later saves leave that file alone. If directory sync fails
 after replacement, the command reports that the new credential is in
 place. A crash could still undo that change. The old shared `jobs.token` file
 is ignored. Never paste a token into an argument.

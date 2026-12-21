@@ -267,8 +267,10 @@ credentials return an error.
 
 Saves lock the trusted parent directory and stage one private
 `.tracti-jobs-credential-<random>.tmp` file there. The save removes its
-own temporary file on error. A crash can leave it behind. Never delete
-another file by pattern.
+own temporary file on error. A crash or a filesystem that refuses the
+unlink can leave it behind. Never delete another file by pattern. If a
+reader opens the old file just before replacement and sees zero links,
+retry up to twice with the same checks on the newly opened file.
 Set mode 0600 on the open file, write, sync, rename, then sync the
 directory. An I/O failure before publication returns `Unavailable`.
 A directory sync failure returns `Internal` and says the credential is
