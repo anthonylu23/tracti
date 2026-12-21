@@ -380,3 +380,535 @@ printf def >&2"#,
         assert!(guard.list().is_empty());
     }
 }
+
+impl Agent {
+    fn enrolled() -> Self {
+        let agent = Self::new(false);
+        assert_eq!(agent.call(AgentCommand::Enroll), AgentReply::Enrolled);
+        agent
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        fs::read_to_string(self.path("calls"))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    }
+
+    fn send(&self, req: &AgentRequest) -> AgentReply {
+        self.run(&serde_json::to_vec(req).unwrap())
+            .pop()
+            .unwrap()
+            .reply
+    }
+
+    fn launch(&self, job: u64, extra: &str) -> AgentReply {
+        self.call(AgentCommand::Launch(Box::new(launch(
+            job, "true", None, extra,
+        ))))
+    }
+}
+
+#[test]
+fn settings_and_framing_are_independent_of_usage() {
+    use AgentCommand::*;
+    let agent = Agent::new(false);
+    fs::remove_file(agent.path("jobs.toml")).unwrap();
+    assert!(!agent.status().capabilities.enabled);
+    assert_eq!(
+        agent.call(Enroll),
+        AgentReply::Refused(PendingReason::Disabled)
+    );
+    for invalid in [
+        "unknown=1",
+        "[worker]\nstart=true",
+        "[worker.pool]\nextra=1",
+        "[worker.volumes.a]\npath='/secret'\nrw=true",
+    ] {
+        agent.write("jobs.toml", invalid);
+        let out = agent.cmd().args(["worker", "--json"]).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    agent.write("jobs.toml", POLICY);
+    // With no jobs override, use the same directory as TRACTI_CONFIG.
+    agent.write("config.toml", "this is intentionally not TOML");
+    let out = agent
+        .cmd()
+        .env_remove("TRACTI_JOBS_CONFIG")
+        .env("TRACTI_CONFIG", agent.path("config.toml"))
+        .args(["worker", "--json"])
+        .output()
+        .unwrap();
+    let status: WorkerStatus = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(status.capabilities.enabled);
+    assert_eq!(status.capabilities.worker_id, agent.worker);
+    assert_eq!(status.cpu_count, Some(8));
+    assert_eq!(status.nvidia_runtime, Some(false));
+    let mut wrong = agent.request(Enroll);
+    wrong.worker_id = None;
+    assert_eq!(
+        agent.send(&wrong),
+        AgentReply::Refused(PendingReason::ProtocolMismatch)
+    );
+    wrong.worker_id = Some("replacement".into());
+    assert_eq!(
+        agent.send(&wrong),
+        AgentReply::Refused(PendingReason::ProtocolMismatch)
+    );
+    let mut frames = vec![b' '; MAX_FRAME_BYTES + 10];
+    frames.extend_from_slice(b"{}\n{bad}\n");
+    for command in [Hello, Enroll, Inspect] {
+        let request = agent.request(command);
+        frames.extend(serde_json::to_vec(&request).unwrap());
+        frames.push(b'\n');
+    }
+    let replies = agent.run(&frames);
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0].reply, AgentReply::Invalid);
+    assert_eq!(replies[1].reply, AgentReply::Invalid);
+    assert!(matches!(replies[2].reply, AgentReply::Hello(_)));
+    assert_eq!(replies[3].reply, AgentReply::Enrolled);
+    assert!(matches!(replies[4].reply, AgentReply::Inventory(_)));
+    let mut wrong = agent.request(Inspect);
+    wrong.controller_id = "different".into();
+    assert_eq!(
+        agent.send(&wrong),
+        AgentReply::Refused(PendingReason::ControllerMismatch)
+    );
+    assert_eq!(agent.status().controller_id.as_deref(), Some("owner"));
+}
+
+#[test]
+fn exact_create_argv_private_store_and_contained_outputs() {
+    use AgentCommand::*;
+    let a = Agent::enrolled();
+    let data = a.path("dataset");
+    fs::create_dir(&data).unwrap();
+    let alias = a.path("alias");
+    symlink(&data, &alias).unwrap();
+    a.write(
+        "jobs.toml",
+        &format!(
+            "{POLICY}[worker.volumes.samples]\npath='{}'\nread_only=false",
+            alias.display()
+        ),
+    );
+    assert_eq!(a.status().capabilities.volumes.get("samples"), Some(&false));
+    let extra = "volumes: [{name: samples, target: /data}, {name: samples, target: /cache, read_only: false}]\noutputs: /results\nsecrets: [HF_TOKEN]\nenv: {A: b}";
+    let store = a.path("state/secrets.toml");
+    a.write("state/secrets.toml", "HF_TOKEN = 'private-test-value'");
+    for (n, mode) in [(1, 0o640), (2, 0o400)] {
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            a.launch(n, extra),
+            AgentReply::Refused(PendingReason::Policy)
+        );
+    }
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
+    let hash = a.upload(&archive());
+    let l = launch(3, "--privileged", Some(hash.clone()), extra);
+    let digest = l.resolved.digest.clone();
+    let attempt = l.attempt;
+    assert!(matches!(
+        a.call(Launch(Box::new(l))),
+        AgentReply::Launched { .. }
+    ));
+    assert!(a.path("received").exists());
+    let meta = a.dir.path().metadata().unwrap();
+    let root = a.path("state");
+    let root = root.to_str().unwrap();
+    let calls = a.calls();
+    let created: Vec<_> = calls.iter().filter(|v| v[2] == "create").collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        *created[0],
+        [
+            "--host=unix:///var/run/docker.sock",
+            &format!("--config={root}/docker"),
+            "create",
+            "--pull=never",
+            "--runtime=runc",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--init",
+            "--pids-limit=256",
+            "--ipc=private",
+            "--cgroupns=private",
+            "--restart=no",
+            "--rm=false",
+            "--log-driver=json-file",
+            "--log-opt=max-size=50m",
+            "--log-opt=max-file=3",
+            "--name=tracti-3-a1",
+            &format!("--user={}:{}", meta.uid(), meta.gid()),
+            "--memory=67108864",
+            "--memory-swap=67108864",
+            "--shm-size=16777216",
+            "--cpus=1",
+            "--network=bridge",
+            &format!("--label=tracti.worker={}", a.worker),
+            "--label=tracti.controller=owner",
+            "--label=tracti.job=3",
+            "--label=tracti.attempt=1",
+            &format!("--label=tracti.digest={digest}"),
+            "--workdir=/work",
+            &format!(
+                "--mount=type=bind,src={},dst=/cache,bind-recursive=disabled",
+                data.display()
+            ),
+            &format!(
+                "--mount=type=bind,src={},dst=/data,bind-recursive=disabled,readonly",
+                data.display()
+            ),
+            &format!("--mount=type=bind,src={root}/outputs/3,dst=/results,bind-recursive=disabled"),
+            &format!(
+                "--mount=type=bind,src={root}/artifacts/{hash},dst=/work,bind-recursive=disabled,readonly"
+            ),
+            "-e",
+            "A=b",
+            "-e",
+            "HF_TOKEN",
+            "--",
+            "busybox",
+            "sh",
+            "-c",
+            "--privileged"
+        ]
+    );
+    for path in ["calls", "state/journal.json"] {
+        assert!(
+            !fs::read_to_string(a.path(path))
+                .unwrap()
+                .contains("private-test-value")
+        );
+    }
+    let cid = format!("{:056x}00000001", 3);
+    a.write(&format!("{cid}.log"), "abc-private-test-value");
+    assert!(matches!(
+        a.call(Logs {
+            attempt,
+            offset: 5,
+            limit: 3
+        }),
+        AgentReply::Refused(_)
+    ));
+    symlink(&store, a.path("state/outputs/3/leak")).unwrap();
+    symlink(a.path("state"), a.path("state/outputs/3/up")).unwrap();
+    for path in ["leak", "up/secrets.toml"] {
+        assert_eq!(
+            a.call(ReadOutput {
+                attempt,
+                path: OutputPath::try_from(path.to_string()).unwrap(),
+                offset: 0,
+                limit: 32
+            }),
+            AgentReply::NotFound
+        );
+    }
+    assert!(matches!(
+        a.call(OutputManifest { attempt }),
+        AgentReply::Refused(_)
+    ));
+}
+
+#[test]
+fn denied_mount_sources_and_csv_fields_never_reach_docker() {
+    let a = Agent::enrolled();
+    for dir in [".ssh", ".config", "safe"] {
+        fs::create_dir(a.path(dir)).unwrap();
+    }
+    for (i, dir) in [".ssh", ".config", "state", ""].into_iter().enumerate() {
+        let link = a.path(&format!("link{i}"));
+        symlink(a.path(dir), &link).unwrap();
+        a.write(
+            "jobs.toml",
+            &format!("{POLICY}[worker.volumes.v]\npath='{}'", link.display()),
+        );
+        assert_eq!(
+            a.launch(i as u64, "volumes: [{name: v, target: /data}]"),
+            AgentReply::Refused(PendingReason::Policy)
+        );
+    }
+    a.write(
+        "jobs.toml",
+        &format!(
+            "{POLICY}[worker.volumes.v]\npath='{}'",
+            a.path("safe").display()
+        ),
+    );
+    for (i, extra) in [
+        "volumes: [{name: v, target: /data, read_only: false}]",
+        "volumes: [{name: u, target: /data}]",
+        "outputs: '/out,src=/other'",
+        "volumes: [{name: v, target: '/data,rw'}]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            a.launch(i as u64 + 10, extra),
+            AgentReply::Refused(PendingReason::Policy)
+        );
+    }
+    assert!(!a.calls().iter().any(|v| v[2] == "create"));
+}
+
+#[test]
+fn separate_processes_share_reservations_and_fences() {
+    use AgentCommand::*;
+    let agent = Agent::enrolled();
+    let barrier = std::sync::Barrier::new(4);
+    let results = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (1..=4)
+            .map(|job| {
+                let agent = &agent;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    (job, agent.launch(job, ""))
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut winner = None;
+    for (job, reply) in &results {
+        match reply {
+            AgentReply::Launched { container, .. } => assert!(winner.replace(container).is_none()),
+            AgentReply::Refused(PendingReason::CpuPool) => {}
+            _ => panic!("unexpected {job} {reply:?}"),
+        }
+    }
+    let c = winner.unwrap();
+    assert!(matches!(
+        agent.call(Stop {
+            attempt: c.attempt,
+            digest: c.digest.clone(),
+            grace_period: 3
+        }),
+        AgentReply::Stopped { .. }
+    ));
+    for (job, _) in results.iter().filter(|(job, _)| *job != c.attempt.job.0) {
+        assert_eq!(
+            agent.launch(*job, ""),
+            AgentReply::Refused(PendingReason::InventoryConflict)
+        );
+    }
+    let late = launch(9, "true", None, "");
+    assert!(matches!(
+        agent.call(Fence {
+            attempt: late.attempt,
+            digest: late.resolved.digest.clone(),
+            grace_period: 0
+        }),
+        AgentReply::Fenced { exit: None, .. }
+    ));
+    assert_eq!(
+        agent.call(Launch(Box::new(late))),
+        AgentReply::Refused(PendingReason::InventoryConflict)
+    );
+    assert_eq!(agent.calls().iter().filter(|v| v[2] == "start").count(), 1);
+}
+
+#[test]
+fn foreign_containers_never_become_operands() {
+    use AgentCommand::*;
+    let agent = Agent::enrolled();
+    let id = "f".repeat(64);
+    for (i, labels) in [
+        serde_json::json!({}),
+        serde_json::json!({"tracti.worker":"other","tracti.controller":"owner"}),
+        serde_json::json!({"tracti.worker":agent.worker,"tracti.controller":"elsewhere"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        agent.write(
+            &format!("{i}.container"),
+            &serde_json::json!([id, "/tracti-1-a1", labels, {}, []]).to_string(),
+        );
+    }
+    let l = launch(1, "true", None, "");
+    let attempt = l.attempt;
+    let digest = l.resolved.digest;
+    assert!(matches!(agent.call(Inspect),AgentReply::Inventory(inv) if inv.containers.is_empty()));
+    assert_eq!(
+        agent.call(Collect {
+            attempt,
+            digest: digest.clone()
+        }),
+        AgentReply::NotFound
+    );
+    assert!(matches!(
+        agent.call(Stop {
+            attempt,
+            digest,
+            grace_period: 1
+        }),
+        AgentReply::Stopped { exit: None, .. }
+    ));
+    agent.write("fault", "bad-filter");
+    assert!(matches!(agent.call(Inspect), AgentReply::Refused(_)));
+    for args in agent.calls() {
+        assert!(matches!(args[2].as_str(), "ps" | "info"));
+        assert!(!args.contains(&id));
+    }
+}
+
+#[test]
+fn cli_errors_keep_ambiguous_attempts_fenced_and_recover_collection() {
+    use AgentCommand::*;
+    for fault in ["create-error", "start-error", "lost-create", "lost-start"] {
+        let a = Agent::enrolled();
+        a.write("fault", fault);
+        assert_eq!(
+            a.launch(1, ""),
+            AgentReply::Refused(PendingReason::Unreachable)
+        );
+        let AgentReply::Inventory(inv) = a.call(Inspect) else {
+            panic!()
+        };
+        if fault == "create-error" {
+            assert!(inv.containers.is_empty());
+            assert_eq!(
+                a.launch(1, ""),
+                AgentReply::Refused(PendingReason::InventoryConflict)
+            );
+            assert_eq!(a.launch(2, ""), AgentReply::Refused(PendingReason::CpuPool));
+        } else {
+            let c = &inv.containers[0];
+            assert_eq!(c.started_at.is_some(), fault == "lost-start");
+            assert!(matches!(a.launch(1, ""), AgentReply::Launched { .. }));
+            a.write("fault", "bad-inspect");
+            let stop = Stop {
+                attempt: c.attempt,
+                digest: c.digest.clone(),
+                grace_period: 1,
+            };
+            assert!(matches!(a.call(stop.clone()), AgentReply::Refused(_)));
+            assert!(!a.calls().iter().any(|v| v[2] == "stop" || v[2] == "rm"));
+            a.write("fault", "");
+            assert!(matches!(a.call(stop), AgentReply::Stopped { .. }));
+            if fault == "lost-start" {
+                let collect = Collect {
+                    attempt: c.attempt,
+                    digest: c.digest.clone(),
+                };
+                a.write("fault", "lost-remove");
+                assert!(matches!(a.call(collect.clone()), AgentReply::Refused(_)));
+                assert_eq!(a.call(collect.clone()), AgentReply::Collected);
+                assert_eq!(a.call(collect), AgentReply::NotFound);
+            }
+        }
+        assert_eq!(a.calls().iter().filter(|v| v[2] == "create").count(), 1);
+    }
+}
+
+#[test]
+fn rejected_archives_never_enter_the_cache() {
+    use AgentCommand::*;
+    let agent = Agent::enrolled();
+    let put = |bytes: Vec<u8>, offset| {
+        let sha256 = hash(&bytes);
+        let reply = agent.call(PutArtifact {
+            sha256: sha256.clone(),
+            offset,
+            bytes,
+            last: true,
+        });
+        assert_eq!(reply, AgentReply::Invalid);
+        assert_eq!(
+            agent.call(HasArtifact { sha256 }),
+            AgentReply::Artifact { present: false }
+        );
+    };
+    put(archive(), 10);
+    put(vec![0; 512], 0);
+    let mut trailing = archive();
+    trailing.extend(archive());
+    put(trailing, 0);
+    for (path, kind, size) in [
+        ("/absolute", b'0', 0),
+        ("../escape", b'0', 0),
+        ("sub/../escape", b'0', 0),
+        ("file", b'2', 0),
+        ("hard", b'1', 0),
+        ("device", b'3', 0),
+        ("fifo", b'6', 0),
+        ("sparse", b'S', 0),
+        ("pax", b'x', 0),
+        ("huge", b'0', MAX_ARTIFACT_BYTES + 1),
+    ] {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::new(kind));
+        h.set_mode(0o644);
+        h.set_size(size);
+        h.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        if matches!(kind, b'1' | b'2') {
+            h.set_link_name("../escape").unwrap();
+        }
+        h.set_cksum();
+        let mut bytes = h.as_bytes().to_vec();
+        bytes.resize(1536, 0);
+        put(bytes, 0);
+    }
+    assert!(!agent.path("state/artifacts/escape").exists());
+    let digest = agent.upload(&archive());
+    assert_eq!(
+        fs::read(agent.path(&format!("state/artifacts/{digest}/data"))).unwrap(),
+        b"hello"
+    );
+}
+
+#[test]
+fn burst_has_weight_without_quota_and_no_unrequested_mounts() {
+    let a = Agent::enrolled();
+    let mut l = launch(1, "true", None, "network: none");
+    l.resolved.spec.resources.burst = true;
+    l.resolved.spec.resources.shm = Some(8 << 20);
+    l.resolved.digest =
+        hash(&serde_json::to_vec(&(&l.resolved.spec, &l.resolved.artifact)).unwrap());
+    assert!(matches!(
+        a.call(AgentCommand::Launch(Box::new(l))),
+        AgentReply::Launched { .. }
+    ));
+    let args = a.calls().into_iter().find(|v| v[2] == "create").unwrap();
+    for arg in ["--cpu-shares=1024", "--network=none", "--shm-size=8388608"] {
+        assert!(args.iter().any(|s| s == arg));
+    }
+    assert!(!args.iter().any(|s| s.starts_with("--cpus=")));
+    assert_eq!(args.iter().filter(|s| s.starts_with("--mount=")).count(), 1);
+}
+
+#[test]
+fn synthetic_nvidia_findings_are_separate_from_placement() {
+    let agent = Agent::new(false);
+    let path = agent.path("nvidia-smi");
+    fs::remove_file(&path).unwrap();
+    agent.write(
+        "nvidia-smi",
+        r#"#!/bin/sh
+case "$1" in
+    --query-gpu=uuid,memory.total,memory.free) printf 'GPU-A, 4096, 3072\nGPU-B, 2048, [N/A]\n' ;;
+    --query-compute-apps=gpu_uuid) echo GPU-A ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = agent.status();
+    let d = &status.evidence.devices;
+    assert_eq!(d.len(), 2);
+    assert_eq!(d[0].uuid, "GPU-A");
+    assert_eq!(d[0].nvidia_runtime, Some(false));
+    assert_eq!(d[0].total_vram, Some(4096 << 20));
+    assert_eq!(d[0].free_vram, Some(3072 << 20));
+    assert_eq!(d[0].outside_cuda, Some(true));
+    assert_eq!(d[1].outside_cuda, Some(false));
+    assert_eq!(d[1].free_vram, None);
+    assert!(status.capabilities.gpu_devices.is_empty());
+}

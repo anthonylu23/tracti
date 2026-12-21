@@ -20,6 +20,9 @@ pub(super) fn upload(
     let dir = root.join("artifacts");
     fs::create_dir_all(&dir)?;
     let spool = dir.join(format!("{hash}.part"));
+    if offset != 0 && !spool.try_exists()? {
+        return Ok(AgentReply::Invalid);
+    }
     let mut file = File::options()
         .create(offset == 0)
         .truncate(offset == 0)
