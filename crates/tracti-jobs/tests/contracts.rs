@@ -204,6 +204,7 @@ fn gpu_evidence_and_exclusivity() {
     };
     assert!(admit(&spec, &caps, &live, &[]).is_err());
     live.devices.push(GpuEvidence {
+        name: Some("Synthetic GPU".into()),
         uuid: "GPU-A".into(),
         nvidia_runtime: Some(true),
         outside_cuda: None,
@@ -306,6 +307,7 @@ fn admission_requires_clean_unique_devices_and_read_only_data() {
     let mut caps = capabilities();
     caps.volumes.insert("data".into(), true);
     let device = GpuEvidence {
+        name: Some("Synthetic GPU".into()),
         uuid: "GPU-A".into(),
         nvidia_runtime: Some(true),
         outside_cuda: Some(false),

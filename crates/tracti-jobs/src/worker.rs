@@ -253,6 +253,7 @@ fn chunk(data: &[u8], offset: u64, limit: u32) -> Option<LogChunk> {
     let tail = data.get(usize::try_from(offset).ok()?..)?;
     let len = tail.len().min(limit as usize);
     Some(LogChunk {
+        total: Some(data.len() as u64),
         bytes: tail[..len].to_vec(),
         next_offset: offset + len as u64,
         eof: len == tail.len(),
@@ -329,6 +330,7 @@ impl Local {
                 }
                 let data = self.logs.get(&attempt).map_or(&[][..], Vec::as_slice);
                 AgentReply::Logs(chunk(data, offset, limit).unwrap_or_else(|| LogChunk {
+                    total: Some(data.len() as u64),
                     bytes: Vec::new(),
                     next_offset: offset,
                     eof: true,

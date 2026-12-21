@@ -347,6 +347,7 @@ pub(super) fn chunk(
         );
     }
     Ok(LogChunk {
+        total: None,
         bytes: data[start..end].to_vec(),
         next_offset: offset
             .checked_add((end - start) as u64)
@@ -362,10 +363,15 @@ pub(super) fn logs(
     secrets: &Secrets,
 ) -> Result<LogChunk> {
     let skip = offset.saturating_sub(context(secrets));
-    io::copy(&mut reader.by_ref().take(skip), &mut io::sink())?;
-    let result = chunk(&mut reader, offset, limit, secrets);
-    io::copy(&mut reader, &mut io::sink())?;
-    result
+    // Docker already drains the full stream. Count that read, including
+    // the secret-screening overlap, without retaining the skipped bytes.
+    let mut counted = reader.by_ref().take(u64::MAX);
+    io::copy(&mut counted.by_ref().take(skip), &mut io::sink())?;
+    let result = chunk(&mut counted, offset, limit, secrets);
+    io::copy(&mut counted, &mut io::sink())?;
+    let mut result = result?;
+    result.total = Some(u64::MAX - counted.limit());
+    Ok(result)
 }
 
 #[test]

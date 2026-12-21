@@ -81,7 +81,7 @@ fn query(arg: &str, deadline: Instant) -> Option<String> {
 
 pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
     let deadline = process::deadline(Duration::from_secs(5));
-    let Some(cards) = query("--query-gpu=uuid,memory.total,memory.free", deadline) else {
+    let Some(cards) = query("--query-gpu=uuid,memory.total,memory.free,name", deadline) else {
         return vec![];
     };
     let active = query("--query-compute-apps=gpu_uuid", deadline).and_then(|text| {
@@ -95,7 +95,7 @@ pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
     cards
         .lines()
         .filter_map(|line| {
-            let mut parts = line.split(',').map(str::trim);
+            let mut parts = line.splitn(4, ',').map(str::trim);
             let uuid = parts.next()?;
             if !uuid.starts_with("GPU-") || uuid.len() > MAX_IDENTIFIER_BYTES {
                 return None;
@@ -106,6 +106,10 @@ pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
                 outside_cuda: active.as_ref().map(|busy| busy.contains(uuid)),
                 total_vram: mib(parts.next()?),
                 free_vram: mib(parts.next()?),
+                name: parts
+                    .next()
+                    .filter(|s| !s.is_empty() && *s != "[N/A]" && s.len() <= MAX_IDENTIFIER_BYTES)
+                    .map(str::to_owned),
             })
         })
         .collect()

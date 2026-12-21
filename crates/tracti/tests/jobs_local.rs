@@ -358,6 +358,7 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
     assert_eq!(
         logs,
         LogChunk {
+            total: Some(6),
             bytes: b"hello\n".to_vec(),
             next_offset: 6,
             eof: true

@@ -422,6 +422,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(dir.path(), "controller").unwrap();
         let mut node = JobNode {
+            capacity: None,
+            reserved: None,
+            fence_pending: false,
             name: "box".into(),
             worker_id: "same".into(),
             ssh: "user@box".into(),

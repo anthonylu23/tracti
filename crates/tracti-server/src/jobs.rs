@@ -477,7 +477,7 @@ fn dispatch(
             Json(api.submit_screened(&submission()?, &|bytes| body.screen(bytes).is_ok())?)
                 .into_response()
         }
-        JOBS => Json(api.list()?).into_response(),
+        JOBS => Json(api.list_filtered(&query(qs)?)?).into_response(),
         PLAN => Json(api.plan(&submission()?)?).into_response(),
         PREFLIGHT => Json(api.preflight(&submission()?)?).into_response(),
         ARTIFACT => {

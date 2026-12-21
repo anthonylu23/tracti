@@ -444,6 +444,7 @@ printf abcdef >&2"#,
                     limit: 3
                 }),
                 AgentReply::Logs(LogChunk {
+                    total: Some(6),
                     bytes: b"cde".to_vec(),
                     next_offset: 5,
                     eof: false
@@ -1059,7 +1060,7 @@ fn synthetic_nvidia_findings_are_separate_from_placement() {
         "nvidia-smi",
         r#"#!/bin/sh
 case "$1" in
-    --query-gpu=uuid,memory.total,memory.free) printf 'GPU-A, 4096, 3072\nGPU-B, 2048, [N/A]\n' ;;
+    --query-gpu=uuid,memory.total,memory.free,name) printf 'GPU-A, 4096, 3072, Synthetic A\nGPU-B, 2048, [N/A]\n' ;;
     --query-compute-apps=gpu_uuid) printf ' \nGPU-A\n\n' ;;
     *) exit 1 ;;
 esac
@@ -1070,6 +1071,7 @@ esac
     let d = &status.evidence.devices;
     assert_eq!(d.len(), 2);
     assert_eq!(d[0].uuid, "GPU-A");
+    assert_eq!(d[0].name.as_deref(), Some("Synthetic A"));
     assert_eq!(d[0].nvidia_runtime, Some(false));
     assert_eq!(d[0].total_vram, Some(4096 << 20));
     assert_eq!(d[0].free_vram, Some(3072 << 20));

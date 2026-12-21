@@ -29,7 +29,16 @@ pub enum Action {
         local: bool,
     },
     /// List queued, active and finished jobs.
-    List,
+    List {
+        /// Include these states only (repeatable).
+        #[arg(long="state",value_parser=parse_state)]
+        states: Vec<JobState>,
+        /// Keep only this many recently finished jobs.
+        #[arg(long)]
+        finished_limit: Option<u32>,
+        #[arg(long)]
+        newest_first: bool,
+    },
     /// Show a job, its attempts and event history.
     Show { id: u64 },
     /// Read retained container logs.
@@ -134,6 +143,11 @@ pub enum NodeAction {
     },
     /// Remove the routing entry. Worker ownership is unchanged.
     Remove { name: String },
+}
+
+fn parse_state(text: &str) -> Result<JobState, String> {
+    serde_json::from_value(serde_json::Value::String(text.into()))
+        .map_err(|_| "invalid job state".into())
 }
 
 fn parse_attempt(text: &str) -> Result<AttemptId, String> {
@@ -462,7 +476,12 @@ fn reason(r: PendingReason) -> String {
         .replace('_', " ")
 }
 fn jobs(items: &[Job]) {
-    rows(items.iter().map(|job| (job, None)));
+    rows(items.iter().map(|job| {
+        (
+            job,
+            job.summary.as_ref().and_then(|s| s.last_attempt.as_ref()),
+        )
+    }));
 }
 fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
     let mut table = render::table(&["id", "name", "state", "project", "node", "exit", "pending"]);
@@ -482,7 +501,12 @@ fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
             a.and_then(|a| a.exit.as_ref())
                 .map(|e| e.code.to_string())
                 .unwrap_or_default(),
-            j.pending.map(reason).unwrap_or_default(),
+            match j.summary.as_deref() {
+                Some(s) if s.removal_requested => "removal".into(),
+                Some(s) if s.resolution_requested.is_some() => "resolution".into(),
+                Some(s) if s.cancel_requested => "cancellation".into(),
+                _ => j.pending.map(reason).unwrap_or_default(),
+            },
         ]);
     }
     println!("{table}");
@@ -586,6 +610,9 @@ fn nodes(items: &[JobNode]) {
     let mut table = render::table(&[
         "name",
         "worker",
+        "CPU held/pool",
+        "memory held/pool",
+        "GPU held/pool",
         "reachable",
         "enabled",
         "enrolled",
@@ -601,6 +628,39 @@ fn nodes(items: &[JobNode]) {
         table.add_row([
             n.name.escape_default().to_string(),
             n.worker_id.escape_default().to_string(),
+            format!(
+                "{}/{}",
+                n.reserved
+                    .as_ref()
+                    .map(|r| r.cpus.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                n.capacity
+                    .as_ref()
+                    .map(|c| c.cpus.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
+            format!(
+                "{}/{}",
+                n.reserved
+                    .as_ref()
+                    .map(|r| tracti_view::jobs::size(r.memory))
+                    .unwrap_or_else(|| "?".into()),
+                n.capacity
+                    .as_ref()
+                    .map(|c| tracti_view::jobs::size(c.memory))
+                    .unwrap_or_else(|| "?".into())
+            ),
+            format!(
+                "{}/{}",
+                n.reserved
+                    .as_ref()
+                    .map(|r| r.devices.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+                n.capacity
+                    .as_ref()
+                    .map(|c| c.gpus.len().to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
             yes(p.map(|p| p.reachable)).to_string(),
             yes(p.and_then(|p| p.enabled)).to_string(),
             yes(p.and_then(|p| p.enrolled)).to_string(),
@@ -612,7 +672,11 @@ fn nodes(items: &[JobNode]) {
             yes(p.and_then(|p| p.docker)).to_string(),
             yes(p.and_then(|p| p.nvidia_runtime_registered)).to_string(),
             yes(Some(n.draining)).to_string(),
-            n.blocked.map(reason).unwrap_or_default(),
+            if n.fence_pending {
+                "fence pending".into()
+            } else {
+                n.blocked.map(reason).unwrap_or_default()
+            },
             n.last_contact.map(time).unwrap_or_default(),
         ]);
     }
@@ -697,18 +761,18 @@ fn client(
             eprintln!("tracti jobs: following job {}", j.id.0);
             return follow::run(api, j.id, json, &interrupted, host);
         }
-        Action::List if !json => {
-            let mut details = vec![];
-            for j in api.list()? {
-                match api.get(j.id) {
-                    Ok(d) => details.push(d),
-                    Err(e) if e.kind == tracti_model::ApiErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            rows(details.iter().map(|d| (&d.job, d.attempts.last())));
+        Action::List {
+            states,
+            finished_limit,
+            newest_first,
+        } => {
+            let items = api.list_filtered(&JobListQuery {
+                states: states.clone(),
+                finished_limit: *finished_limit,
+                newest_first: *newest_first,
+            })?;
+            print(json, &items, |items| jobs(items))?;
         }
-        Action::List => print(true, &api.list()?, |_| {})?,
         Action::Show { id } => print(json, &api.get(JobId(*id))?, show)?,
         Action::Cancel { id } => {
             let result = api.cancel(JobId(*id))?;

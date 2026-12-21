@@ -287,7 +287,27 @@ impl JobsApi for JobsClient {
         self.request(Method::POST, routes::PLAN, &json(r)?)
     }
     fn list(&self) -> ApiResult<Vec<Job>> {
-        self.request(Method::GET, routes::JOBS, &[])
+        self.list_filtered(&JobListQuery::default())
+    }
+    fn list_filtered(&self, filter: &JobListQuery) -> ApiResult<Vec<Job>> {
+        let path = if *filter == JobListQuery::default() {
+            routes::JOBS.into()
+        } else {
+            query(routes::JOBS.into(), filter)?
+        };
+        let rows: Vec<Job> = self.request(Method::GET, &path, &[])?;
+        let mut seen = std::collections::BTreeSet::new();
+        let valid = rows.iter().all(|j| {
+            seen.insert(j.id)
+                && j.summary.as_ref().is_none_or(|s| {
+                    s.last_attempt.as_ref().is_none_or(|a| {
+                        a.id.job == j.id && a.id.number > 0 && a.digest == j.resolved.digest
+                    }) && s
+                        .resolution_requested
+                        .is_none_or(|id| s.last_attempt.as_ref().is_some_and(|a| a.id == id))
+                })
+        });
+        same(filter.filter(rows), valid)
     }
     fn get(&self, id: JobId) -> ApiResult<JobDetail> {
         let d: JobDetail = self.replayable(Method::GET, &job(routes::JOB, id), &[])?;

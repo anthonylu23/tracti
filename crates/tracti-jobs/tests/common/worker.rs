@@ -176,6 +176,7 @@ fn hello_hides_host_paths_even_when_disabled() {
 #[test]
 fn wire_bytes_are_base64_and_reject_invalid_encodings() {
     let chunk = LogChunk {
+            total:None,
         bytes: vec![0, 255, 128, 42],
         next_offset: 4,
         eof: true,
@@ -386,6 +387,7 @@ fn frame_limit_is_encoded_and_chunk_limit_is_decoded() {
     hello.controller_id.push('a');
     assert_eq!(w.call(hello), Err(TransportError::InvalidFrame));
     let part = LogChunk {
+            total:None,
         bytes: vec![255; MAX_CHUNK_BYTES as usize],
         next_offset: MAX_CHUNK_BYTES.into(),
         eof: true,

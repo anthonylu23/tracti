@@ -57,6 +57,9 @@ fn spec(name: &str, project: &str, cpus: u32, gib: u64, priority: Priority) -> J
 
 fn node(name: &str, ago_secs: i64, now: DateTime<Utc>) -> JobNode {
     JobNode {
+        capacity: None,
+        reserved: None,
+        fence_pending: false,
         generation: 1,
         probe: None,
         name: name.into(),
@@ -92,6 +95,7 @@ struct Make<'a> {
 fn make(m: Make) -> JobDetail {
     let spec = spec(m.name, m.project, m.cpus, m.gib, m.priority);
     let job = Job {
+        summary: None,
         id: JobId(m.id),
         resolved: ResolvedJob {
             spec: spec.clone(),
@@ -535,6 +539,7 @@ impl JobsApi for SampleJobs {
         let start = (query.offset as usize).min(log.len());
         let end = (start + query.limit as usize).min(log.len());
         Ok(LogChunk {
+            total: Some(log.len() as u64),
             bytes: log[start..end].to_vec(),
             next_offset: if st.corrupt_logs {
                 end as u64 + 7

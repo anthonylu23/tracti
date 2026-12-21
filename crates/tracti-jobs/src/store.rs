@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     "ALTER TABLE jobs ADD COLUMN remove_requested INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE jobs ADD COLUMN resolve_number INTEGER;",
     "ALTER TABLE events ADD COLUMN loss_evidence TEXT;",
+    "ALTER TABLE nodes ADD COLUMN capacity TEXT;",
 ];
 
 #[derive(Clone)]
@@ -319,8 +320,9 @@ impl Db<'_> {
         rows.next()?.map(|row| self.record(row)).transpose()
     }
 
-    fn record(&self, row: &Row<'_>) -> Result<Record> {
+    fn job(&self, row: &Row<'_>) -> Result<Job> {
         let mut job = Job {
+            summary: None,
             id: JobId(row.get::<_, i64>(0)?.try_into()?),
             resolved: field(row, 1)?,
             context: field(row, 2)?,
@@ -332,37 +334,99 @@ impl Db<'_> {
         if self.1 {
             job.context.submitter = OWNER.into();
         }
+        Ok(job)
+    }
+
+    // One queue snapshot and one statement, even with a long history.
+    // Select the ids first, before reading any potentially large specs.
+    pub fn list(&self, query: &JobListQuery) -> Result<Vec<Job>> {
+        let mut stmt=self.0.prepare_cached(r#"
+            WITH candidates AS (
+              SELECT j.id, j.submitted,
+                CASE WHEN j.state IN ('"cancelled"','"succeeded"','"failed"','"manually_lost"','"forced_lost"')
+                THEN coalesce((SELECT finished FROM attempts WHERE job=j.id ORDER BY number DESC LIMIT 1),
+                    (SELECT at FROM events WHERE job=j.id AND state=j.state ORDER BY seq LIMIT 1),j.submitted)
+                END AS ended
+              FROM jobs j WHERE removed=0 AND
+                (?1='[]' OR j.state IN (SELECT json_quote(value) FROM json_each(?1)))
+            ), selected AS (
+              SELECT * FROM candidates WHERE ended IS NULL
+              UNION ALL SELECT * FROM (
+                SELECT * FROM candidates WHERE ended IS NOT NULL ORDER BY ended DESC,id DESC LIMIT ?2
+              )
+            )
+            SELECT j.id,j.resolved,j.context,j.submitted,j.state,j.pending,j.bypasses,
+              j.remove_requested,j.resolve_number,s.ended,
+              a.node,a.reservation,a.state,a.dispatched,a.started,a.code,a.oom,a.finished,a.number,
+              a.refusal,a.fence_pending,a.worker_id,a.oom_evidence
+            FROM selected s JOIN jobs j ON s.id=j.id
+              LEFT JOIN attempts a ON a.job=j.id AND a.number=(SELECT max(number) FROM attempts WHERE job=j.id)
+            ORDER BY CASE WHEN ?3 THEN s.submitted END DESC, CASE WHEN ?3 THEN j.id END DESC,j.id"#)?;
+        let mut rows = stmt.query(params![
+            json(&query.states)?,
+            query.finished_limit.map(i64::from).unwrap_or(-1),
+            query.newest_first
+        ])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut job = self.job(row)?;
+            let last_attempt = if row.get::<_, Option<u32>>(18)?.is_some() {
+                Some(Self::attempt(&job, row, 10)?)
+            } else {
+                None
+            };
+            job.summary = Some(Box::new(JobSummary {
+                last_attempt,
+                finished_at: row.get::<_, Option<i64>>(9)?.map(time).transpose()?,
+                cancel_requested: job.state == JobState::CancelRequested,
+                removal_requested: row.get(7)?,
+                resolution_requested: row.get::<_, Option<u32>>(8)?.map(|number| AttemptId {
+                    job: job.id,
+                    number,
+                }),
+            }));
+            out.push(job);
+        }
+        Ok(out)
+    }
+
+    fn record(&self, row: &Row<'_>) -> Result<Record> {
+        let job = self.job(row)?;
         let mut stmt = self.0.prepare("SELECT node,reservation,state,dispatched,started,code,oom,finished,number,refusal,fence_pending,worker_id,oom_evidence FROM attempts WHERE job=? ORDER BY number")?;
         let mut rows = stmt.query([i64::try_from(job.id.0)?])?;
         let mut attempts = Vec::new();
         while let Some(r) = rows.next()? {
-            let exit = match r.get::<_, Option<i64>>(7)? {
-                None => None,
-                Some(ms) => Some(ExitStatus {
-                    code: r.get(5)?,
-                    oom: r.get(6)?,
-                    oom_evidence: field(r, 12)?,
-                    finished_at: time(ms)?,
-                }),
-            };
-            attempts.push(Attempt {
-                id: AttemptId {
-                    job: job.id,
-                    number: r.get(8)?,
-                },
-                digest: job.resolved.digest.clone(),
-                node: r.get(0)?,
-                reservation: field(r, 1)?,
-                state: field(r, 2)?,
-                refusal: field(r, 9)?,
-                fence_pending: r.get(10)?,
-                worker_id: r.get(11)?,
-                dispatched_at: time(r.get(3)?)?,
-                started_at: r.get::<_, Option<i64>>(4)?.map(time).transpose()?,
-                exit,
-            });
+            attempts.push(Self::attempt(&job, r, 0)?);
         }
         Ok(Record { job, attempts })
+    }
+
+    fn attempt(job: &Job, r: &Row<'_>, i: usize) -> Result<Attempt> {
+        let exit = match r.get::<_, Option<i64>>(i + 7)? {
+            None => None,
+            Some(ms) => Some(ExitStatus {
+                code: r.get(i + 5)?,
+                oom: r.get(i + 6)?,
+                oom_evidence: field(r, i + 12)?,
+                finished_at: time(ms)?,
+            }),
+        };
+        Ok(Attempt {
+            id: AttemptId {
+                job: job.id,
+                number: r.get(i + 8)?,
+            },
+            digest: job.resolved.digest.clone(),
+            node: r.get(i)?,
+            reservation: field(r, i + 1)?,
+            state: field(r, i + 2)?,
+            refusal: field(r, i + 9)?,
+            fence_pending: r.get(i + 10)?,
+            worker_id: r.get(i + 11)?,
+            dispatched_at: time(r.get(i + 3)?)?,
+            started_at: r.get::<_, Option<i64>>(i + 4)?.map(time).transpose()?,
+            exit,
+        })
     }
 
     pub fn detail(&self, id: JobId) -> Result<JobDetail> {
@@ -571,12 +635,18 @@ impl Db<'_> {
 
     pub fn nodes(&self) -> Result<Vec<JobNode>> {
         let mut stmt = self.0.prepare(
-            "SELECT name,draining,contact,blocked,ssh,command,worker_id,generation FROM nodes ORDER BY name",
+            "SELECT name,draining,contact,blocked,ssh,command,worker_id,generation,capacity FROM nodes ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
         let mut nodes = Vec::new();
         while let Some(r) = rows.next()? {
             nodes.push(JobNode {
+                capacity: r
+                    .get::<_, Option<String>>(8)?
+                    .map(|v| serde_json::from_str(&v))
+                    .transpose()?,
+                reserved: None,
+                fence_pending: false,
                 probe: None,
                 generation: r.get(7)?,
                 name: r.get(0)?,
@@ -605,9 +675,9 @@ impl Db<'_> {
 
     pub fn put_node(&self, node: &JobNode) -> Result<()> {
         self.0.execute(
-            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id,generation)
-             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-             draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked",
+            "INSERT INTO nodes(name,draining,contact,blocked,ssh,command,worker_id,generation,capacity)
+             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+             draining=excluded.draining,contact=excluded.contact,blocked=excluded.blocked,capacity=excluded.capacity",
             params![
                 node.name,
                 node.draining,
@@ -616,7 +686,8 @@ impl Db<'_> {
                 node.ssh,
                 node.command,
                 node.worker_id,
-                node.generation
+                node.generation,
+                node.capacity.as_ref().map(json).transpose()?
             ],
         )?;
         Ok(())

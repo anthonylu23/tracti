@@ -79,7 +79,9 @@ pub struct JobPlan {
     pub pending: Option<PendingReason>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -94,7 +96,9 @@ pub enum JobState {
     ForcedLost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptState {
     Dispatching,
@@ -141,6 +145,70 @@ pub struct Job {
     pub state: JobState,
     pub pending: Option<PendingReason>,
     pub bypasses: u32,
+    /// Populated on queue reads. Older servers leave it absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Box<JobSummary>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct JobSummary {
+    pub last_attempt: Option<Attempt>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub cancel_requested: bool,
+    pub removal_requested: bool,
+    pub resolution_requested: Option<AttemptId>,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobListQuery {
+    pub states: Vec<JobState>,
+    pub finished_limit: Option<u32>,
+    pub newest_first: bool,
+}
+
+impl JobListQuery {
+    /// Also applied by clients of servers that ignore the optional query.
+    pub fn filter(&self, mut jobs: Vec<Job>) -> Vec<Job> {
+        jobs.retain(|job| self.states.is_empty() || self.states.contains(&job.state));
+        if let Some(limit) = self.finished_limit {
+            let mut ends: Vec<_> = jobs
+                .iter()
+                .filter(|j| j.state.finished())
+                .map(|j| {
+                    (
+                        j.summary
+                            .as_ref()
+                            .and_then(|s| s.finished_at)
+                            .unwrap_or(j.submitted_at),
+                        j.id,
+                    )
+                })
+                .collect();
+            ends.sort_unstable();
+            let keep = ends
+                .into_iter()
+                .rev()
+                .take(limit as usize)
+                .map(|(_, id)| id)
+                .collect::<std::collections::BTreeSet<_>>();
+            jobs.retain(|j| !j.state.finished() || keep.contains(&j.id));
+        }
+        if self.newest_first {
+            jobs.sort_unstable_by_key(|j| std::cmp::Reverse((j.submitted_at, j.id)));
+        }
+        jobs
+    }
+}
+
+impl JobState {
+    pub fn finished(self) -> bool {
+        use JobState::*;
+        matches!(
+            self,
+            Cancelled | Succeeded | Failed | ManuallyLost | ForcedLost
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -214,7 +282,26 @@ pub struct JobNodeInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeCapacity {
+    pub cpus: u32,
+    pub memory: u64,
+    pub gpus: Vec<NodeGpu>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeGpu {
+    pub uuid: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<NodeCapacity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<Reservation>,
+    #[serde(default)]
+    pub fence_pending: bool,
     /// Changes on every new enrollment, even for an identical destination.
     #[serde(default)]
     pub generation: i64,
@@ -241,6 +328,9 @@ pub struct LogQuery {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogChunk {
+    /// Byte length at the worker read, before any rotation or further writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
     #[serde(with = "payload")]
     #[schemars(with = "String", extend("contentEncoding" = "base64"))]
     pub bytes: Vec<u8>,
@@ -307,6 +397,9 @@ pub trait JobsApi {
     fn submit(&self, request: &SubmitJob) -> ApiResult<Job>;
     fn plan(&self, request: &SubmitJob) -> ApiResult<JobPlan>;
     fn list(&self) -> ApiResult<Vec<Job>>;
+    fn list_filtered(&self, filter: &JobListQuery) -> ApiResult<Vec<Job>> {
+        Ok(filter.filter(self.list()?))
+    }
     fn get(&self, id: JobId) -> ApiResult<JobDetail>;
     fn cancel(&self, id: JobId) -> ApiResult<Job>;
     /// Owner resolution after a matching worker fence acknowledgement.

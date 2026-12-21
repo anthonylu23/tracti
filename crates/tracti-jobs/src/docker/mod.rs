@@ -422,6 +422,7 @@ impl Session<'_> {
         let n = remaining.min(limit as usize);
         w.offset += n as u64;
         let chunk = LogChunk {
+            total: w.data.total,
             bytes: w.data.bytes[start..start + n].to_vec(),
             next_offset: w.offset,
             eof: n == remaining && w.data.eof,

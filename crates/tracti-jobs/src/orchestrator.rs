@@ -418,6 +418,24 @@ impl Orchestrator {
                 };
                 if let Ok(inv) = &sample.inventory {
                     node.last_contact = Some(now);
+                    let caps = &inv.capabilities;
+                    node.capacity = Some(NodeCapacity {
+                        cpus: caps.pool.cpus,
+                        memory: caps.pool.memory,
+                        gpus: caps
+                            .gpu_devices
+                            .iter()
+                            .map(|uuid| NodeGpu {
+                                uuid: uuid.clone(),
+                                name: inv
+                                    .evidence
+                                    .devices
+                                    .iter()
+                                    .find(|g| g.uuid == *uuid)
+                                    .and_then(|g| g.name.clone()),
+                            })
+                            .collect(),
+                    });
                     let stopped = db.stopped_since(sample.sequence)?;
                     sample.blocked = schedule::check_inventory(inv, &records, &stopped).err();
                 }
@@ -971,6 +989,25 @@ fn existing_node(
 // Keep the reservation-derived block out of the persisted inspection result.
 // It clears as soon as the last uncertain attempt is resolved.
 fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
+    node.fence_pending = records
+        .iter()
+        .flat_map(|r| &r.attempts)
+        .any(|a| a.worker_id == node.worker_id && a.fence_pending);
+    let mut held = Reservation {
+        cpus: 0,
+        memory: 0,
+        devices: Vec::new(),
+    };
+    for a in records
+        .iter()
+        .filter_map(Record::active)
+        .filter(|a| a.worker_id == node.worker_id)
+    {
+        held.cpus = held.cpus.saturating_add(a.reservation.cpus);
+        held.memory = held.memory.saturating_add(a.reservation.memory);
+        held.devices.extend_from_slice(&a.reservation.devices);
+    }
+    node.reserved = Some(held);
     if node.blocked.is_none() && schedule::blocked_by_attempt(&node.worker_id, records) {
         node.blocked = Some(PendingReason::InventoryConflict);
     }
@@ -1179,8 +1216,11 @@ impl JobsApi for Orchestrator {
     }
 
     fn list(&self) -> ApiResult<Vec<Job>> {
-        self.store
-            .read(|db| Ok(db.records()?.into_iter().map(|r| r.job).collect()))
+        self.list_filtered(&JobListQuery::default())
+    }
+
+    fn list_filtered(&self, filter: &JobListQuery) -> ApiResult<Vec<Job>> {
+        self.store.read(|db| db.list(filter))
     }
 
     fn get(&self, id: JobId) -> ApiResult<JobDetail> {
@@ -1371,6 +1411,9 @@ impl JobsApi for Orchestrator {
                 );
             }
             let node = JobNode {
+                capacity: None,
+                reserved: None,
+                fence_pending: false,
                 generation: db.next_enrollment()?,
                 probe: self.local.as_ref().map(|_| NodeProbe {
                     reachable: true,

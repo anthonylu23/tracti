@@ -720,6 +720,7 @@ fn gpu_evidence(free: u64) -> AdmissionEvidence {
         pressured: false,
         devices: ["GPU-A", "GPU-B"]
             .map(|uuid| GpuEvidence {
+                name: Some("Synthetic GPU".into()),
                 uuid: uuid.into(),
                 nvidia_runtime: Some(true),
                 outside_cuda: Some(false),

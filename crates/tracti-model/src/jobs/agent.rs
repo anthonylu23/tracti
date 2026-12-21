@@ -74,6 +74,8 @@ pub struct Capabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GpuEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub uuid: String,
     pub nvidia_runtime: Option<bool>,
     pub outside_cuda: Option<bool>,

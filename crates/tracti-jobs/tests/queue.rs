@@ -472,3 +472,116 @@ fn historical_principals_conflicting_keys_and_tombstones_share_owner_limits() {
         Some(PendingReason::SubmitterLimit)
     );
 }
+
+#[test]
+fn board_inventory_tail_and_filters_are_queue_reads() {
+    let dir = tempdir().unwrap();
+    let w = gpu_worker();
+    let q = open(&dir, w.clone(), settings()).serving();
+    q.add_node(&node("node")).unwrap();
+    assert!(q.nodes().unwrap()[0].capacity.is_none());
+    let first = q.submit(&gpu_request("one", 1)).unwrap().id;
+    let second = q.submit(&request("two")).unwrap().id;
+    q.tick().unwrap();
+    w.set_logs(attempt(first), b"0123456789".to_vec());
+    let part = q
+        .logs(
+            first,
+            &LogQuery {
+                attempt: 1,
+                offset: 2,
+                limit: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(part.total, Some(10));
+    assert_eq!(part.bytes, b"23");
+    let tail = q
+        .logs(
+            first,
+            &LogQuery {
+                attempt: 1,
+                offset: part.total.unwrap() - 3,
+                limit: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(tail.bytes, b"789");
+    w.set_online(false);
+    let node = &q.nodes().unwrap()[0];
+    let cap = node.capacity.as_ref().unwrap();
+    assert_eq!((cap.cpus, cap.memory, cap.gpus.len()), (4, 16 << 30, 2));
+    assert_eq!(cap.gpus[0].name.as_deref(), Some("Synthetic GPU"));
+    let held = node.reserved.as_ref().unwrap();
+    assert_eq!(
+        (held.cpus, held.memory, held.devices.len()),
+        (2, 8 << 30, 1)
+    );
+    assert!(!node.fence_pending);
+    q.cancel(second).unwrap();
+    let jobs = q
+        .list_filtered(&JobListQuery {
+            newest_first: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(jobs[0].id, second);
+    assert!(jobs[0].summary.as_ref().unwrap().cancel_requested);
+    assert_eq!(
+        jobs[1].summary.as_ref().unwrap().last_attempt,
+        q.get(first).unwrap().attempts.pop()
+    );
+    w.set_online(true);
+    w.finish(attempt(first), 17);
+    q.tick().unwrap();
+    let failed = q
+        .list_filtered(&JobListQuery {
+            states: vec![JobState::Failed],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(failed.len(), 1);
+    let end = failed[0].summary.as_ref().unwrap();
+    assert_eq!(
+        end.last_attempt
+            .as_ref()
+            .unwrap()
+            .exit
+            .as_ref()
+            .unwrap()
+            .code,
+        17
+    );
+    assert!(end.finished_at.is_some());
+    q.remove(first).unwrap();
+    assert!(
+        q.list().unwrap()[0]
+            .summary
+            .as_ref()
+            .unwrap()
+            .removal_requested
+    );
+    let latest = q
+        .list_filtered(&JobListQuery {
+            finished_limit: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].id, second);
+    assert!(
+        q.list_filtered(&JobListQuery {
+            finished_limit: Some(0),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    drop(q);
+    assert_eq!(
+        open(&dir, w, settings()).nodes().unwrap()[0]
+            .capacity
+            .as_ref(),
+        Some(cap)
+    );
+}

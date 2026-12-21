@@ -312,6 +312,9 @@ fn serving_cache_drops_revoked_generations() {
     let other = Store::open(directory.path(), "owner").unwrap();
     for generation in 1..=2 {
         let node = JobNode {
+            capacity: None,
+            reserved: None,
+            fence_pending: false,
             name: "box".into(),
             worker_id: "same".into(),
             ssh: "user@box".into(),

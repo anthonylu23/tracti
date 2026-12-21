@@ -220,6 +220,10 @@ class LoseReplies(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         fault = self.fault
+        if fault == 'wrong-row' and self.path.startswith('/v1/jobs?'):
+            rows=json.loads(data)
+            rows[0]['summary']['last_attempt']['id']['job'] += 1
+            data=json.dumps(rows).encode()
         if fault == 'interrupt' and self.path.endswith('/drain'):
             assert response.status == 200
             self.close_connection = True
@@ -291,6 +295,16 @@ def lifecycle():
             assert len(set(LoseReplies.keys)) == 1 and len(LoseReplies.keys) == 2
             assert len(api('list')) == 1
             assert api('wait', '1')['job']['state'] == 'succeeded'
+            before=LoseReplies.received
+            assert b'main' in call('list',*via).stdout
+            assert LoseReplies.received==before+1
+            assert not api('list','--finished-limit','0')
+            rows=api('list','--state','running','--state','succeeded','--newest-first')
+            assert rows[0]['summary']['last_attempt']['exit']['code']==0
+            assert api('nodes')[0]['capacity']['cpus']==1
+            LoseReplies.fault='wrong-row'
+            assert b'identity mismatch' in call('list','--newest-first',*via,status=1).stderr
+            LoseReplies.fault=None
             if not real:
                 cid = (state / 'starts').read_text().strip()
                 (state / (cid + '.log')).write_bytes(payload)
@@ -344,7 +358,8 @@ def lifecycle():
         assert all(c.encode() not in safe for c in formats)
         assert safe.startswith(b'ok\t\n') and safe.endswith('é'.encode())
         assert not any(x in safe for x in [b'\x1b', b'\x07', b'\x80', b'\r'])
-        assert base64.b64decode(api('logs', '1')['bytes']) == unsafe
+        log=api('logs', '1')
+        assert base64.b64decode(log['bytes']) == unsafe and log['total']==len(unsafe)
         (one / 'corrupt').touch()
         assert b'SHA-256' in call('fetch', '1', '--to', 'corrupt', status=1).stderr
         assert not (code / 'corrupt/result').exists()
