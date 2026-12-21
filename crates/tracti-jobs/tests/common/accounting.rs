@@ -917,6 +917,97 @@ fn inspect_receipt_precedes_fence_during_resolution() {
     timing_race(true, true, true);
 }
 
+fn blocked_timing_write(launch_first: bool) {
+    struct Replies {
+        worker: Arc<FakeWorker>,
+        launch: Barrier,
+        stop: Barrier,
+    }
+    impl Worker for Replies {
+        fn call(&self, request: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let reply = self.worker.call(request)?;
+            let gate = match reply.reply {
+                AgentReply::Launched { .. } => &self.launch,
+                AgentReply::Stopped { .. } => &self.stop,
+                _ => return Ok(reply),
+            };
+            gate.wait();
+            gate.wait();
+            Ok(reply)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let time = Time::default();
+    let replies = Arc::new(Replies {
+        worker: time.worker(),
+        launch: Barrier::new(2),
+        stop: Barrier::new(2),
+    });
+    let q = time.open(&dir, replies.worker.clone());
+    let a = q.submit(&request("cancel")).unwrap().id;
+    q.tick().unwrap();
+    let b = q.submit(&request("launch")).unwrap().id;
+    drop(q);
+
+    let (sampled, samples) = std::sync::mpsc::channel();
+    let ms = time.0.clone();
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [("node".into(), replies.clone() as Arc<dyn Worker>)].into(),
+        Arc::new(move || {
+            let n = ms.load(SeqCst);
+            if n >= 300 {
+                sampled.send(thread::current().id()).unwrap();
+            }
+            at(n)
+        }),
+    )
+    .unwrap();
+    let writer = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    time.set(200);
+    thread::scope(|s| {
+        let tick = s.spawn(|| q.tick().unwrap());
+        replies.launch.wait();
+        let cancel = s.spawn(|| q.cancel(a).unwrap());
+        replies.stop.wait();
+        let (first, second, second_id) = if launch_first {
+            (&replies.launch, &replies.stop, cancel.thread().id())
+        } else {
+            (&replies.stop, &replies.launch, tick.thread().id())
+        };
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        time.set(300);
+        first.wait();
+        samples.recv().unwrap();
+        time.set(400);
+        second.wait();
+        // The second receipt must be sampled while the writer is still
+        // held. Advance time before unblocking either commit.
+        while let Ok(id) = samples.recv_timeout(std::time::Duration::from_millis(500)) {
+            if id == second_id {
+                break;
+            }
+        }
+        time.set(500);
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    let exit = q.get(a).unwrap().attempts[0].exit.clone().unwrap();
+    let start = q.get(b).unwrap().attempts[0].started_at.unwrap();
+    assert_eq!(exit.finished_at, at(if launch_first { 400 } else { 300 }));
+    assert_eq!(start, at(if launch_first { 300 } else { 400 }));
+}
+
+#[test]
+fn direct_stop_receipt_precedes_blocked_launch_write() {
+    blocked_timing_write(true);
+}
+
+#[test]
+fn launch_receipt_precedes_blocked_stop_write() {
+    blocked_timing_write(false);
+}
+
 #[test]
 fn terminal_inventory_retains_contradictions_through_removal_intent() {
     struct Changed(Arc<FakeWorker>);

@@ -804,7 +804,7 @@ name, reservation, digest and confirmation status. A pending cancel,
 resolution, removal or terminal outcome still permits recording evidence
 for the retained attempt. This never releases a reservation or transfers
 control of the state transition. Concurrent exchanges on one handle
-serialize receipt and evidence storage after worker I/O.
+serialize evidence storage after sampling receipt.
 
 `worker_times` retains raw readings, worker sample and queue receipt by
 event sequence, including contradictions. Skip unchanged inventory
@@ -816,8 +816,11 @@ even if the state transition is still pending.
 
 Launch, Inspect, Wait, Stop and Fence replies carry an optional
 `AgentResponse.worker_now` sampled after the operation. Capture receipt
-before checking enrollment or waiting for other nodes. For each endpoint
-use the first accepted reply reporting it. Add that reply's
+as the transport returns, before any lock or database wait. Across queue
+handles, the first identity-checked reply to commit fixes the endpoint
+and both conversions of the same worker reading fall within the error
+bound below. For each endpoint use the first accepted reply reporting it.
+Add that reply's
 `receipt − worker_now` to the reading, or use the raw reading when an
 older v1 worker omits the sample. Clamp start between dispatch and
 receipt, and exit between start (dispatch if absent) and receipt.

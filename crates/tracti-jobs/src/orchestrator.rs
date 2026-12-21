@@ -239,11 +239,11 @@ impl Orchestrator {
         let request = self.prepare(Some(&node.worker_id), command)?;
         let id = request.request_id;
         let raw = worker.call(request);
-        let order = self.receipts.lock().unwrap();
         let receipt = Receipt {
             received: (self.clock)(),
             worker_now: raw.as_ref().ok().and_then(|r| r.worker_now),
         };
+        let order = self.receipts.lock().unwrap();
         let response = Self::response(id, raw);
         if !self.current(node) {
             return Err(PendingReason::Unreachable);
@@ -710,8 +710,8 @@ impl Orchestrator {
             // Only a proven local failure before the first byte can undo it.
             let request_id = request.request_id;
             let raw = worker.call(request);
-            let _order = self.receipts.lock().unwrap();
             let at = (self.clock)();
+            let _order = self.receipts.lock().unwrap();
             let receipt = raw.as_ref().ok().map(|r| Receipt {
                 received: at,
                 worker_now: r.worker_now,
