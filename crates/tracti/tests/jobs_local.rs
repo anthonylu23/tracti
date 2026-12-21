@@ -956,6 +956,11 @@ esac
     f.call(&["run", "--local", "-f", "job.yaml"], 23);
     let list = human(&["list"]);
     assert!(list.contains("local") && list.contains("23"), "{list}");
+    let stats = human(&["stats", "--since", "all"]);
+    assert!(
+        stats.contains("CORE-HOURS") && stats.contains("1 failed") && !stats.contains('{'),
+        "{stats}"
+    );
     let detail = human(&["show", "1"]);
     for text in [
         "Attempt 1.1",
@@ -1000,8 +1005,10 @@ fn remote_selection_ignores_invalid_local_host_and_blank_config_stays_local() {
     );
     for args in [&["list"][..], &["list", "--remote", url]] {
         let out = f.call(args, 1);
+        let message = String::from_utf8_lossy(&out.stderr);
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("no credential saved"),
+            message.contains("no credential saved")
+                && message.contains(&format!("tracti jobs remote add {url}")),
             "{out:?}"
         );
     }
@@ -1036,4 +1043,15 @@ fn credential_save_corrects_restrictive_umask() {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777,
         0o600
     );
+}
+
+#[test]
+fn token_creation_and_rotation_explain_refresh_on_stderr() {
+    let f = Fixture::new(false);
+    for args in [&["token"][..], &["token", "--rotate"]] {
+        let result = f.call(args, 0);
+        assert_eq!(result.stdout.len(), 65);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("moment"));
+        assert!(!result.stderr.windows(64).any(|s| s == &result.stdout[..64]));
+    }
 }

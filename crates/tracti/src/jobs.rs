@@ -168,11 +168,12 @@ fn parse_attempt(text: &str) -> Result<AttemptId, String> {
     })
 }
 
-fn paths() -> Result<(PathBuf, PathBuf)> {
-    let config =
-        jobs_config::config_path().context("cannot determine worker settings directory")?;
-    let root = jobs_config::state_path().context("cannot determine worker data directory")?;
-    Ok((root, config))
+fn config_path() -> Result<PathBuf> {
+    jobs_config::config_path().context("cannot determine worker settings directory")
+}
+
+fn state_path() -> Result<PathBuf> {
+    jobs_config::state_path().context("cannot determine worker data directory")
 }
 
 // Jobs are an optional companion. Even opening its database can block
@@ -196,7 +197,7 @@ fn companion(
     stop: Arc<std::sync::atomic::AtomicBool>,
     routes: tracti_server::JobRoutes,
 ) -> Result<()> {
-    let (root, config) = paths()?;
+    let (root, config) = (state_path()?, config_path()?);
     if !config.try_exists()? {
         anyhow::bail!("missing jobs.toml");
     }
@@ -275,18 +276,29 @@ pub fn run(
         serve(&worker, io::stdin().lock(), io::stdout().lock())?;
         return Ok(0);
     }
-    let line = |text: &str| print(json, &text, |s| println!("{s}")).map(|_| 0);
     if let Action::Worker {
         action: Some(WorkerAction::Authorize { public_key, state }),
     } = action
     {
-        return line(&credentials::authorize(
-            public_key,
-            config_arg,
-            state.as_deref(),
-        )?);
+        return line(
+            json,
+            &credentials::authorize(public_key, config_arg, state.as_deref())?,
+        );
     }
-    let (root, config) = paths()?;
+    configured(action, json, remote, config_path()?, state_path)
+}
+
+fn line(json: bool, text: &str) -> Result<i32> {
+    print(json, &text, |s| println!("{s}")).map(|_| 0)
+}
+
+fn configured(
+    action: &Action,
+    json: bool,
+    remote: Option<&str>,
+    config: PathBuf,
+    state: impl FnOnce() -> Result<PathBuf>,
+) -> Result<i32> {
     if let Action::Remote {
         action: RemoteAction::Add { url },
     } = action
@@ -296,10 +308,18 @@ pub fn run(
         return Ok(0);
     }
     if matches!(action, Action::Token { .. } | Action::Key) {
-        let dir = LocalJobs::load(root, &config)?.private_directory()?;
+        let dir = LocalJobs::load(state()?, &config)?.private_directory()?;
         return match action {
-            Action::Token { rotate } => line(credentials::token(&dir, *rotate)?.expose()),
-            _ => line(&credentials::key(&dir)?),
+            Action::Token { rotate } => {
+                let token = credentials::token(&dir, *rotate)?;
+                if !json {
+                    eprintln!(
+                        "tracti jobs: allow a moment for the server to recognize a new or rotated token"
+                    );
+                }
+                line(json, token.expose())
+            }
+            _ => line(json, &credentials::key(&dir)?),
         };
     }
     if !matches!(action, Action::Agent { .. } | Action::Worker { .. }) {
@@ -313,13 +333,13 @@ pub fn run(
                 return client(None, &api, action, json, Some(&api));
             }
         }
-        let local = LocalJobs::load(root, &config)?;
+        let local = LocalJobs::load(state()?, &config)?;
         if !json || matches!(action, Action::Run { .. }) {
             eprintln!("tracti jobs: local orchestrator");
         }
         return client(Some(&local), &local.open()?, action, json, None);
     }
-    let worker = DockerWorker::new(root, config);
+    let worker = DockerWorker::new(state()?, config);
     match action {
         Action::Agent { .. } => serve(&worker, io::stdin().lock(), io::stdout().lock())?,
         Action::Worker { .. } => {
@@ -456,7 +476,7 @@ fn yes(v: Option<bool>) -> &'static str {
 fn time(t: chrono::DateTime<chrono::Utc>) -> String {
     t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
-fn reason(r: PendingReason) -> String {
+fn words(r: impl serde::Serialize) -> String {
     // Use the same names as the API, with word boundaries for people.
     serde_json::to_value(r)
         .unwrap()
@@ -464,6 +484,41 @@ fn reason(r: PendingReason) -> String {
         .unwrap()
         .replace('_', " ")
 }
+fn outcomes<T: serde::Serialize>(counts: &std::collections::BTreeMap<T, u64>) -> String {
+    counts
+        .iter()
+        .map(|(state, n)| format!("{n} {}", words(state)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn show_stats(stats: &JobStats) {
+    for (label, groups) in [("project", &stats.projects), ("node", &stats.nodes)] {
+        let mut table = render::table(&[
+            label,
+            "core-hours",
+            "GiB-hours",
+            "GPU-hours",
+            "queued (s)",
+            "jobs",
+            "attempts",
+        ]);
+        for (name, t) in groups {
+            table.add_row([
+                clean(name),
+                format!("{:.4}", t.core_hours),
+                format!("{:.4}", t.memory_gib_hours),
+                format!("{:.4}", t.gpu_hours),
+                format!("{:.3}", t.queue_wait_ms as f64 / 1000.),
+                outcomes(&t.jobs),
+                outcomes(&t.attempts),
+            ]);
+        }
+        render::right(&mut table, 1);
+        println!("{table}");
+    }
+}
+
 fn jobs(items: &[Job]) {
     rows(items.iter().map(|job| {
         (
@@ -489,7 +544,7 @@ fn rows<'a>(items: impl Iterator<Item = (&'a Job, Option<&'a Attempt>)>) {
                 Some(s) if s.removal_requested => "removal".into(),
                 Some(s) if s.resolution_requested.is_some() => "resolution".into(),
                 Some(s) if s.cancel_requested => "cancellation".into(),
-                _ => j.pending.map(reason).unwrap_or_default(),
+                _ => j.pending.map(words).unwrap_or_default(),
             },
         ]);
     }
@@ -570,7 +625,7 @@ fn show(detail: &JobDetail) {
             );
         }
         if let Some(r) = a.refusal {
-            println!("  Refused     {}", reason(r));
+            println!("  Refused     {}", words(r));
         }
         if a.fence_pending {
             println!("  Worker fence pending");
@@ -585,7 +640,7 @@ fn show(detail: &JobDetail) {
             "  {}  {:?}  {}",
             time(e.at),
             e.state,
-            e.reason.map(reason).unwrap_or_default()
+            e.reason.map(words).unwrap_or_default()
         );
     }
 }
@@ -659,7 +714,7 @@ fn nodes(items: &[JobNode]) {
             if n.fence_pending {
                 "fence pending".into()
             } else {
-                n.blocked.map(reason).unwrap_or_default()
+                n.blocked.map(words).unwrap_or_default()
             },
             n.last_contact.map(time).unwrap_or_default(),
         ]);
@@ -722,10 +777,10 @@ fn client(
                     println!("{}  eligible", clean(n));
                 }
                 for (n, r) in &p.excluded {
-                    println!("{}  excluded, {}", clean(n), reason(*r));
+                    println!("{}  excluded, {}", clean(n), words(*r));
                 }
                 if let Some(r) = p.pending {
-                    println!("Pending  {}", reason(r));
+                    println!("Pending  {}", words(r));
                 }
             })?;
         }
@@ -752,25 +807,7 @@ fn client(
                 since: crate::time::parse_since(since, chrono::Utc::now())?,
                 until: None,
             };
-            print(json, &api.stats(&query)?, |stats| {
-                for (label, groups) in [("Project", &stats.projects), ("Node", &stats.nodes)] {
-                    println!(
-                        "{label}    core-hours    GiB-hours    GPU-hours    queued (s)    jobs    attempts"
-                    );
-                    for (name, t) in groups {
-                        println!(
-                            "{}    {:.4}    {:.4}    {:.4}    {:.3}    {:?}    {:?}",
-                            clean(name),
-                            t.core_hours,
-                            t.memory_gib_hours,
-                            t.gpu_hours,
-                            t.queue_wait_ms as f64 / 1000.,
-                            t.jobs,
-                            t.attempts
-                        );
-                    }
-                }
-            })?;
+            print(json, &api.stats(&query)?, show_stats)?;
         }
         Action::List {
             states,
@@ -870,4 +907,27 @@ fn client(
         }
     }
     Ok(0)
+}
+
+#[test]
+fn remote_client_does_not_resolve_local_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let url = "http://127.0.0.1:1234";
+    std::fs::write(&config, format!("[client]\norchestrator='{url}'")).unwrap();
+    for selected in [None, Some(url)] {
+        let err = configured(
+            &Action::List {
+                states: vec![],
+                finished_limit: None,
+                newest_first: false,
+            },
+            true,
+            selected,
+            config.clone(),
+            || anyhow::bail!("no local state"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no credential saved"), "{err}");
+    }
 }

@@ -489,8 +489,12 @@ leave a private `.tracti-jobs-credential-<random>.tmp` file there. Later
 saves leave that file alone. If directory sync fails
 after replacement, the command reports that the new credential is in
 place. A crash could still undo that change. The old shared `jobs.token` file
-is ignored. Never paste a token into an argument. Set the default
-orchestrator in the client's `jobs.toml`.
+is ignored. Never paste a token into an argument.
+
+Set `[client] orchestrator` on **client machines** in their `jobs.toml`.
+Leave it unset on the orchestrator itself for local queue administration.
+Setting it there sends even `tracti jobs nodes add` through the remote
+client.
 
 ```toml
 [client]
@@ -510,8 +514,12 @@ settings. An unregistered URL fails before a request.
 The client connects directly to loopback or to an address that local
 Tailscale reports for another device of the same owner. It checks the
 exact address it will dial. Human output names the orchestrator on
-stderr. Foreground `run --local`, worker, agent, token, remote registration
-and key commands always use local state.
+stderr.
+
+`run --local`, `worker` (including `worker authorize`), `agent`, `token`,
+`key` and `remote add` always run locally, even with a remote URL
+configured. Remote registration and remote queue commands need the
+config path and can run without a local worker data directory.
 
 The desktop shares this file, the exact endpoint exceptions and saved
 credentials. Its `--jobs URL` flag takes precedence over Settings › Jobs,
