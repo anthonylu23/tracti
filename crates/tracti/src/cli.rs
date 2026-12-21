@@ -1017,7 +1017,7 @@ fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String])
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
-    return tracti_server::serve_with_background(opts, crate::jobs::scheduler);
+    return tracti_server::serve_with_jobs(opts, crate::jobs::scheduler);
     #[cfg(not(target_os = "linux"))]
     tracti_server::serve(opts)
 }

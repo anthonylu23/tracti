@@ -172,7 +172,7 @@ impl LocalJobs {
         self.open_with_shutdown(Arc::default())
     }
 
-    fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
+    pub fn open_with_shutdown(&self, shutdown: Arc<AtomicBool>) -> ApiResult<Orchestrator> {
         let s = &self.settings;
         if s.controller_id.trim().is_empty() || s.controller_id.contains('\0') {
             return Err(ApiError::invalid(

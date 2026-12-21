@@ -39,6 +39,7 @@ const EVENT_BACKLOG: usize = 256;
 #[derive(Clone)]
 pub struct ServerState {
     engine: SharedEngine,
+    jobs: Option<crate::JobRoutes>,
     gate: Arc<Gate>,
     /// Host names (besides IP literals and `localhost`) requests may be
     /// addressed to; lowercase, without port. Guards against DNS rebinding.
@@ -51,6 +52,7 @@ impl ServerState {
     pub fn new(engine: SharedEngine, gate: Gate) -> ServerState {
         ServerState {
             engine,
+            jobs: None,
             gate: Arc::new(gate),
             hosts: Arc::new(Vec::new()),
             events: broadcast::channel(EVENT_BACKLOG).0,
@@ -62,6 +64,11 @@ impl ServerState {
     /// MagicDNS label and hostname). A name also admits `<name>.<domain>`.
     pub fn with_hosts(mut self, hosts: Vec<String>) -> ServerState {
         self.hosts = Arc::new(hosts.into_iter().map(|h| h.to_lowercase()).collect());
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: crate::JobRoutes) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 
@@ -109,7 +116,7 @@ impl ServerState {
 
 /// The API routes, with caller admission on every one of them.
 pub fn router(state: ServerState) -> Router {
-    Router::new()
+    let usage = Router::new()
         .route(routes::USAGE, get(usage))
         .route(routes::SESSIONS, get(sessions))
         .route(routes::SESSION, get(session))
@@ -137,7 +144,11 @@ pub fn router(state: ServerState) -> Router {
         .route(routes::EVENTS, get(events))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), admit))
-        .with_state(state)
+        .with_state(state.clone());
+    match state.jobs {
+        Some(jobs) => jobs.router(usage, state.hosts),
+        None => usage,
+    }
 }
 
 /// Serve the server's routes on an already-bound listener until
@@ -293,7 +304,7 @@ pub fn browser_guard(req: &Request, hosts: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn host_allowed(host: &str, hosts: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &str, hosts: &[String]) -> bool {
     // Strip the port: `[v6]:port`, `name:port`, `v4:port`.
     let name = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
@@ -317,7 +328,7 @@ fn is_magicdns_name(name: &str, label: &str) -> bool {
 
 /// A loopback connection relaying someone else's request (`tailscale serve`,
 /// a reverse proxy) must not inherit loopback trust.
-fn is_proxied(req: &Request) -> bool {
+pub(crate) fn is_proxied(req: &Request) -> bool {
     let h = req.headers();
     [
         "x-forwarded-for",

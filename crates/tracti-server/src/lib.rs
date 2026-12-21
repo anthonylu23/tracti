@@ -16,6 +16,8 @@
 
 mod auth;
 mod http;
+mod jobs;
+pub use jobs::JobRoutes;
 
 pub use auth::{Access, Gate, Identify, decide, is_loopback};
 pub use http::{Failure, Qs, SSE_KEEP_ALIVE, ServerState, router, serve_on, status_of};
@@ -74,6 +76,15 @@ pub fn serve_with_background<G>(
     opts: ServeOptions,
     start: impl FnOnce() -> anyhow::Result<G>,
 ) -> anyhow::Result<()> {
+    serve_with_jobs(opts, |_| start())
+}
+
+/// Give the optional companion a publication slot after bind. It can take
+/// its time opening jobs.db without delaying any usage endpoint.
+pub fn serve_with_jobs<G>(
+    opts: ServeOptions,
+    start: impl FnOnce(JobRoutes) -> anyhow::Result<G>,
+) -> anyhow::Result<()> {
     let me = tailnet::self_node();
     // Without explicit addresses the server is for the tailnet: if
     // Tailscale is not up, say so rather than quietly serving loopback only.
@@ -116,8 +127,10 @@ pub fn serve_with_background<G>(
     let db = engine.db_path().display().to_string();
     let mut hosts: Vec<String> = me.iter().map(|n| n.name.clone()).collect();
     hosts.push(engine_host.clone());
+    let jobs = JobRoutes::production(&listen, engine_host.clone());
     let state = ServerState::new(SharedEngine::new(engine), Gate::tailscale(allowed.clone()))
-        .with_hosts(hosts);
+        .with_hosts(hosts)
+        .with_jobs(jobs.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -131,7 +144,7 @@ pub fn serve_with_background<G>(
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(l);
         }
-        let background = start()?;
+        let background = start(jobs)?;
         let addrs: Vec<String> = listeners
             .iter()
             .zip(&listen)

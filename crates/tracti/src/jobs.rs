@@ -166,7 +166,10 @@ impl Drop for Companion {
             .recv_timeout(std::time::Duration::from_secs(2));
     }
 }
-fn companion(stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
+fn companion(
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    routes: tracti_server::JobRoutes,
+) -> Result<()> {
     let (root, config) = paths()?;
     if !config.try_exists()? {
         anyhow::bail!("missing jobs.toml");
@@ -175,6 +178,19 @@ fn companion(stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
     let local = LocalJobs::load(root, &config)?;
     if !local.enabled() {
         return Ok(());
+    }
+    let token = local.private_directory()?.join(credentials::TOKEN);
+    let api = Arc::new(local.open_with_shutdown(stop.clone())?);
+    if !routes.enable(
+        api,
+        move || {
+            tracti_client::JobToken::read(&token)
+                .ok()
+                .map(|t| *t.as_bytes())
+        },
+        local.allow_unspecified_listen(),
+    ) {
+        eprintln!("tracti jobs: routes disabled on unspecified listen address");
     }
     let mut host = local.foreground_with_shutdown(stop.clone())?;
     if !host.owns_queue() {
@@ -193,14 +209,14 @@ fn companion(stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
     Ok(())
 }
 
-pub fn scheduler() -> Result<Option<Companion>> {
+pub fn scheduler(routes: tracti_server::JobRoutes) -> Result<Option<Companion>> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
     let (done, finished) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("jobs-companion".into())
         .spawn(move || {
-            if let Err(err) = companion(stopped) {
+            if let Err(err) = companion(stopped, routes) {
                 eprintln!("tracti jobs: scheduler disabled ({err})");
             }
             let _ = done.send(());
