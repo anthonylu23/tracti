@@ -113,6 +113,7 @@ fn make(m: Make) -> JobDetail {
         bypasses: 0,
     };
     let mut events = vec![JobEvent {
+        loss_evidence: None,
         at: m.submitted,
         state: JobState::Queued,
         attempt: None,
@@ -137,6 +138,7 @@ fn make(m: Make) -> JobDetail {
         };
         let dispatched = m.started.unwrap_or(m.submitted) - Duration::seconds(2);
         events.push(JobEvent {
+            loss_evidence: None,
             at: dispatched,
             state: JobState::Dispatching,
             attempt: Some(id),
@@ -144,6 +146,7 @@ fn make(m: Make) -> JobDetail {
         });
         if let Some(t) = m.started {
             events.push(JobEvent {
+                loss_evidence: None,
                 at: t,
                 state: JobState::Running,
                 attempt: Some(id),
@@ -162,6 +165,7 @@ fn make(m: Make) -> JobDetail {
         });
         if let Some(e) = &exit {
             events.push(JobEvent {
+                loss_evidence: None,
                 at: e.finished_at,
                 state: m.state,
                 attempt: Some(id),
@@ -187,6 +191,7 @@ fn make(m: Make) -> JobDetail {
         });
     } else if let Some(r) = m.pending {
         events.push(JobEvent {
+            loss_evidence: None,
             at: m.submitted + Duration::seconds(2),
             state: JobState::Queued,
             attempt: None,
@@ -198,6 +203,8 @@ fn make(m: Make) -> JobDetail {
         attempts,
         events,
         collection: Collection::Retained,
+        removal_requested: false,
+        resolution_requested: None,
     }
 }
 
@@ -504,6 +511,7 @@ impl JobsApi for SampleJobs {
             d.job.state = next;
             d.job.pending = None;
             d.events.push(JobEvent {
+                loss_evidence: None,
                 at: Utc::now(),
                 state: next,
                 attempt: d.attempts.last().map(|a| a.id),
