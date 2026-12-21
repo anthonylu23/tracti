@@ -563,9 +563,25 @@ the certificate expires or the pair is lost or needs replacing, stop
 and valid, even if you also supply `--rotate`. Restart `serve` and register
 the new line on every client. Rotation is refused while a listener holds the
 identity. It changes the pin and keeps the bearer. If the bearer may
-also have leaked, replace it too. Clients with an old pin report a TLS
-authentication failure. Investigate any unexpected change with the owner
-before registering again.
+also have leaked, replace both with `tracti jobs token --rotate --rotate-tls`.
+Clients with an old pin report a TLS authentication failure. Investigate
+any unexpected change with the owner before registering again.
+
+When creating or replacing both credentials, Tracti writes and syncs the
+new bearer before it changes the TLS identity. It publishes them
+separately. If the command fails after the
+identity changes, keep `serve` stopped and fix the reported error.
+A directory sync failure means that changes visible now may be lost
+in a crash. Follow the recovery command in the error message.
+
+- If the old bearer is still in place after a combined rotation, run
+  `tracti jobs token --rotate` to replace it. The new pin stays in place.
+- If first setup created the identity but left no bearer, run
+  `tracti jobs token` to finish setup.
+- If the new bearer is already in place or you changed only TLS, run
+  `tracti jobs token` to sync the directory and print the current line.
+
+After recovery, restart `serve` and register the line on each trusted client.
 
 Job routes require the token, even over direct loopback. For a request
 that does not come over loopback, the calling tailnet device must also

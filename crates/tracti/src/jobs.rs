@@ -328,13 +328,21 @@ fn configured(
         let dir = LocalJobs::load(state()?, &config)?.private_directory()?;
         return match action {
             Action::Token { rotate, rotate_tls } => {
-                let token = credentials::token(&dir, *rotate, *rotate_tls)?;
-                if !json {
-                    eprintln!(
-                        "tracti jobs: allow a moment for the server to recognize a new or rotated token"
-                    );
-                }
-                line(json, &token)
+                credentials::token(&dir, *rotate, *rotate_tls, |line| {
+                    let mut out = io::stdout().lock();
+                    if json {
+                        serde_json::to_writer(&mut out, line)?;
+                        writeln!(out)?;
+                    } else {
+                        writeln!(out, "{line}")?;
+                        writeln!(
+                            io::stderr(),
+                            "tracti jobs: allow a moment for the server to recognize a new or rotated token"
+                        )?;
+                    }
+                    Ok(out.flush()?)
+                })?;
+                Ok(0)
             }
             _ => line(json, &credentials::key(&dir)?),
         };

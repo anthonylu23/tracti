@@ -315,8 +315,12 @@ replaces the bearer atomically and retains the pin. Both readers
 require a singly linked regular file owned by the effective user with mode
 0600 and open without following symlinks. Require exactly 0700 on the
 private state, orchestrator and TLS directories. Set 0600 on the open
-staged token file before writing. On failure before publication, unlink
-only that staging name. TLS and bearer publication are separate operations.
+staged token file before writing. Sync it before any TLS exchange. Sync
+the parent after publishing TLS, then rename the staged bearer and sync
+the parent again. On failure before bearer publication, unlink only that
+staging name. Report any completed change and how to recover, including
+uncertain durability on a directory sync error. A plain token retry syncs
+the parent even if both files already exist.
 
 The CLI checks job files and archives before upload. The server checks
 decoded metadata, path parameters, output queries and each decoded 64 KiB

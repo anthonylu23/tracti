@@ -12,41 +12,111 @@ use tracti_client::JobToken;
 
 pub(super) const TOKEN: &str = "jobs.token";
 
-pub(super) fn token(dir: &Path, rotate: bool, rotate_tls: bool) -> Result<String> {
+pub(super) fn token(
+    dir: &Path,
+    rotate: bool,
+    rotate_tls: bool,
+    emit: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
     let lock = File::open(dir)?;
     lock.lock()?;
     let path = dir.join(TOKEN);
     if rotate_tls {
         JobToken::read(&path).context("check the existing jobs bearer before rotating TLS")?;
     }
-    let pin = super::tls::provision(&lock, dir, rotate_tls)?;
-    if rotate || !path.try_exists()? {
-        let tmp = dir.join(format!(".token-{}", super::submit::nonce()?));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let publish = (|| -> Result<()> {
+    let existing = path.try_exists()?;
+    let mut staged = None;
+    let mut changed = false;
+    let mut published = false;
+    let result = (|| -> Result<()> {
+        if rotate || !existing {
+            let tmp = dir.join(format!(".token-{}", super::submit::nonce()?));
+            #[cfg(test)]
+            tests::inject("create")?;
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            staged = Some(tmp);
+            #[cfg(test)]
+            tests::inject("restrict")?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            #[cfg(test)]
+            tests::inject("write")?;
             writeln!(
                 file,
                 "{}{}",
                 super::submit::nonce()?,
                 super::submit::nonce()?
             )?;
+            #[cfg(test)]
+            tests::inject("file_sync")?;
             file.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if let Err(error) = publish {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
         }
-        lock.sync_all()?;
+
+        #[cfg(test)]
+        tests::inject("tls")?;
+        let pin;
+        (pin, changed) = super::tls::provision(&lock, dir, rotate_tls)?;
+        if changed {
+            // Make the new identity durable before publishing the bearer.
+            #[cfg(test)]
+            tests::inject("tls_sync").context(SYNC_ERROR)?;
+            lock.sync_all().context(SYNC_ERROR)?;
+        }
+        if let Some(tmp) = &staged {
+            #[cfg(test)]
+            tests::inject("rename")?;
+            fs::rename(tmp, &path)?;
+            published = true;
+        }
+        // A plain retry must also confirm durability after a previous
+        // directory sync failure, even if both files are already present.
+        if published || !changed {
+            #[cfg(test)]
+            tests::inject("parent_sync").context(SYNC_ERROR)?;
+            lock.sync_all().context(SYNC_ERROR)?;
+        }
+        #[cfg(test)]
+        tests::inject("read")?;
+        let bearer = JobToken::read(&path)?;
+        drop(lock);
+        emit(&format!("tj1.{}.{pin}", bearer.expose()))
+    })();
+    if let Some(tmp) = staged
+        && !published
+    {
+        let _ = fs::remove_file(tmp);
     }
-    Ok(format!("tj1.{}.{pin}", JobToken::read(&path)?.expose()))
+    if changed || published {
+        return result.with_context(|| {
+            let identity = if changed && !existing {
+                "The TLS identity has been created. "
+            } else if changed {
+                "The TLS identity has already changed. "
+            } else {
+                ""
+            };
+            let (state, retry) = if published {
+                ("The new bearer is in place", "tracti jobs token")
+            } else if !existing {
+                ("There is no bearer", "tracti jobs token")
+            } else if rotate {
+                (
+                    "The old bearer is still in place",
+                    "tracti jobs token --rotate",
+                )
+            } else {
+                ("The existing bearer is unchanged", "tracti jobs token")
+            };
+            format!("{identity}{state}. Fix the error and run `{retry}` before registering clients")
+        });
+    }
+    result
 }
+
+const SYNC_ERROR: &str = "directory sync failed and durability is uncertain";
 
 pub(super) fn key(dir: &Path) -> Result<String> {
     let lock = File::open(dir)?;
@@ -128,4 +198,109 @@ pub(super) fn save_remote(url: &str, config: &Path) -> Result<()> {
         url,
         std::io::stdin().lock(),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        static FAILURE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
+
+    pub(super) fn inject(step: &str) -> Result<()> {
+        ensure!(FAILURE.get() != step, "injected {step} failure");
+        Ok(())
+    }
+
+    fn publication_failure(step: &'static str, first: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        if !first {
+            token(dir, false, false, |_| Ok(())).unwrap();
+        }
+        let read = |name: &str| fs::read(dir.join(name)).ok();
+        let (key, cert, bearer) = (read("tls/key.der"), read("tls/cert.der"), read(TOKEN));
+        FAILURE.set(step);
+        let error = token(dir, !first, !first, |_| inject("output")).unwrap_err();
+        FAILURE.set("");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("injected {step} failure")),
+            "{message}"
+        );
+        assert!(
+            dir.read_dir().unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"."))
+        );
+        let changed = matches!(
+            step,
+            "tls_sync" | "rename" | "parent_sync" | "read" | "output"
+        );
+        let published = matches!(step, "parent_sync" | "read" | "output");
+        assert_eq!(read("tls/key.der") != key, changed, "{step}");
+        assert_eq!(read("tls/cert.der") != cert, changed, "{step}");
+        assert_eq!(read(TOKEN) != bearer, published, "{step}");
+        if !changed {
+            return;
+        }
+        assert!(
+            message.contains(if first {
+                "TLS identity has been created"
+            } else {
+                "TLS identity has already changed"
+            }),
+            "{message}"
+        );
+        let state = if published {
+            "new bearer is in place"
+        } else if first {
+            "no bearer"
+        } else {
+            "old bearer"
+        };
+        assert!(message.contains(state), "{message}");
+        if step.ends_with("_sync") {
+            assert!(message.contains("durability is uncertain"), "{message}");
+        }
+        let retry = !published && !first;
+        assert!(
+            message.contains(if retry {
+                "`tracti jobs token --rotate`"
+            } else {
+                "`tracti jobs token`"
+            }),
+            "{message}"
+        );
+        let pair = read("tls/cert.der");
+        token(dir, retry, false, |_| Ok(())).unwrap();
+        assert!(read("tls/cert.der") == pair);
+        assert!(read(TOKEN).is_some() && read(TOKEN) != bearer);
+    }
+
+    macro_rules! failures {
+        ($($step:ident),*) => {$(
+            #[test]
+            fn $step() {
+                for first in [false, true] {
+                    publication_failure(stringify!($step), first);
+                }
+            }
+        )*};
+    }
+    failures!(
+        create,
+        restrict,
+        write,
+        file_sync,
+        tls,
+        tls_sync,
+        rename,
+        parent_sync,
+        read,
+        output
+    );
 }
