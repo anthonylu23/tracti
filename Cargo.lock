@@ -2942,6 +2942,7 @@ dependencies = [
  "tracti-client",
  "tracti-collect",
  "tracti-engine",
+ "tracti-jobs",
  "tracti-model",
  "tracti-release",
  "tracti-server",

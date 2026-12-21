@@ -7,6 +7,8 @@ mod cli;
 mod fmt;
 mod hook;
 mod hooks_install;
+#[cfg(target_os = "linux")]
+mod jobs;
 mod render;
 mod render_alloc;
 mod render_compute;

@@ -70,6 +70,12 @@ impl Range {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Inspect or run the local compute worker.
+    #[cfg(target_os = "linux")]
+    Jobs {
+        #[command(subcommand)]
+        action: crate::jobs::Action,
+    },
     /// Read new data from local agent logs (incremental).
     Scan {
         /// Forget scan positions and re-read every log (safe; nothing is double counted).
@@ -513,6 +519,8 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 
 pub fn run(cli: Cli) -> Result<()> {
     match &cli.command {
+        #[cfg(target_os = "linux")]
+        Command::Jobs { action } => crate::jobs::run(action, cli.json),
         Command::Schema => print_json(&render::schemas()),
         Command::Scan { full } => {
             let mut engine = open(&cli)?;
