@@ -156,6 +156,15 @@ else:
         logs = root / (cid + '.log')
         if logs.exists():
             sys.stdout.buffer.write(logs.read_bytes())
+        if mode == 'exit-after-two-logs' and state['Status'] == 'running':
+            first = root / 'first-log'
+            if first.exists():
+                state.update(Status='exited', FinishedAt=now, ExitCode=0)
+                tmp = path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(data))
+                tmp.replace(path)
+            else:
+                first.touch()
         if mode == 'logs-error':
             sys.exit(1)
     elif op == 'rm':

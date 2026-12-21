@@ -551,6 +551,9 @@ def table():
     while 'capacity' not in api('nodes')[0]:
         assert time.monotonic() < end
         time.sleep(.05)
+    # Hold the next inspection before reading the last successful sample.
+    (one / 'hold').touch()
+    marker(one / 'held')
     cached = api('nodes')[0]
     assert cached.get('probe',{}).get('observed_at')
     for key in ('reachable','enabled','enrolled','docker','protocol'):
@@ -559,7 +562,15 @@ def table():
     assert b'ago' in line and b'inventory' in line
     (one/'refuse').touch()
     assert not api('nodes','probe')[0]['probe']['reachable']
-    assert api('nodes')[0]['probe']['observed_at']
+    assert api('nodes')[0]['probe'] == cached['probe']
+    (one / 'hold').unlink()
+    end = time.monotonic() + 8
+    while (failed := api('nodes')[0]).get('blocked') != 'unreachable':
+        assert time.monotonic() < end, 'scheduler did not record a failed inspection'
+        time.sleep(.05)
+    assert failed['probe'] == cached['probe'] and failed['capacity'] == cached['capacity']
+    line = call('nodes').stdout
+    assert re.search(rb'inventory [0-9]+s ago.*unreachable', line), line
 
 
 def faults():

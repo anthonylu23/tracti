@@ -85,6 +85,9 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e
             (host / 'held').touch()
             while (host / 'hold').exists():
                 time.sleep(.02)
+            if (host / 'refuse').exists():
+                # Also break an already-open scheduler connection.
+                break
         stall = host / ('stall-' + name)
         if stall.exists():
             (host / ('waiting-' + name + '-' + str(os.getpid()))).touch()

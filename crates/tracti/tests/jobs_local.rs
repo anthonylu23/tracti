@@ -519,10 +519,20 @@ fn cli_snapshot_without_git_warnings_and_secret_boundaries() {
     )
     .unwrap();
     f.write("code/secret.yaml", &format!("{IMAGE}secrets: [HF_TOKEN]\n"));
-    f.write("fault", "exit:0");
+    f.write("fault", "exit-after-two-logs");
     f.write(&format!("{:056x}{:08x}.log", 1, 1), SECRET);
     let run = f.call(&["run", "--local", "-f", "secret.yaml", "--json"], 0);
-    assert!(String::from_utf8_lossy(&run.stderr).contains("literal secret"));
+    let calls = fs::read_to_string(f.path("calls")).unwrap();
+    assert!(
+        calls.matches("\"logs\"").count() >= 2,
+        "expected repeated log polls"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr)
+            .matches("literal secret")
+            .count(),
+        1
+    );
     assert!(f.path("received").exists());
     let screened = |command| {
         let out = f.call(&[command, "1"], 1);
