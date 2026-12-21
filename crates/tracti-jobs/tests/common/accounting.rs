@@ -199,3 +199,45 @@ fn cancel_during_dispatch_recovers_both_times_after_lost_stop() {
     assert_eq!((totals.core_ms, totals.memory_byte_ms), (100, 100 << 32));
     assert_eq!(gate.w.starts(), 1);
 }
+
+fn skewed(skew: i64) {
+    let dir = tempdir().unwrap();
+    let local = Time::default();
+    let remote = Time::default();
+    let w = remote.worker();
+    let q = local.open(&dir, w.clone());
+    let id = q.submit(&request("skew")).unwrap().id;
+    local.set(100);
+    remote.set(skew + 100);
+    q.tick().unwrap();
+    local.set(170);
+    assert_eq!(stats(&q).nodes["node"].core_ms, 70);
+    assert_eq!(q.get(id).unwrap().attempts[0].started_at, Some(at(100)));
+    remote.set(skew + 220);
+    w.finish(AttemptId { job: id, number: 1 }, 0);
+    // Exit observed later, on a different exchange. Worker elapsed 120ms.
+    local.set(310);
+    remote.set(skew + 310);
+    q.tick().unwrap();
+    let a = &q.get(id).unwrap().attempts[0];
+    assert_eq!(a.exit.as_ref().unwrap().finished_at, at(220));
+    let slice = q
+        .stats(&JobStatsQuery {
+            since: Some(at(160)),
+            until: Some(at(250)),
+        })
+        .unwrap();
+    assert_eq!(slice.nodes["node"].core_ms, 60);
+    q.remove(id).unwrap();
+    drop(q);
+    assert_eq!(stats(&local.open(&dir, w)).nodes["node"].core_ms, 120);
+}
+
+#[test]
+fn worker_ahead() {
+    skewed(300_000);
+}
+#[test]
+fn worker_behind() {
+    skewed(-300_000);
+}

@@ -7,7 +7,7 @@ use crate::{
     job_transition, resolve,
     schedule::{self, Fleet, Sample, matches},
     state::terminal,
-    store::{Record, Store},
+    store::{Db, Observation, Receipt, Record, Store},
     worker::{TransportError, check_frame},
 };
 use std::{
@@ -207,16 +207,30 @@ impl Orchestrator {
     }
 
     fn call(&self, node: &JobNode, command: AgentCommand) -> Result<AgentReply, PendingReason> {
+        self.timed_call(node, command).map(|(reply, _)| reply)
+    }
+
+    fn timed_call(
+        &self,
+        node: &JobNode,
+        command: AgentCommand,
+    ) -> Result<(AgentReply, Receipt), PendingReason> {
         if self.stopping() {
             return Err(PendingReason::AwaitingTick);
         }
         let worker = self.route(node).ok_or(PendingReason::Unreachable)?;
         let request = self.prepare(Some(&node.worker_id), command)?;
-        let response = Self::response(request.request_id, worker.call(request));
+        let id = request.request_id;
+        let raw = worker.call(request);
+        let receipt = Receipt {
+            received: (self.clock)(),
+            worker_now: raw.as_ref().ok().and_then(|r| r.worker_now),
+        };
+        let response = Self::response(id, raw);
         if !self.current(node) {
             return Err(PendingReason::Unreachable);
         }
-        response
+        response.map(|reply| (reply, receipt))
     }
     fn current(&self, node: &JobNode) -> bool {
         self.store.read(|db| db.current(node)).unwrap_or(false)
@@ -276,13 +290,14 @@ impl Orchestrator {
         // Another node may have been slow. Only acknowledgements after
         // this node's own boundary can explain a stale running observation.
         let sequence = self.store.read(|db| db.event_sequence())?;
-        let inventory = self
-            .call(node, AgentCommand::Inspect)
-            .and_then(|reply| match reply {
-                AgentReply::Inventory(i) if i.capabilities.worker_id == node.worker_id => Ok(i),
-                _ => Err(PendingReason::ProtocolMismatch),
-            });
+        let result = self.timed_call(node, AgentCommand::Inspect);
+        let receipt = result.as_ref().ok().map(|(_, timing)| *timing);
+        let inventory = result.and_then(|(reply, _)| match reply {
+            AgentReply::Inventory(i) if i.capabilities.worker_id == node.worker_id => Ok(i),
+            _ => Err(PendingReason::ProtocolMismatch),
+        });
         Ok(Sample {
+            receipt,
             generation: node.generation,
             sequence,
             inventory,
@@ -460,9 +475,7 @@ impl Orchestrator {
                             .find(|c| matches(record.active().unwrap(), c))
                             .ok_or(PendingReason::InventoryConflict)
                     });
-                    if let Some(reason) = observe(record, observation)? {
-                        db.save(record, now, reason)?;
-                    }
+                    observe(&db, record, observation, sample.receipt, now)?;
                 }
                 node.blocked = match sample.usable() {
                     Err(reason) => Some(reason),
@@ -585,9 +598,10 @@ impl Orchestrator {
             if resolve {
                 let attempt = record.active().unwrap();
                 // A missing acknowledgement leaves the same intent durable.
-                if let Ok(exit) = self.fence(&route, attempt, record.job.resolved.spec.grace_period)
+                if let Ok(observation) =
+                    self.fence(&route, attempt, record.job.resolved.spec.grace_period)
                 {
-                    self.finish_resolution(attempt.id, &route, None, exit)?;
+                    self.finish_resolution(attempt.id, &route, None, Some(observation))?;
                 }
             } else {
                 self.stop(record, &route)?;
@@ -641,6 +655,11 @@ impl Orchestrator {
             // Only a proven local failure before the first byte can undo it.
             let request_id = request.request_id;
             let raw = worker.call(request);
+            let at = (self.clock)();
+            let receipt = raw.as_ref().ok().map(|r| Receipt {
+                received: at,
+                worker_now: r.worker_now,
+            });
             if matches!(
                 raw,
                 Err(TransportError::Unreachable | TransportError::NotSent)
@@ -659,7 +678,6 @@ impl Orchestrator {
                 continue;
             }
             let reply = Self::response(request_id, raw);
-            let at = (self.clock)();
             self.store.tx(|db| {
                 let Some(mut record) = db.batch_record(id)? else {
                     return Ok(());
@@ -711,10 +729,7 @@ impl Orchestrator {
                     record.job.pending = requeue.then_some(reason);
                     return db.save(&record, at, Some(reason));
                 }
-                if let Some(reason) = observe(&mut record, result)? {
-                    db.save(&record, at, reason)?;
-                }
-                Ok(())
+                observe(&db, &mut record, result, receipt, at)
             })?;
         }
         Ok(())
@@ -727,7 +742,7 @@ impl Orchestrator {
         if !self.current(route) {
             return Err(ApiError::unavailable("obsolete stop enrollment"));
         }
-        let response = self.call(
+        let response = self.timed_call(
             route,
             AgentCommand::Stop {
                 attempt: attempt.id,
@@ -755,11 +770,14 @@ impl Orchestrator {
                 .copied()
                 .unwrap_or(PendingReason::InventoryConflict);
             let a = current.attempts.last_mut().unwrap();
-            if let Ok(AgentReply::Stopped {
-                attempt: stopped,
-                started_at,
-                exit,
-            }) = response
+            if let Ok((
+                AgentReply::Stopped {
+                    attempt: stopped,
+                    started_at,
+                    exit,
+                },
+                receipt,
+            )) = response
                 && stopped == attempt.id
             {
                 // A previous lost stop reply may have left the observation
@@ -767,10 +785,16 @@ impl Orchestrator {
                 if a.state == AttemptState::Uncertain {
                     a.state = crate::attempt_transition(a.state, AttemptState::CancelRequested)?;
                 }
-                a.started_at = a.started_at.or(started_at);
-                a.exit = exit;
                 current.change(JobState::Cancelled, AttemptState::Cancelled)?;
-                db.save(&current, now, None)?;
+                db.save_observation(
+                    &mut current,
+                    now,
+                    Observation {
+                        receipt,
+                        started_at,
+                        exit,
+                    },
+                )?;
             } else if a.state != AttemptState::Uncertain {
                 a.state = crate::attempt_transition(a.state, AttemptState::Uncertain)?;
                 db.save(&current, now, Some(failure))?;
@@ -784,8 +808,8 @@ impl Orchestrator {
         route: &JobNode,
         attempt: &Attempt,
         grace_period: u32,
-    ) -> ApiResult<Option<ExitStatus>> {
-        let response = self.call(
+    ) -> ApiResult<Observation> {
+        let response = self.timed_call(
             route,
             AgentCommand::Fence {
                 attempt: attempt.id,
@@ -794,12 +818,19 @@ impl Orchestrator {
             },
         );
         match response {
-            Ok(AgentReply::Fenced {
-                attempt: id,
-                digest,
+            Ok((
+                AgentReply::Fenced {
+                    attempt: id,
+                    digest,
+                    started_at,
+                    exit,
+                },
+                receipt,
+            )) if id == attempt.id && digest == attempt.digest => Ok(Observation {
+                receipt,
+                started_at,
                 exit,
-                ..
-            }) if id == attempt.id && digest == attempt.digest => Ok(exit),
+            }),
             _ => Err(ApiError::unavailable(
                 "worker did not confirm the attempt fence",
             )),
@@ -840,7 +871,7 @@ impl Orchestrator {
         id: AttemptId,
         node: &JobNode,
         evidence: Option<LossEvidence>,
-        exit: Option<ExitStatus>,
+        observation: Option<Observation>,
     ) -> ApiResult<Job> {
         let now = (self.clock)();
         self.store.tx(|db| {
@@ -855,9 +886,12 @@ impl Orchestrator {
                 record.change(JobState::ManuallyLost, AttemptState::ManuallyLost)?;
             }
             let a = record.attempts.last_mut().unwrap();
-            a.exit = exit;
             a.fence_pending = evidence.is_some();
-            db.save(&record, now, None)?;
+            if let Some(observation) = observation {
+                db.save_observation(&mut record, now, observation)?;
+            } else {
+                db.save(&record, now, None)?;
+            }
             if let Some(e) = evidence {
                 db.record_evidence(id.job, &e)?;
             }
@@ -907,8 +941,8 @@ impl Orchestrator {
                 // before contacting the worker in case the reply is lost.
                 self.update_forced(&node, a.id, true, None)?;
             }
-            if let Ok(exit) = self.fence(&node, a, record.job.resolved.spec.grace_period) {
-                self.update_forced(&node, a.id, false, exit)?;
+            if let Ok(observation) = self.fence(&node, a, record.job.resolved.spec.grace_period) {
+                self.update_forced(&node, a.id, false, Some(observation))?;
                 refresh.insert((route.clone(), a.worker_id.clone()));
             }
         }
@@ -930,7 +964,7 @@ impl Orchestrator {
         node: &JobNode,
         id: AttemptId,
         pending: bool,
-        exit: Option<ExitStatus>,
+        observation: Option<Observation>,
     ) -> ApiResult<()> {
         let now = (self.clock)();
         self.store.tx(|db| {
@@ -944,10 +978,11 @@ impl Orchestrator {
                 .filter(|a| a.id == id && a.state == AttemptState::ForcedLost)
                 .ok_or_else(|| ApiError::internal("forced attempt changed"))?;
             a.fence_pending = pending;
-            if exit.is_some() {
-                a.exit = exit;
+            if let Some(observation) = observation {
+                db.save_observation(&mut record, now, observation)
+            } else {
+                db.save(&record, now, None)
             }
-            db.save(&record, now, None)
         })
     }
 
@@ -1037,11 +1072,14 @@ fn retryable_refusal(reason: PendingReason) -> bool {
     )
 }
 
-/// None means no new event. Otherwise return its optional failure reason.
+/// A repeated observation of the same state needs no new event.
 fn observe(
+    db: &Db<'_>,
     record: &mut Record,
     observation: Result<&Container, PendingReason>,
-) -> ApiResult<Option<Option<PendingReason>>> {
+    receipt: Option<Receipt>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
     let observation = observation.and_then(|c| {
         if c.unconfirmed_status.is_none() && c.started_at.is_some() {
             Ok(c)
@@ -1050,25 +1088,31 @@ fn observe(
         }
     });
     let (job, attempt) = match observation {
-        Ok(c) => {
-            let a = record.attempts.last_mut().unwrap();
-            a.started_at = c.started_at;
-            a.exit = c.exit.clone();
-            match &c.exit {
-                None => (JobState::Running, AttemptState::Running),
-                Some(exit) if exit.code == 0 && !exit.oom => {
-                    (JobState::Succeeded, AttemptState::Succeeded)
-                }
-                Some(_) => (JobState::Failed, AttemptState::Failed),
+        Ok(c) => match &c.exit {
+            None => (JobState::Running, AttemptState::Running),
+            Some(exit) if exit.code == 0 && !exit.oom => {
+                (JobState::Succeeded, AttemptState::Succeeded)
             }
-        }
+            Some(_) => (JobState::Failed, AttemptState::Failed),
+        },
         Err(_) => (JobState::Uncertain, AttemptState::Uncertain),
     };
     if record.job.state == job {
-        return Ok(None);
+        return Ok(());
     }
     record.change(job, attempt)?;
-    Ok(Some(observation.err()))
+    match observation {
+        Ok(c) => db.save_observation(
+            record,
+            now,
+            Observation {
+                receipt: receipt.ok_or_else(|| anyhow::anyhow!("missing receipt"))?,
+                started_at: c.started_at,
+                exit: c.exit.clone(),
+            },
+        ),
+        Err(reason) => db.save(record, now, Some(reason)),
+    }
 }
 
 impl Orchestrator {
@@ -1290,8 +1334,8 @@ impl JobsApi for Orchestrator {
         let snapshot = self.store.read(|db| db.get(attempt.job))?;
         let a = current_uncertain(&snapshot, attempt)?;
         let node = self.enrolled(&a.node, &a.worker_id)?;
-        let exit = self.fence(&node, a, snapshot.job.resolved.spec.grace_period)?;
-        self.changed(self.finish_resolution(attempt, &node, None, exit))
+        let observation = self.fence(&node, a, snapshot.job.resolved.spec.grace_period)?;
+        self.changed(self.finish_resolution(attempt, &node, None, Some(observation)))
     }
 
     fn loss_evidence(&self, id: AttemptId) -> ApiResult<LossEvidence> {

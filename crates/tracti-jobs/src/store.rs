@@ -57,6 +57,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE queue (
     "ALTER TABLE events ADD COLUMN loss_evidence TEXT;",
     "ALTER TABLE nodes ADD COLUMN capacity TEXT;",
     include_str!("store/accounting.sql"),
+    include_str!("store/worker_times.sql"),
 ];
 
 #[derive(Clone)]
@@ -134,6 +135,39 @@ impl Store {
         tx.commit().map_err(ApiError::internal)?;
         Ok(result)
     }
+}
+
+/// Pair the worker's end-of-exchange reading with the local receipt,
+/// before any other worker, enrollment check or write transaction can delay it.
+#[derive(Clone, Copy)]
+pub(crate) struct Receipt {
+    pub worker_now: Option<DateTime<Utc>>,
+    pub received: DateTime<Utc>,
+}
+
+impl Receipt {
+    fn local_ms(self, raw: DateTime<Utc>) -> i64 {
+        let received = self.received.timestamp_millis();
+        let offset = self
+            .worker_now
+            .map_or(0, |worker| received - worker.timestamp_millis());
+        (raw.timestamp_millis() + offset).min(received)
+    }
+}
+
+// A legacy worker can place its entire interval before dispatch. Move
+// its exit just far enough to fit the measured duration, never past the
+// response that confirmed it. The same bounds apply to backfilled events.
+fn bound_exit(dispatched: i64, received: i64, exit: i64, elapsed: i64) -> i64 {
+    exit.max(dispatched.saturating_add(elapsed))
+        .min(received)
+        .max(dispatched)
+}
+
+pub(crate) struct Observation {
+    pub receipt: Receipt,
+    pub started_at: Option<DateTime<Utc>>,
+    pub exit: Option<ExitStatus>,
 }
 
 impl Db<'_> {
@@ -563,6 +597,70 @@ impl Db<'_> {
         self.0.execute(
             "UPDATE jobs SET removed=1,resolved='',context='' WHERE id=?",
             [key],
+        )?;
+        Ok(())
+    }
+
+    /// The public attempt and accounting event use queue time. Preserve the
+    /// original readings alongside this exact event, even after job removal.
+    pub fn save_observation(
+        &self,
+        record: &mut Record,
+        now: DateTime<Utc>,
+        observation: Observation,
+    ) -> Result<()> {
+        let Observation {
+            receipt,
+            started_at,
+            exit,
+        } = observation;
+        let a = record
+            .attempts
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
+        let dispatched = a.dispatched_at.timestamp_millis();
+        let finished = exit.as_ref().map(|e| e.finished_at.timestamp_millis());
+        // Keep the first confirmed start. A slower exit exchange must
+        // not move it past the earlier observation.
+        if let Some(start) = started_at
+            && a.started_at.is_none()
+        {
+            a.started_at = Some(time(receipt.local_ms(start).max(dispatched))?);
+        }
+        if let Some(mut exit) = exit {
+            let start = match started_at {
+                Some(t) => Some(t.timestamp_millis()),
+                // Older Stop and Fence replies carry only an exit. Look
+                // up the first start on the worker's own clock.
+                None if a.started_at.is_some() => Some(self.0.query_one(
+                    "SELECT coalesce(w.worker_started,h.started) FROM job_accounting h
+                     LEFT JOIN worker_times w USING(seq)
+                     WHERE h.job=? AND h.number=? AND h.started IS NOT NULL
+                     ORDER BY h.seq LIMIT 1",
+                    params![i64::try_from(a.id.job.0)?, a.id.number],
+                    |r| r.get::<_, i64>(0),
+                )?),
+                None => None,
+            };
+            let elapsed = start.map_or(0, |t| (exit.finished_at.timestamp_millis() - t).max(0));
+            exit.finished_at = time(bound_exit(
+                dispatched,
+                receipt.received.timestamp_millis(),
+                receipt.local_ms(exit.finished_at),
+                elapsed,
+            ))?;
+            a.exit = Some(exit);
+        }
+        self.save(record, now, None)?;
+        self.0.execute(
+            "INSERT INTO worker_times(seq,worker_started,worker_finished,worker_now,received)
+             VALUES(last_insert_rowid(),?,?,?,?)",
+            params![
+                started_at.map(|t| t.timestamp_millis()),
+                finished,
+                receipt.worker_now.map(|t| t.timestamp_millis()),
+                receipt.received.timestamp_millis()
+            ],
         )?;
         Ok(())
     }

@@ -746,7 +746,7 @@ fn stats_migrate_retained_history_and_count_each_retry_once() {
     let conn = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
     conn.execute_batch(
         "DROP TRIGGER append_accounting; DROP VIEW accounting_event;
-        DROP TABLE job_accounting; PRAGMA user_version=8;",
+        DROP TABLE worker_times; DROP TABLE job_accounting; PRAGMA user_version=8;",
     )
     .unwrap();
     drop(conn);
