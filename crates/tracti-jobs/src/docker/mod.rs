@@ -153,7 +153,6 @@ impl DockerWorker {
                 }
                 let mut caps = status.capabilities;
                 caps.enrolled = Some(current.controller.is_some());
-                caps.nvidia_registered = status.nvidia_runtime_registered;
                 Ok(AgentReply::Hello(caps))
             }
             AgentCommand::Enroll if !session.policy.enabled => {
@@ -382,7 +381,7 @@ impl Session<'_> {
         Ok(WorkerStatus {
             capabilities: Capabilities {
                 enrolled: None,
-                nvidia_registered: None,
+                nvidia_registered: Some(registered),
                 worker_id: self.journal.worker_id.clone(),
                 enabled: self.policy.enabled,
                 docker: info.usable(),

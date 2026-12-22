@@ -63,6 +63,8 @@ allowed_images=['busybox']
             assert missing.returncode and b'missing synthetic Docker fixture' in missing.stderr
             fake = host / 'state/fixture-docker'
             source = (here / '../../../tracti-jobs/tests/common/docker.py').read_text()
+            if scenario == 'table':
+                source = source.replace("Runtimes={'runc': {}}", "Runtimes={'runc': {}, 'nvidia': {}}")
             fake.write_text(source.replace("op, args = args[2]", """if args[2] == 'create':
     (root / 'environment').write_text(json.dumps(dict(os.environ)))
 op, args = args[2]"""))
@@ -574,6 +576,8 @@ def table():
     assert cached.get('probe',{}).get('observed_at')
     for key in ('reachable','enabled','enrolled','docker','protocol'):
         assert cached['probe'][key]
+    assert api('nodes', 'probe')[0]['probe']['nvidia_runtime_registered'] is True
+    assert cached['probe'].get('nvidia_runtime_registered') is True, cached
     line = call('nodes').stdout
     assert b'ago' in line and b'inventory' in line
     (one/'refuse').touch()

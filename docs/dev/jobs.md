@@ -521,7 +521,9 @@ protocol, enabled and enrollment state, Docker and NVIDIA runtime
 registration. A new enrollment uses its handshake for diagnostics.
 Unknown facts remain absent or unknown. A foreign Hello supplies only
 the protocol number. Never use foreign inventory or launch evidence.
-Registration cannot qualify GPU execution.
+Docker status supplies `capabilities.nvidia_registered` to both Hello
+and Inspect. A missing value stays unknown. Registration cannot qualify
+GPU execution.
 
 For explicit SSH enrollment and probe exchanges, drain stderr alongside
 stdout. Retain up to 16 KiB in memory. Discard oversized diagnostics
