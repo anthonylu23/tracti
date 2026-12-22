@@ -246,7 +246,10 @@ another owner. Start `tracti serve` to continue dispatch and to reconcile
 any jobs that finished in the meantime.
 
 `list` shows each job's state, node, exit code and pending reason, all
-from one read of the queue. Repeat `--state` to include several states.
+from one read of the queue. A new job shows `awaiting tick` until the
+scheduler evaluates it. While the next inspection is in progress, `list`
+and `show` keep the last recorded reason. Repeat `--state` to include
+several states.
 A job is `uncertain` when the queue cannot confirm what happened to it on
 the worker, for example because the reply to its launch was lost or its
 container is missing. The queue then keeps its reservation and places no

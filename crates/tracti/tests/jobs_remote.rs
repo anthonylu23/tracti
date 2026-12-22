@@ -84,3 +84,8 @@ fn remote_table_distinguishes_last_inventory_from_a_live_probe() {
 fn enrollment_publishes_first_inventory_before_periodic_tick() {
     run("first");
 }
+
+#[test]
+fn incomplete_inspections_keep_last_pending_reason() {
+    run("pending");
+}

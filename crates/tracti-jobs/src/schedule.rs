@@ -84,11 +84,12 @@ impl Options<'_> {
             use PendingReason::*;
             match reason {
                 NoEligibleNode => 0,
-                Unreachable | Draining | Disabled | ControllerMismatch | ProtocolMismatch => 1,
-                AwaitingTick | Policy | ArtifactMissing => 2,
-                GpuEvidence | InventoryConflict => 3,
-                CpuPool | MemoryPool | FreeMemory | GpuBusy | Pressured => 4,
-                SubmitterLimit | BypassLimit => 5,
+                AwaitingTick => 1,
+                Unreachable | Draining | Disabled | ControllerMismatch | ProtocolMismatch => 2,
+                Policy | ArtifactMissing => 3,
+                GpuEvidence | InventoryConflict => 4,
+                CpuPool | MemoryPool | FreeMemory | GpuBusy | Pressured => 5,
+                SubmitterLimit | BypassLimit => 6,
             }
         }
         if rank(reason) > rank(self.reason) {
@@ -275,7 +276,12 @@ pub(crate) fn schedule<'a>(
                     .any(|&j| records[j].job.bypasses >= settings.bypass_limit)
             })
         }) else {
-            records[i].job.pending = candidates.pending().or(Some(PendingReason::BypassLimit));
+            // An inspection still in flight is not a new placement
+            // decision. Keep the last reason (initially AwaitingTick).
+            let reason = candidates.pending().unwrap_or(PendingReason::BypassLimit);
+            if reason != PendingReason::AwaitingTick {
+                records[i].job.pending = Some(reason);
+            }
             for name in candidates.can_drain {
                 waiting.entry(name).or_default().push(i);
             }

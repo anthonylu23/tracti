@@ -1114,8 +1114,11 @@ and cannot grant bypass protection.
 Caps apply per submitter across projects. A dispatch keeps its queue slot
 until its outcome commits because it may return to the queue. Dispatching,
 running, uncertain and cancelling attempts count toward the running cap.
-Every queued job has a pending reason, initially `awaiting_tick`. An eligible
-node added after inspection also yields `awaiting_tick`. When several nodes fail,
+Every queued job has a pending reason, initially `awaiting_tick`. A missing
+sample (including a node added after inspection) ranks below any concrete
+reason. If it is the only explanation, keep the previous reason without
+recording a new decision. Placement still requires fresh evidence.
+When several nodes fail,
 a capacity constraint on an eligible node takes precedence over policy,
 draining, unreachability or no eligible node. Ties keep the first reason
 in node name order.

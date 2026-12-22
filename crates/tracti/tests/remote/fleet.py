@@ -1138,6 +1138,27 @@ try:
         assert row['probe']['nvidia_runtime_registered'] is False
         assert b'ago' in call('nodes').stdout
         sys.exit(0)
+    if scenario == 'pending':
+        active = str(api('submit', '-f', 'sleep.yaml')['id'])
+        until(active, ['running'])
+        waiting_job = str(api('submit', '-f', 'sleep.yaml')['id'])
+        end = time.monotonic() + 8
+        while not any(e['reason'] == 'cpu_pool' for e in api('show', waiting_job)['events']):
+            assert time.monotonic() < end
+            time.sleep(.05)
+        (one / 'hold').touch()
+        marker(one / 'held')
+        time.sleep(.4)  # More ticks while the next inspection is outstanding.
+        detail = api('show', waiting_job)
+        assert detail['events'][-1]['reason'] == 'cpu_pool', detail['events']
+        assert detail['job']['pending'] == 'cpu_pool'
+        assert next(j for j in api('list') if str(j['id']) == waiting_job)['pending'] == 'cpu_pool'
+        assert b'cpu pool' in call('list').stdout
+        assert b'cpu pool' in call('show', waiting_job).stdout.split(b'Submitted')[0]
+        (one / 'hold').unlink()
+        api('cancel', active)
+        until(waiting_job, ['running'])
+        sys.exit(0)
     if scenario == 'table':
         table()
         sys.exit(0)
