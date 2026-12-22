@@ -267,8 +267,8 @@ impl Orchestrator {
                     // Enrollment already woke the scheduler, but this first
                     // inspection may outlast the fleet grace period. Notify
                     // after sending, without making every poll self-trigger.
-                    let first = n.probe.is_none()
-                        && sample.as_ref().is_ok_and(|s| s.inventory.is_ok());
+                    let first =
+                        n.probe.is_none() && sample.as_ref().is_ok_and(|s| s.inventory.is_ok());
                     if tx.send(sample).is_ok() && first {
                         crate::host::wake(&queue.directory);
                     }

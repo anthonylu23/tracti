@@ -119,7 +119,11 @@ pub(super) fn devices(runtime: Option<bool>) -> Vec<GpuEvidence> {
 // clears its environment. Select the healthy host fixture at compile time.
 #[cfg(any(test, feature = "test-deadlines"))]
 pub(super) fn sample(devices: Vec<GpuEvidence>) -> anyhow::Result<AdmissionEvidence> {
-    Ok(host("MemAvailable: 16777216 kB", "full avg10=0.00", devices))
+    Ok(host(
+        "MemAvailable: 16777216 kB",
+        "full avg10=0.00",
+        devices,
+    ))
 }
 
 #[cfg(not(any(test, feature = "test-deadlines")))]
