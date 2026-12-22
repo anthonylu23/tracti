@@ -46,8 +46,9 @@ before registering again. `allow_unverified` cannot bypass the pin.
 Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
 queue instead of ad hoc SSH and tmux. If it fails, report the error.
 A node's `probe.observed_at` marks the scheduler's last successful
-inventory. Use `tracti jobs nodes probe --json` for a fresh check and read
-`probe.diagnostic` on failure. When `probe.tailscale_ssh` is true, the
+inventory. `tracti jobs nodes probe --json` checks every enrolled node
+live and takes no node name. Read `probe.diagnostic` on failure.
+When `probe.tailscale_ssh` is true, the
 tailnet's SSH rules govern access. The dedicated key and the forced
 command in `authorized_keys` do not apply. The login shell finds `tracti`
 on `PATH` and the agent uses the default paths. A short name may resolve

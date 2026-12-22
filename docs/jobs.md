@@ -443,8 +443,9 @@ Prefix each command in this section with `tracti jobs`.
   `tracti serve` with scheduling enabled or a foreground `run --local`.
   Until it succeeds, you may see a last contact from enrollment,
   `unknown` for the checks and `?` for the pool. An individual
-  check stays unknown if the worker omitted it. Use `nodes probe` for a
-  live check, and read each result separately. A worker whose two remote
+  check stays unknown if the worker omitted it.
+- `nodes probe` takes no node name. It checks every enrolled node live.
+  Read each result separately. A worker whose two remote
   request slots are both in use reports `unreachable` for that probe.
 - `nodes remove NODE` requires all active reservations on the node to
   clear, so fetch or remove finished jobs first if you can. A node reached
@@ -675,7 +676,7 @@ host key independently and pin it under the exact destination name in
 the orchestrator account's `~/.ssh/known_hosts`. Use a real host name
 or address. Worker SSH uses TCP port 22. Jobs ignore SSH configuration
 aliases, forwarding and agent identities. Then, from the orchestrator,
-enroll and probe the worker.
+enroll the worker and check every enrolled node. The probe takes no node name.
 
 ```sh
 tracti jobs nodes add build --ssh user@worker.example.ts.net
