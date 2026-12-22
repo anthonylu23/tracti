@@ -11,6 +11,7 @@
 pub mod cache;
 pub mod compute;
 pub mod fmt;
+pub mod jobs;
 pub mod nav;
 pub mod peers;
 pub mod plan;

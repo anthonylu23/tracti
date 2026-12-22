@@ -15,6 +15,12 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
+subtle = "2.6.1"
+tower = {version = "0.5.3", features = ["util"]}
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["macros"] }
 chrono = "0.4.45"
@@ -29,7 +35,11 @@ tracti-collect = { version = "0.1.0", path = "../tracti-collect" }
 tracti-sync = { version = "0.1.0", path = "../tracti-sync" }
 tracti-engine = { version = "0.1.0", path = "../tracti-engine" }
 tracti-model = { version = "0.1.0", path = "../tracti-model" }
+tracti-tailnet = { version = "0.1.0", path = "../tracti-tailnet" }
 
 [dev-dependencies]
+sha2 = "0.10.9"
+rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1.54.1", features = ["test-util", "io-util"] }
+tracti-client = { version = "0.1.0", path = "../tracti-client" }
 tempfile = "3.27.0"
-tracti-client = { path = "../tracti-client" }

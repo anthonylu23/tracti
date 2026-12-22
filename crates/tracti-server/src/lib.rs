@@ -16,6 +16,8 @@
 
 mod auth;
 mod http;
+mod jobs;
+pub use jobs::{JobIdentity, JobPublisher};
 
 pub use auth::{Access, Gate, Identify, decide, is_loopback};
 pub use http::{Failure, Qs, SSE_KEEP_ALIVE, ServerState, router, serve_on, status_of};
@@ -28,6 +30,8 @@ use tracti_engine::{Engine, EngineOptions, SharedEngine, tailnet};
 use tracti_model::api::routes;
 use tracti_model::{DataSource, UpdateEvent, UpdateKind};
 use tracti_sync::PeerConfig;
+
+const DRAIN: Duration = Duration::from_secs(2);
 
 /// How to run the server.
 #[derive(Debug, Clone)]
@@ -65,6 +69,23 @@ impl Default for ServeOptions {
 
 /// Run the server until interrupted (blocks; owns its tokio runtime).
 pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
+    serve_with_background(opts, || Ok(()))
+}
+
+/// Start a companion only once every listener has bound. Drop its guard
+/// as shutdown starts, including while HTTP connections are draining.
+pub fn serve_with_background<G>(
+    opts: ServeOptions,
+    start: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<()> {
+    serve_with_jobs(opts, |_| start())
+}
+
+/// Start the optional companion independently after binding usage sockets.
+pub fn serve_with_jobs<G>(
+    opts: ServeOptions,
+    start: impl FnOnce(JobPublisher) -> anyhow::Result<G>,
+) -> anyhow::Result<()> {
     let me = tailnet::self_node();
     // Without explicit addresses the server is for the tailnet: if
     // Tailscale is not up, say so rather than quietly serving loopback only.
@@ -107,6 +128,9 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
     let db = engine.db_path().display().to_string();
     let mut hosts: Vec<String> = me.iter().map(|n| n.name.clone()).collect();
     hosts.push(engine_host.clone());
+    // Only the usage guard uses the startup tailnet label. Jobs learns
+    // both forms of its MagicDNS name from one running status.
+    let (publisher, jobs) = jobs::channel(engine_host.clone(), vec![engine_host]);
     let state = ServerState::new(SharedEngine::new(engine), Gate::tailscale(allowed.clone()))
         .with_hosts(hosts);
 
@@ -122,7 +146,13 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 .with_context(|| format!("cannot listen on {addr}"))?;
             listeners.push(l);
         }
-        let addrs: Vec<String> = listen.iter().map(|a| a.to_string()).collect();
+        let background = start(publisher)?;
+        let job_server = tokio::spawn(jobs.run(state.stopped()));
+        let addrs: Vec<String> = listeners
+            .iter()
+            .zip(&listen)
+            .map(|(listener, fallback)| listener.local_addr().unwrap_or(*fallback).to_string())
+            .collect();
         eprintln!(
             "tracti serve: {machine} serving {db} on {} (allowed: {}; pulling from {} peer(s))",
             addrs.join(", "),
@@ -159,15 +189,30 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
             signals.shutdown();
         });
 
-        let mut result = Ok(());
-        for s in servers {
-            if let Err(e) = s.await.context("server task failed")? {
-                // Stop the other listeners too.
-                state.shutdown();
-                result = Err(anyhow::Error::from(e).context("server failed"));
+        let serving = async {
+            let mut result = Ok(());
+            for s in servers {
+                if let Err(e) = s.await.context("server task failed")? {
+                    state.shutdown();
+                    result = Err(anyhow::Error::from(e).context("server failed"));
+                }
             }
-        }
+            result
+        };
+        tokio::pin!(serving);
+        let served = tokio::select! {
+            _ = state.stopped() => None,
+            result = &mut serving => Some(result),
+        };
         state.shutdown();
+        // Jobs stop concurrently with usage. A blocked usage scan or
+        // slow allocation update retains its original unbounded join.
+        drop(background);
+        let _ = job_server.await;
+        let result = match served {
+            Some(result) => result,
+            None => serving.await,
+        };
         let _ = scanner.await;
         let _ = sampler.await;
         if let Some(p) = pulls {

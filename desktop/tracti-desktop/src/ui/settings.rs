@@ -83,7 +83,8 @@ pub fn view(s: &State, c: Ctx) -> El {
         .child(group(p, "General", general))
         .child(group(p, "Sync", sync))
         .child(group(p, "Updates", update_rows(s, p)))
-        .child(group(p, "Machines", machine_rows(s, p)));
+        .child(group(p, "Machines", machine_rows(s, p)))
+        .child(group(p, "Jobs", jobs_rows(s, p)));
     groups.child(group(p, "Data", data_rows(s, p)))
 }
 
@@ -419,6 +420,114 @@ fn machine_rows(s: &State, p: Paint) -> Vec<El> {
                     text(fmt::one_line(e))
                         .font(theme::BODY)
                         .color(p.warn)
+                        .wrap()
+                        .min_w(0.0),
+                ),
+        );
+    }
+    rows
+}
+
+/// The Jobs view's orchestrator and its credential. The address is saved
+/// here (else `jobs.toml`'s is used, and the row says so). A credential is
+/// typed into a masked field and handed to the shared library's save; the
+/// row then says only whether one is saved, never what it is.
+fn jobs_rows(s: &State, p: Paint) -> Vec<El> {
+    use crate::jobs::{Credential, Source};
+    use tracti_view::jobs::clean;
+    let j = &s.jobs;
+    let field = row()
+        .key("jobs-orchestrator-field")
+        .w(230.0)
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(p.control_track)
+        .child(
+            text_input(&j.field, theme::BODY)
+                .key("jobs-orchestrator-input")
+                .label("Orchestrator")
+                .placeholder("https://host:7879", p.muted)
+                .single_line()
+                .color(p.text)
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.jobs.field)
+                .on_submit(|s: &mut State, _| s.save_jobs_orchestrator()),
+        );
+    let controls = row().gap(8.0).items_center().child(field).child(button(
+        p,
+        "jobs-orchestrator-save",
+        "Save",
+        |s| s.save_jobs_orchestrator(),
+    ));
+    let detail = match j.source() {
+        Source::Flag => format!(
+            "This run uses {} (--jobs).",
+            clean(j.url.as_deref().unwrap_or_default())
+        ),
+        Source::Setting => "Saved in this app.".to_string(),
+        Source::Shared => "From jobs.toml, as the CLI uses.".to_string(),
+        Source::None => "None: the tracti serve that runs the queue.".to_string(),
+    };
+    let mut rows = vec![two_line(p, "Orchestrator", &detail, p.muted, controls)];
+
+    // The credential for the orchestrator in use.
+    let Some(url) = j.url.as_deref().map(clean) else {
+        return rows;
+    };
+    let (state, color) = match &j.credential_state {
+        Credential::Saved => (format!("Saved for {url}."), p.muted),
+        Credential::Missing => (
+            format!(
+                "None saved for {url} · {} there prints its registration line",
+                tracti_view::jobs::REGISTRATION_COMMAND
+            ),
+            p.warn,
+        ),
+        Credential::Checking => (format!("Checking for {url}…"), p.muted),
+        Credential::Unknown => (format!("For {url}."), p.muted),
+        Credential::Problem(m) => (format!("{url}: {m}"), p.warn),
+    };
+    let field = row()
+        .key("jobs-credential-field")
+        .w(230.0)
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(p.control_track)
+        .child(
+            text_input(&j.credential.0, theme::BODY)
+                .key("jobs-credential-input")
+                .label("Credential")
+                .placeholder("Paste the registration line", p.muted)
+                .single_line()
+                .secure()
+                .color(p.text)
+                .grow(1.0)
+                .on_edit(|s: &mut State| &mut s.jobs.credential.0)
+                .on_submit(|s: &mut State, _| s.save_jobs_credential()),
+        );
+    let controls = row().gap(8.0).items_center().child(field).child(button(
+        p,
+        "jobs-credential-save",
+        "Save",
+        |s| s.save_jobs_credential(),
+    ));
+    rows.push(two_line(p, "Credential", &state, color, controls));
+    if let Some(e) = &j.credential_error {
+        rows.push(
+            row()
+                .key("jobs-credential-error")
+                .min_h(36.0)
+                .px(14.0)
+                .py(8.0)
+                .items_center()
+                .child(
+                    text(format!("Not saved: {e}"))
+                        .font(theme::BODY)
+                        .color(p.danger)
                         .wrap()
                         .min_w(0.0),
                 ),

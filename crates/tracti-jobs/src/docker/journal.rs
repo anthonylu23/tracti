@@ -1,0 +1,223 @@
+//! A single writer under lock. Replace the journal atomically and sync both
+//! file and parent before returning a fence or handing a create to Docker.
+use anyhow::{Result, ensure};
+use rustix::process::geteuid;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+use tracti_model::jobs::*;
+
+const FORMAT_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Journal {
+    version: u32,
+    pub worker_id: String,
+    pub controller: Option<String>,
+    pub attempts: BTreeMap<String, Record>,
+    // Full IDs survive state changes through cleanup. A lost create
+    // response can leave only the deterministic name to inspect.
+    #[serde(default)]
+    pub container_ids: BTreeMap<String, String>,
+    // Retire the container without erasing the protection of files it left behind.
+    retired: BTreeMap<String, Protection>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Protection {
+    pub secrets: Vec<SecretName>,
+    pub store: Option<super::files::StoreVersion>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum Record {
+    Fenced {
+        accepted: Option<String>,
+    },
+    Accepted {
+        digest: String,
+        reservation: Reservation,
+        #[serde(flatten)]
+        protection: Protection,
+        // None is a legacy record with unknown mounts. Empty means image only.
+        #[serde(default)]
+        snapshot: Option<String>,
+        stopped: bool,
+        stopping: bool,
+    },
+    Collecting {
+        digest: String,
+        reservation: Reservation,
+    },
+    CleanupFailed {
+        digest: String,
+        errno: Option<i32>,
+    },
+    Collected {
+        digest: String,
+    },
+}
+
+impl Record {
+    pub fn digest(&self) -> Option<&str> {
+        match self {
+            Self::Fenced { accepted } => accepted.as_deref(),
+            Self::Accepted { digest, .. }
+            | Self::Collecting { digest, .. }
+            | Self::CleanupFailed { digest, .. }
+            | Self::Collected { digest } => Some(digest),
+        }
+    }
+}
+
+impl Journal {
+    fn prepare(root: &Path) -> Result<()> {
+        crate::host::create_private_dirs(root)?;
+        let meta = root.symlink_metadata()?;
+        ensure!(
+            meta.is_dir() && meta.uid() == geteuid().as_raw(),
+            "invalid worker directory"
+        );
+        ensure!(
+            meta.mode() & 0o7777 == 0o700,
+            "worker directory must be private (0700)"
+        );
+        Ok(())
+    }
+
+    // A rename publishes one complete version. A reader never opens
+    // journal.tmp or creates an identity without the writer lock.
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let state: Self = match File::open(root.join("journal.json")) {
+            Ok(file) => serde_json::from_reader(file)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            state.version == FORMAT_VERSION,
+            "unsupported worker journal format"
+        );
+        Ok(Some(state))
+    }
+
+    pub fn snapshot(root: &Path) -> Result<Self> {
+        Self::prepare(root)?;
+        match Self::read(root)? {
+            Some(journal) => Ok(journal),
+            None => Ok(Self::lock(root)?.1),
+        }
+    }
+
+    pub fn lock(root: &Path) -> Result<(File, Self)> {
+        Self::prepare(root)?;
+        let path = root.join("launch.lock");
+        let lock = match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(lock) => {
+                lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+                lock
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                File::options().read(true).write(true).open(path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        lock.lock()?;
+        let state = match Self::read(root)? {
+            Some(journal) => journal,
+            None => {
+                let mut bytes = [0; 16];
+                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                let state = Self {
+                    version: FORMAT_VERSION,
+                    worker_id: format!("{:032x}", u128::from_be_bytes(bytes)),
+                    controller: None,
+                    attempts: BTreeMap::new(),
+                    container_ids: BTreeMap::new(),
+                    retired: BTreeMap::new(),
+                };
+                state.save(root)?;
+                state
+            }
+        };
+        Ok((lock, state))
+    }
+
+    pub fn replace(&mut self, attempt: AttemptId, record: Record) {
+        let name = attempt.container_name();
+        if let Some(Record::Accepted { protection, .. }) =
+            self.attempts.insert(name.clone(), record)
+            && !protection.secrets.is_empty()
+        {
+            self.retired.insert(name, protection);
+        }
+    }
+
+    pub fn same_job(&self, other: &Self, job: JobId) -> bool {
+        let prefix = format!("tracti-{}-a", job.0);
+        self.worker_id == other.worker_id
+            && self.controller == other.controller
+            && self
+                .attempts
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .eq(other
+                    .attempts
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix)))
+            && self
+                .container_ids
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .eq(other
+                    .container_ids
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix)))
+            && self.writers(job).eq(other.writers(job))
+    }
+
+    pub fn writers(&self, job: JobId) -> impl Iterator<Item = &Protection> {
+        let prefix = format!("tracti-{}-a", job.0);
+        self.attempts
+            .iter()
+            .filter_map(|(key, record)| match record {
+                Record::Accepted { protection, .. } => Some((key, protection)),
+                _ => None,
+            })
+            .chain(&self.retired)
+            .filter(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, protection)| protection)
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let tmp = root.join("journal.tmp");
+        // Discard a leftover stage from an interrupted or older writer.
+        // Never reopen it with inherited permissions.
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        serde_json::to_writer(&file, self)?;
+        file.sync_all()?;
+        fs::rename(tmp, root.join("journal.json"))?;
+        File::open(root)?.sync_all()?;
+        Ok(())
+    }
+}

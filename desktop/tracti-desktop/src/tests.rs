@@ -114,12 +114,16 @@ fn state() -> (tempfile::TempDir, State) {
     (dir, s)
 }
 
-fn runtime(mut s: State) -> Runtime<State> {
+fn runtime(s: State) -> Runtime<State> {
+    runtime_at(s, 1240.0)
+}
+
+fn runtime_at(mut s: State, width: f32) -> Runtime<State> {
     s.refresh(false);
     let mut rt = Runtime::new(
         s,
         ui::view,
-        (1240.0, 820.0),
+        (width, 820.0),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -794,5 +798,648 @@ fn switching_channels_requires_fresh_auto_update_consent() {
     assert_eq!(
         crate::settings::Settings::load(&path).channel,
         UpdateChannel::Stable
+    );
+}
+
+// ------------------------------------------------------------------ jobs
+//
+// Over a synthetic `JobsApi` (`tracti_view::jobs::sample`): no
+// orchestrator, no network, no real job.
+
+use tracti_model::jobs::{JobId, JobsApi};
+use tracti_view::jobs::sample::SampleJobs;
+use tracti_view::jobs::{Access, Link, Problem, Slot};
+
+/// A state on the Jobs view, answered synchronously by `sample`.
+fn jobs_runtime(sample: &SampleJobs) -> (tempfile::TempDir, Runtime<State>) {
+    jobs_runtime_at(sample, 1240.0)
+}
+
+fn jobs_runtime_at(sample: &SampleJobs, width: f32) -> (tempfile::TempDir, Runtime<State>) {
+    let (d, mut s) = state();
+    s.jobs.configure(Some("https://desk:7879".into()), "");
+    s.jobs.use_link(Link::new(sample.access()));
+    let mut rt = runtime_at(s, width);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    (d, rt)
+}
+
+/// Every text on screen.
+fn texts(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
+}
+
+fn y(rt: &Runtime<State>, key: &str) -> f32 {
+    rt.find(key).unwrap_or_else(|| panic!("no element {key}")).1
+}
+
+#[test]
+fn the_queue_lists_running_then_queued_in_api_order_then_finished() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let ids: Vec<u64> = rt.state.jobs.order().iter().map(|j| j.0).collect();
+    // Running (4, 5), queued in the API's order (6, 7, 8), then finished,
+    // newest first (2 failed last, 3 cancelled, 1 succeeded first).
+    assert_eq!(ids, [4, 5, 6, 7, 8, 2, 3, 1]);
+    let order = [
+        "jobs-group-running",
+        "job-4",
+        "job-5",
+        "jobs-group-queued",
+        "job-6",
+        "job-7",
+        "job-8",
+        "jobs-group-finished",
+        "job-2",
+        "job-3",
+        "job-1",
+    ];
+    for w in order.windows(2) {
+        assert!(y(&rt, w[0]) < y(&rt, w[1]), "{} above {}", w[0], w[1]);
+    }
+    let t = texts(&rt);
+    for want in [
+        "2 running · 3 queued",
+        "desk",
+        "build",
+        "gpu-box",
+        "unreachable",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    assert!(rt.find("jobs-nodes").is_some() && rt.find("jobs-node-2").is_some());
+}
+
+#[test]
+fn a_queued_job_shows_why_it_waits() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x == "waits: cpu pool"));
+    assert!(t.iter().any(|x| x == "waits: memory pool"));
+    // And in its detail.
+    click(&mut rt, "job-6");
+    assert_eq!(rt.state.jobs.selected, Some(JobId(6)));
+    assert!(rt.find("job-detail").is_some());
+    assert!(texts(&rt).iter().any(|x| x.contains("cpu pool")));
+}
+
+#[test]
+fn hostile_log_bytes_are_shown_as_visible_escapes() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    assert!(rt.find("job-log").is_some());
+    let t = texts(&rt);
+    let raw = |c: char| t.iter().any(|x| x.contains(c));
+    for c in [
+        '\u{1b}', '\u{202e}', '\u{7}', '\u{200b}', '\u{feff}', '\u{fffd}',
+    ] {
+        assert!(!raw(c), "no raw {:?} on screen", c);
+    }
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"\u{1b}[31mwarning") && x.contains(r"\u{202e}elif.txt")),
+        "the hostile line, escaped"
+    );
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"\u{7}\u{200b}\u{feff}\xff done"))
+    );
+    // More output arrives: the tail follows from its offset.
+    sample.append_log(running, b"epoch 25/60 \x1b[2Kdone\n");
+    rt.update(|s, _| {
+        s.poll(10.0);
+    });
+    rt.frame(1.0 / 60.0);
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x.contains(r"epoch 25/60 \u{1b}[2Kdone")));
+    assert!(!t.iter().any(|x| x.contains('\u{1b}')));
+}
+
+#[test]
+fn cancel_is_sent_only_after_confirming() {
+    let sample = SampleJobs::new(Utc::now());
+    let queued = sample.queued_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", queued.0));
+    click(&mut rt, "job-cancel");
+    assert!(rt.find("job-cancel-confirm").is_some(), "asks first");
+    assert!(sample.cancels().is_empty(), "nothing sent yet");
+    // Keep it: nothing is sent, and the question goes.
+    click(&mut rt, "job-cancel-keep");
+    assert!(rt.find("job-cancel-confirm").is_none());
+    assert!(sample.cancels().is_empty());
+    // Closed another way (Escape clears it): still nothing sent.
+    click(&mut rt, "job-cancel");
+    rt.update(|s, _| s.jobs.confirm = None);
+    rt.frame(1.0 / 60.0);
+    assert!(sample.cancels().is_empty());
+    // A confirmation for another job never cancels this one.
+    rt.update(|s, _| s.jobs.confirm = Some(JobId(4)));
+    rt.update(|s, _| s.confirm_cancel_job());
+    assert!(sample.cancels().is_empty(), "the confirmation named job 4");
+    // Confirmed: exactly one cancellation, for the job shown.
+    click(&mut rt, "job-cancel");
+    click(&mut rt, "job-cancel-confirm-button");
+    assert_eq!(sample.cancels(), [queued]);
+    rt.frame(1.0 / 60.0);
+    // The board reloaded: it is cancelled and can't be cancelled again.
+    assert!(rt.find("job-cancel").is_none());
+    let j = rt.state.jobs.selected_job().unwrap();
+    assert_eq!(j.state, tracti_model::jobs::JobState::Cancelled);
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_last_board_marked_stale() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    assert!(rt.find("jobs-stale").is_none() && rt.find("jobs-error").is_none());
+    sample.fail(Some(tracti_model::ApiError::unavailable(
+        "connection refused \u{1b}[2J\u{200b}\u{feff}(desk:7879)",
+    )));
+    click(&mut rt, "refresh");
+    assert!(rt.find("jobs-error").is_some(), "the error line");
+    assert!(rt.find("jobs-stale").is_some(), "marked stale");
+    assert!(rt.find("job-4").is_some(), "the old rows stay");
+    let t = texts(&rt);
+    assert!(
+        t.iter()
+            .any(|x| x.contains(r"refused \u{1b}[2J\u{200b}\u{feff}(desk:7879)"))
+    );
+    for c in ['\u{1b}', '\u{200b}', '\u{feff}'] {
+        assert!(!t.iter().any(|x| x.contains(c)), "remote text escaped");
+    }
+    // It answers again: fresh, and the error goes.
+    sample.fail(None);
+    click(&mut rt, "refresh");
+    assert!(rt.find("jobs-error").is_none() && rt.find("jobs-stale").is_none());
+}
+
+#[test]
+fn no_orchestrator_points_to_settings() {
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    s.jobs
+        .use_link(Link::new(crate::backend::jobs_access(None)));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("jobs-unconfigured").is_some());
+    assert!(rt.find("jobs-table").is_none());
+    click(&mut rt, "jobs-open-settings");
+    assert_eq!(rt.state.view, View::Settings);
+    assert!(rt.find("jobs-orchestrator-input").is_some());
+}
+
+#[test]
+fn a_missing_credential_points_to_settings_and_the_two_commands() {
+    let (_d, mut s) = state();
+    s.jobs.configure(Some("https://[::1]:7879".into()), "");
+    let missing = || Problem::NoCredential {
+        url: "https://[::1]:7879".into(),
+    };
+    s.jobs.use_link(Link::new(Access::new(
+        move || Err(missing()),
+        move || Err(missing()),
+    )));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Jobs));
+    rt.frame(1.0 / 60.0);
+    // Printed on the orchestrator, then saved here: never one pipe.
+    assert!(y(&rt, "jobs-credential-print") < y(&rt, "jobs-credential-command"));
+    let t = texts(&rt);
+    for want in [
+        "tracti jobs token",
+        "tracti jobs remote add 'https://[::1]:7879'",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    assert!(t.iter().any(|x| x.contains("registration line")));
+    assert!(rt.find("jobs-table").is_none() && rt.find("jobs-error").is_none());
+    assert_eq!(
+        rt.state.jobs.credential_state,
+        crate::jobs::Credential::Missing
+    );
+    click(&mut rt, "jobs-credential-settings");
+    assert_eq!(rt.state.view, View::Settings);
+    assert!(
+        rt.find("jobs-credential-input").is_some(),
+        "the control it names"
+    );
+}
+
+#[test]
+fn settings_choose_the_orchestrator_unless_the_flag_does() {
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-jobs").is_some());
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new(" https://antpc:7879 ".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://antpc:7879");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://antpc:7879"));
+    // `--jobs` wins for the run; the setting is still saved.
+    rt.update(|s, _| {
+        s.jobs
+            .configure(Some("https://desk:7879".into()), "https://antpc:7879");
+        s.jobs.field = rune::TextEdit::new("https://other:7879".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://other:7879");
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://desk:7879"));
+}
+
+#[test]
+fn the_board_reloads_only_while_visible_but_an_open_log_follows() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    rt.update(|s, _| {
+        s.poll(100.0);
+    });
+    let gets = sample.gets();
+    rt.update(|s, _| {
+        s.poll(102.0);
+    });
+    assert_eq!(sample.gets(), gets, "not yet");
+    rt.update(|s, _| {
+        s.poll(106.0);
+    });
+    assert!(sample.gets() > gets, "the board and detail reloaded");
+    // Another view: the board waits, the open job's log still follows.
+    click(&mut rt, "nav-overview");
+    let gets = sample.gets();
+    sample.append_log(running, b"epoch 25/60\n");
+    rt.update(|s, _| {
+        s.poll(200.0);
+    });
+    assert_eq!(sample.gets(), gets, "no board while hidden");
+    assert!(
+        rt.state
+            .jobs
+            .log
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("epoch 25/60")
+    );
+}
+
+/// A jobs orchestrator that never answers holds up no usage view: the two
+/// workers are separate threads.
+#[test]
+fn a_blocked_jobs_backend_does_not_hold_up_usage() {
+    use std::sync::mpsc;
+    use std::time::{Duration as StdDuration, Instant};
+    let (_d, mut s) = state();
+    let api = s.api.clone().unwrap();
+    let (req_tx, req_rx) = mpsc::channel();
+    let (rep_tx, rep_rx) = mpsc::channel();
+    std::thread::spawn(move || tracti_view::worker::serve(Box::new(api), None, req_rx, rep_tx));
+    s.tx = Some(req_tx);
+    s.replies = Some(rep_rx);
+    // The jobs worker blocks opening its client until released.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let sample = SampleJobs::new(Utc::now());
+    let api = sample.clone();
+    s.jobs.configure(Some("https://desk:7879".into()), "");
+    s.jobs.start_with(
+        Access::new(
+            move || {
+                let _ = gate_rx.recv();
+                Ok(Box::new(api.clone()) as Box<dyn JobsApi>)
+            },
+            || Ok(()),
+        ),
+        Arc::new(|| {}),
+    );
+    s.set_view(View::Jobs);
+    assert!(s.jobs.is_pending(Slot::Board));
+    // Now a usage view.
+    s.set_view(View::Projects);
+    s.refresh(false);
+    let start = Instant::now();
+    let mut t = 0.0;
+    while s.projects.is_none() {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(20),
+            "usage waited on jobs"
+        );
+        std::thread::sleep(StdDuration::from_millis(10));
+        t += 0.01;
+        s.poll(t);
+    }
+    assert!(s.jobs.is_pending(Slot::Board), "jobs still blocked");
+    assert!(s.jobs.board.is_none());
+    // Released: the board arrives.
+    gate_tx.send(()).unwrap();
+    s.set_view(View::Jobs);
+    let start = Instant::now();
+    while s.jobs.board.is_none() {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(20),
+            "board never came"
+        );
+        std::thread::sleep(StdDuration::from_millis(10));
+        t += 0.01;
+        s.poll(t);
+    }
+}
+
+#[test]
+fn a_board_is_one_listing_and_an_older_orchestrator_a_bounded_get_per_row() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    assert_eq!((sample.lists(), sample.gets()), (1, 0));
+    assert!(
+        texts(&rt).iter().any(|x| x == "exit 137 · OOM"),
+        "from summaries"
+    );
+    click(&mut rt, "refresh");
+    assert_eq!(
+        (sample.lists(), sample.gets()),
+        (2, 0),
+        "one listing per board"
+    );
+    // The open detail is the one `get`.
+    click(&mut rt, "job-4");
+    assert_eq!(sample.gets(), 1);
+
+    // No summaries: the rows a board shows are read one by one, but the
+    // finished ones only once.
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, mut rt) = jobs_runtime(&old);
+    // Running 4 and 5, finished 1, 2 and 3.
+    assert_eq!((old.lists(), old.gets()), (1, 5));
+    assert!(texts(&rt).iter().any(|x| x == "exit 137 · OOM"));
+    let ids: Vec<u64> = rt.state.jobs.order().iter().map(|j| j.0).collect();
+    assert_eq!(ids, [4, 5, 6, 7, 8, 2, 3, 1], "the same queue");
+    click(&mut rt, "refresh");
+    assert_eq!((old.lists(), old.gets()), (2, 7), "finished ones cached");
+}
+
+#[test]
+fn nodes_show_reserved_against_capacity_or_plain_figures() {
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    for want in [
+        "6/16",
+        "16/64 GiB",
+        "0/1",
+        "2/8",
+        "4/32 GiB",
+        "fence pending",
+    ] {
+        assert!(t.iter().any(|x| x == want), "shows {want}");
+    }
+    // gpu-box (no reported capacity) and the fence keep their rows.
+    assert!(rt.find("jobs-node-2").is_some() && rt.find("jobs-node-3").is_some());
+
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, rt) = jobs_runtime(&old);
+    let t = texts(&rt);
+    assert!(!t.iter().any(|x| x == "6/16" || x == "16/64 GiB"));
+    assert!(t.iter().any(|x| x == "16 GiB"), "plain reserved figures");
+}
+
+#[test]
+fn nodes_show_the_age_of_their_facts_a_diagnostic_and_one_tailscale_notice() {
+    use tracti_model::jobs::NodeProbe;
+    let sample = SampleJobs::new(Utc::now());
+    let (_d, rt) = jobs_runtime(&sample);
+    let t = texts(&rt);
+    let count = |t: &[String], want: &str| t.iter().filter(|x| *x == want).count();
+    assert_eq!(count(&t, "Inventory"), 1, "a column at the default size");
+    assert!(count(&t, "3h ago") >= 1);
+    assert_eq!(count(&t, "clock skew"), 1);
+    assert_eq!(count(&t, NodeProbe::AGENT_ERROR), 1);
+    assert_eq!(count(&t, NodeProbe::TAILSCALE_NOTICE), 1, "once per node");
+    // Under gpu-box, above the next node.
+    assert!(y(&rt, "jobs-node-2") < y(&rt, "jobs-node-2-diagnostic"));
+    assert!(y(&rt, "jobs-node-2-diagnostic") < y(&rt, "jobs-node-2-notice"));
+    assert!(y(&rt, "jobs-node-2-notice") < y(&rt, "jobs-node-3"));
+    assert!(rt.find("jobs-node-0-notice").is_none());
+
+    // Too narrow for the column: a line under each node instead.
+    let (_d, rt) = jobs_runtime_at(&sample, 900.0);
+    let t = texts(&rt);
+    assert_eq!(count(&t, "Inventory"), 0);
+    assert!(rt.find("jobs-node-0-facts").is_some());
+    assert_eq!(count(&t, "Inventory: clock skew"), 1);
+
+    // An older orchestrator sends no facts.
+    let old = SampleJobs::new(Utc::now()).legacy();
+    let (_d, rt) = jobs_runtime(&old);
+    assert!(rt.find("jobs-node-2-diagnostic").is_none());
+    assert!(rt.find("jobs-node-2-notice").is_none());
+}
+
+#[test]
+fn a_withheld_log_shows_the_workers_reason_and_nothing_about_the_credential() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    sample.fail_logs(Some(tracti_model::ApiError::forbidden(
+        "worker withheld logs containing a literal secret\u{202e}",
+    )));
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    let t = texts(&rt);
+    let reason = r"Couldn’t read the log: worker withheld logs containing a literal secret\u{202e}";
+    assert!(t.iter().any(|x| x == reason), "{t:?}");
+    assert!(
+        !t.iter()
+            .any(|x| x == "Loading…" || x.contains("following") || x.contains("credential")),
+        "it is not still loading, and the credential is fine"
+    );
+    assert!(rt.find("jobs-error").is_none() && rt.find("jobs-stale").is_none());
+    assert_eq!(
+        rt.state.jobs.credential_state,
+        crate::jobs::Credential::Saved
+    );
+}
+
+#[test]
+fn a_long_log_opens_at_its_tail() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    sample.lengthen_log(running, 20_000);
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    let log = rt.state.jobs.log.as_ref().unwrap();
+    assert!(log.trimmed && log.eof);
+    assert!(
+        sample.log_bytes() <= tracti_view::jobs::LOG_KEEP + (64 << 10),
+        "read the tail, not the whole log: {}",
+        sample.log_bytes()
+    );
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x.contains("last 256 KiB")));
+    assert!(t.iter().any(|x| x.contains(r"\xff done")), "its last line");
+}
+
+#[test]
+fn settings_show_where_the_orchestrator_comes_from() {
+    use crate::jobs::Source;
+    let (_d, mut s) = state();
+    s.jobs.configure(None, "");
+    s.jobs.set_shared(Some("https://desk:7879".into()));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.source(), Source::Shared);
+    assert_eq!(rt.state.jobs.field.text, "https://desk:7879");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|x| x == "From jobs.toml, as the CLI uses.")
+    );
+    // Saving it unchanged keeps following jobs.toml.
+    rt.update(|s, _| s.save_jobs_orchestrator());
+    assert_eq!(rt.state.settings.jobs_orchestrator, "");
+    assert_eq!(rt.state.jobs.source(), Source::Shared);
+    // Another address is the app's own.
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new("https://antpc:7879".to_string());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.settings.jobs_orchestrator, "https://antpc:7879");
+    assert_eq!(rt.state.jobs.source(), Source::Setting);
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://antpc:7879"));
+    // Cleared: jobs.toml's again.
+    rt.update(|s, _| {
+        s.jobs.field = rune::TextEdit::new(String::new());
+        s.save_jobs_orchestrator();
+    });
+    assert_eq!(rt.state.jobs.url.as_deref(), Some("https://desk:7879"));
+    assert_eq!(rt.state.jobs.field.text, "https://desk:7879");
+}
+
+/// Opening the client for this address asks Tailscale who it is, and is
+/// refused. Settings needs only the saved file.
+#[test]
+fn opening_settings_shows_a_saved_credential_without_any_lookup() {
+    use crate::jobs::Credential;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let url = "https://queue.invalid:7879";
+    let line = format!("tj1.{}.{}", "fedcba9876543210".repeat(4), "a".repeat(64));
+    crate::backend::save_credential_at(&config, url, &line).unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let (n, open_config) = (opens.clone(), config.clone());
+    let (_d, mut s) = state();
+    s.jobs.configure(Some(url.into()), "");
+    s.jobs.use_link(Link::new(Access::new(
+        move || {
+            n.fetch_add(1, SeqCst);
+            crate::backend::open_jobs_at(url, &open_config)
+        },
+        move || crate::backend::credential_saved_at(url, &config),
+    )));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.credential_state, Credential::Saved);
+    assert_eq!(opens.load(SeqCst), 0, "the client was opened");
+    assert!(texts(&rt).iter().any(|x| x == &format!("Saved for {url}.")));
+}
+
+#[test]
+fn a_credential_is_saved_privately_and_never_kept_or_shown() {
+    use crate::jobs::Credential;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("jobs.toml");
+    let save = |u: &str, t: &str| crate::backend::save_credential_at(&config, u, t);
+    let url = "https://127.0.0.1:7879";
+    let token = format!("tj1.{}.{}", "fedcba9876543210".repeat(4), "a".repeat(64));
+
+    let (_d, mut s) = state();
+    s.jobs.configure(Some(url.into()), "");
+    // The real check and client, on this test's config.
+    let (open_config, saved_config) = (config.clone(), config.clone());
+    s.jobs.use_link(Link::new(Access::new(
+        move || crate::backend::open_jobs_at(url, &open_config),
+        move || crate::backend::credential_saved_at(url, &saved_config),
+    )));
+    let mut rt = runtime(s);
+    rt.update(|s, _| s.set_view(View::Settings));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.credential_state, Credential::Missing);
+    assert!(rt.find("jobs-credential-input").is_some());
+
+    // A bad paste: the library refuses it, the error is escaped, the field
+    // is wiped, and nothing is written.
+    rt.update(|s, _| {
+        s.jobs.credential.0.replace_text("\u{202e}not-a-token");
+        s.jobs.save_credential(&save);
+        s.take_jobs_messages();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.jobs.credential.0.text.is_empty());
+    assert!(rt.find("jobs-credential-error").is_some());
+    let t = texts(&rt);
+    assert!(
+        !t.iter()
+            .any(|x| x.contains('\u{202e}') || x.contains("not-a-token"))
+    );
+    assert!(!dir.path().read_dir().unwrap().any(|_| true));
+
+    // Typed, then Settings closed: the field is wiped.
+    rt.update(|s, _| {
+        s.jobs.credential.0.replace_text(token.clone());
+        s.set_view(View::Overview);
+    });
+    assert!(rt.state.jobs.credential.0.text.is_empty());
+
+    // Saved: a private file, the field wiped, and the state says only
+    // that one is saved.
+    rt.update(|s, _| {
+        s.set_view(View::Settings);
+        s.jobs.credential.0.replace_text(token.clone());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !texts(&rt).iter().any(|x| x.contains(&token)),
+        "masked while typed"
+    );
+    rt.update(|s, _| {
+        s.jobs.save_credential(&save);
+        s.take_jobs_messages();
+    });
+    rt.frame(1.0 / 60.0);
+    let path = tracti_client::JobsClient::token_path(url, &config).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let st = &rt.state;
+    assert!(st.jobs.credential.0.text.is_empty());
+    assert_eq!(st.jobs.credential_state, Credential::Saved);
+    assert!(st.jobs.credential_error.is_none());
+    let message = st.message.as_ref().map(|m| m.text.clone()).unwrap();
+    assert_eq!(message, format!("Credential saved for {url}"));
+    let t = texts(&rt);
+    assert!(t.iter().any(|x| x == &format!("Saved for {url}.")));
+    // No trace of it anywhere the app keeps or shows things.
+    let settings = toml::to_string(&st.settings).unwrap();
+    let debug = format!("{:?}", st.jobs.credential.0);
+    for place in [settings.as_str(), debug.as_str(), message.as_str()] {
+        assert!(!place.contains(&token), "{place}");
+    }
+    assert!(!t.iter().any(|x| x.contains(&token)));
+    assert!(
+        !rt.state
+            .jobs
+            .messages
+            .iter()
+            .any(|(m, _)| m.contains(&token))
     );
 }

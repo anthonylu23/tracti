@@ -1,0 +1,38 @@
+[package]
+name = "tracti-jobs"
+description = "Tracti compute queue, scheduling and in-process worker contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Used by tracti's Linux integration tests, which run a separate agent process.
+test-deadlines = []
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = "1.0.229"
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.10.9"
+tracti-model = { version = "0.1.0", path = "../tracti-model" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracti-tailnet = { version = "0.1.0", path = "../tracti-tailnet" }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+tar = { version = "0.4.46", default-features = false }
+toml = "1.2.3"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

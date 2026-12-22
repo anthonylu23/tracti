@@ -24,7 +24,7 @@ use tracti_view::worker::{
     ModelsData, OverviewData, Payload, PlanData, ProjectsData, Reply, Request, SessionDetail, Slot,
 };
 
-/// The views, in sidebar order (⌘1–⌘8), and Settings (⌘,).
+/// The views, in sidebar order (⌘1–⌘9), and Settings (⌘,).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Overview,
@@ -35,11 +35,12 @@ pub enum View {
     Explore,
     Efficiency,
     Compute,
+    Jobs,
     Settings,
 }
 
 impl View {
-    pub const ALL: [View; 8] = [
+    pub const ALL: [View; 9] = [
         View::Overview,
         View::Sessions,
         View::Projects,
@@ -48,6 +49,7 @@ impl View {
         View::Explore,
         View::Efficiency,
         View::Compute,
+        View::Jobs,
     ];
 
     pub fn title(self) -> &'static str {
@@ -58,6 +60,7 @@ impl View {
             View::Models => "Models",
             View::Machines => "Machines",
             View::Compute => "Compute Usage",
+            View::Jobs => "Jobs",
             View::Explore => "Explore",
             View::Efficiency => "Efficiency",
             View::Settings => "Settings",
@@ -72,6 +75,7 @@ impl View {
             View::Models => "models",
             View::Machines => "machines",
             View::Compute => "compute",
+            View::Jobs => "jobs",
             View::Explore => "explore",
             View::Efficiency => "efficiency",
             View::Settings => "settings",
@@ -471,6 +475,8 @@ pub struct State {
     pub source: String,
     /// Launch at login, as the OS reports it (`None` until asked).
     pub login_item: Option<rune::LoginItemStatus>,
+    /// The Jobs view: its own client and worker.
+    pub jobs: crate::jobs::Jobs,
 }
 
 impl State {
@@ -536,6 +542,7 @@ impl State {
             settings_path: None,
             source,
             login_item: None,
+            jobs: crate::jobs::Jobs::default(),
         }
     }
 
@@ -543,6 +550,8 @@ impl State {
     pub fn with_settings(&mut self, settings: Settings, path: Option<PathBuf>) {
         self.range = settings.range();
         self.dark = settings.appearance.dark();
+        let flag = self.jobs.flag.clone();
+        self.jobs.configure(flag, &settings.jobs_orchestrator);
         self.settings = settings;
         self.settings_path = path;
     }
@@ -706,7 +715,7 @@ impl State {
                 let key = format!("{r}|{:?}", self.efficiency_group);
                 vec![(Slot::Efficiency, key, Job::Efficiency { query })]
             }
-            View::Settings => Vec::new(),
+            View::Jobs | View::Settings => Vec::new(),
         }
     }
 
@@ -774,6 +783,10 @@ impl State {
             self.sync_ticket = Some(sync.trigger());
             self.spin_from = Some(Instant::now());
         }
+        if self.view == View::Jobs {
+            self.jobs.refresh();
+            self.take_jobs_messages();
+        }
         self.refresh(true);
     }
 
@@ -802,10 +815,19 @@ impl State {
 
     pub fn set_view(&mut self, v: View) {
         if self.view != v {
+            if self.view == View::Settings {
+                // Never keep a typed credential once Settings closes.
+                self.jobs.credential.clear();
+            }
             self.view = v;
             self.alloc = None;
             if v == View::Settings {
                 self.check_login_item();
+                self.jobs.check_credential();
+            }
+            if v == View::Jobs {
+                self.jobs.refresh();
+                self.take_jobs_messages();
             }
             self.load();
         }
@@ -1481,6 +1503,59 @@ impl State {
         }
     }
 
+    // ----------------------------------------------------------------- jobs
+
+    /// Messages the Jobs state left for the message line.
+    pub fn take_jobs_messages(&mut self) {
+        for (text, error) in std::mem::take(&mut self.jobs.messages) {
+            if error {
+                self.error(text);
+            } else {
+                self.info(text);
+            }
+        }
+    }
+
+    pub fn select_job(&mut self, id: tracti_model::jobs::JobId) {
+        self.jobs.select(id);
+        self.take_jobs_messages();
+    }
+
+    pub fn confirm_cancel_job(&mut self) {
+        self.jobs.confirm_cancel();
+        self.take_jobs_messages();
+    }
+
+    /// Settings › Jobs: save the orchestrator typed in and use it (unless
+    /// `--jobs` chose one for this run). The one `jobs.toml` names is not
+    /// copied into `desktop.toml`: it stays the default.
+    pub fn save_jobs_orchestrator(&mut self) {
+        let typed = self.jobs.field.text.clone();
+        self.settings.jobs_orchestrator = self.jobs.choose(&typed);
+        self.save_settings();
+        if self.view == View::Jobs {
+            self.jobs.refresh();
+        }
+        if self.view == View::Settings {
+            self.jobs.check_credential();
+        }
+        self.take_jobs_messages();
+        use crate::jobs::Source;
+        self.info(match self.jobs.source() {
+            Source::Shared => "Jobs orchestrator: as jobs.toml says",
+            _ if self.settings.jobs_orchestrator.is_empty() => "Jobs orchestrator cleared",
+            _ => "Jobs orchestrator saved",
+        });
+    }
+
+    /// Settings › Jobs › Credential: save what was typed for the
+    /// orchestrator in use, through the shared library; the field is
+    /// wiped either way.
+    pub fn save_jobs_credential(&mut self) {
+        self.jobs.save_credential(&crate::backend::save_credential);
+        self.take_jobs_messages();
+    }
+
     // --------------------------------------------------------------- labels
 
     pub fn project_name(&self, id: &str) -> String {
@@ -1586,6 +1661,13 @@ impl State {
                     }
                 }
             }
+        }
+        if self.jobs.poll(t, self.view == View::Jobs) {
+            changed = true;
+        }
+        if !self.jobs.messages.is_empty() {
+            self.take_jobs_messages();
+            changed = true;
         }
         // Resource samples send no events: reload them on a timer while
         // they are shown.

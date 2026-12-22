@@ -70,6 +70,12 @@ impl Range {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Submit, follow and manage CPU jobs locally or on a remote orchestrator.
+    #[cfg(target_os = "linux")]
+    Jobs {
+        #[command(subcommand)]
+        action: crate::jobs::Action,
+    },
     /// Read new data from local agent logs (incremental).
     Scan {
         /// Forget scan positions and re-read every log (safe; nothing is double counted).
@@ -513,6 +519,19 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 
 pub fn run(cli: Cli) -> Result<()> {
     match &cli.command {
+        #[cfg(target_os = "linux")]
+        Command::Jobs { action } => {
+            let status = crate::jobs::run(
+                action,
+                cli.json,
+                cli.config.as_deref(),
+                cli.remote.as_deref(),
+            )?;
+            if status != 0 {
+                std::process::exit(status);
+            }
+            Ok(())
+        }
         Command::Schema => print_json(&render::schemas()),
         Command::Scan { full } => {
             let mut engine = open(&cli)?;
@@ -987,7 +1006,7 @@ fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String])
     } else {
         allow_login.to_vec()
     };
-    tracti_server::serve(tracti_server::ServeOptions {
+    let opts = tracti_server::ServeOptions {
         engine: engine_options(cli),
         listen,
         allow_logins,
@@ -998,7 +1017,11 @@ fn run_serve(cli: &Cli, listen: &[std::net::SocketAddr], allow_login: &[String])
         },
         poll_meters: !cli.no_poll,
         ..Default::default()
-    })
+    };
+    #[cfg(target_os = "linux")]
+    return tracti_server::serve_with_jobs(opts, crate::jobs::scheduler);
+    #[cfg(not(target_os = "linux"))]
+    tracti_server::serve(opts)
 }
 
 fn run_pull(cli: &Cli) -> Result<()> {

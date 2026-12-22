@@ -1,7 +1,7 @@
 # The desktop app
 
-`tracti-desktop` has the same eight views as the [terminal UI](tui.md).
-It runs on macOS and Linux.
+`tracti-desktop` has the same eight views as the [terminal UI](tui.md),
+plus [Jobs](#jobs). It runs on macOS and Linux.
 
 **Machines** (⌘5) shows sync status, usage and accounts. **Compute Usage**
 (⌘8) shows live resource cards and the last hour of CPU and GPU activity.
@@ -58,7 +58,8 @@ machine's [`tracti serve`](multi-machine.md#tracti-serve) instead (a bare
 host means `http://HOST:7878`).
 
 Other flags: `--db PATH`, `--config PATH`, `--no-scan`, `--no-pull` and
-`--no-poll`, as for the CLI. Only one copy runs at a time; a second launch
+`--no-poll`, as for the CLI, and `--jobs URL`, the [jobs](#jobs)
+orchestrator for this run (`--remote` does not choose it). Only one copy runs at a time; a second launch
 brings the first forward. A local Cargo build has a separate application
 identity and preferences. Closing the window quits the app.
 
@@ -95,15 +96,101 @@ offline tailnet nodes are listed only when that switch is on. With
 `--remote` the group says which machine manages them instead. When there
 are no peers yet, the Machines view offers **Find machines** too.
 
+The **Jobs** group chooses the orchestrator and saves its credential.
+
+- **Orchestrator**: the address of the `tracti serve` that runs your
+  [job queue](jobs.md#more-than-one-machine), such as
+  `https://antpc:7879` (or `https://127.0.0.1:7879` on that machine). The
+  field shows the one in use and the line under it says where it comes
+  from: saved in the app, or `[client] orchestrator` in
+  [jobs.toml](jobs.md#client), which the CLI uses too. **Save** stores an
+  address in the app and the Jobs view uses it at once; saving the
+  jobs.toml address unchanged, or an empty field, keeps following
+  jobs.toml. `--jobs URL` overrides both for one run. Type the address:
+  the app does not offer your machines as choices, since it knows their
+  SSH destinations, not where their jobs service listens.
+- **Credential**: whether a credential is saved on this machine for that
+  orchestrator. Opening Settings only checks the saved file and contacts
+  nothing. To save one, run `tracti jobs token` on the orchestrator to
+  print its registration line, paste the whole line into the masked field
+  and press **Save**. The line is a secret. It is stored as `tracti jobs
+  remote add` stores it (a private file beside jobs.toml), and the field
+  is cleared at once, and whenever Settings closes. The app never shows a
+  saved credential and never keeps it in `desktop.toml`. A refused paste
+  shows why, and nothing is written.
+
 The Data group shows where the data comes from (database or server), this
 machine, and the config file.
+
+## Jobs
+
+**Jobs** (⌘9) shows the [compute job queue](jobs.md) of the orchestrator
+selected by the flag, setting or shared configuration. The app never runs jobs or
+opens the jobs database, and needs the orchestrator's credential saved on
+this machine, as for `tracti jobs --remote`. Without one, the view shows
+the two steps that save it:
+
+1. On the orchestrator, print its registration line, which is a secret:
+
+   ```sh
+   tracti jobs token
+   ```
+
+2. On this machine, paste the line in Settings › Jobs › Credential. Or
+   run this with the line piped in or redirected from a private file (it
+   does not accept a line typed at a terminal):
+
+   ```sh
+   tracti jobs remote add 'https://antpc:7879'
+   ```
+
+See [Client](jobs.md#client) for more about registration.
+
+The view has a line with the orchestrator and the running and queued
+counts, then:
+
+- **Nodes**: each worker's condition (ready, draining, fence pending
+  while a forced loss waits for the worker to confirm its fence, or why it
+  is blocked, such as unreachable), its last contact, the age of its
+  stored inventory, and the CPUs, memory and GPUs reserved on it, each as
+  a meter against what the node offers (`6/16`, `16/64 GiB`), then its job
+  count. A node that reports no capacity (an older worker or orchestrator)
+  shows the reserved figures alone. An inventory time up to 5 seconds
+  ahead of this machine's clock reads `0s ago`; further ahead reads `clock
+  skew`. In a narrow window the age moves to a line under the node. Any
+  diagnostic and the Tailscale SSH notice appear there too.
+- **Queue**: running jobs, then queued ones in the order the orchestrator
+  will try them, then the 20 most recently finished. Each row shows the
+  state, number, name, project, priority, node, requested resources, run
+  time (or time waiting) and result. A queued job says what it waits for
+  (`waits: cpu pool`).
+- **Detail** (click a row; beside the queue when the window is wide):
+  state, image and resources, project and tags, output collection, the
+  log, attempts (node, times, exit code and out-of-memory evidence) and
+  events. A long log opens at its end (its last 256 KiB, when the
+  orchestrator reports its length; an older one is read from the start),
+  then follows a running job every 2 seconds, keeping the last 256 KiB. Control characters and invisible format characters in job
+  output (text-direction overrides, zero-width characters, the byte order
+  mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never
+  interpreted. The same goes for names and errors from the orchestrator.
+
+**Cancel job…** in the detail asks for confirmation before it sends
+anything; it is the only thing the view changes. To submit, drain or
+resolve jobs, use [`tracti jobs`](jobs.md).
+
+The board refreshes on opening the view, every 5 seconds while it is
+shown, and with Refresh: one listing of the active jobs and the latest
+finished ones, plus the nodes. Only an older orchestrator, whose listing
+lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
+board stays, marked stale, under the error. Nothing is asked while
+another view is shown, except the log of an open running job.
 
 ## Keys
 
 Everything is clickable; keys are shortcuts and are not shown in the
 window.
 
-- `1`–`8` (or ⌘1–⌘8) switch views, `r` cycles the range, ⌘R refreshes,
+- `1`–`9` (or ⌘1–⌘9) switch views, `r` cycles the range, ⌘R refreshes,
   ⌘, opens Settings, ⌘W closes the window.
 - Sessions: `v` switches between tree and list, arrows move, `a` sets an
   allocation on the selected node (or use the button below the tree), `⏎`

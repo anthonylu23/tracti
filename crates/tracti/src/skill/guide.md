@@ -11,7 +11,7 @@ installed `tracti` version.
 - Add `--json` when you need to read numbers; the output is the API
   response unchanged (types: `tracti schema`). Show the user the plain-text
   output, or a summary of it.
-- Every command below only reads, except `tracti alloc set` and `tracti alloc rm`,
+- Usage commands below only read, except `tracti alloc set` and `tracti alloc rm`,
   which change allocations on every machine, and `tracti peers add` and
   `tracti peers rm`, which edit the config's machines. Ask the user before
   running them, and say exactly what you will set.
@@ -26,6 +26,51 @@ installed `tracti` version.
   Say "API-equivalent" when you quote them. Price changes apply to past
   usage too. Check `unpriced_requests` and `estimated_requests` in
   `tracti usage --since all -b provider,model --json` for coverage.
+
+## Compute jobs (Linux)
+
+Remote execution is new. The pinned TLS listener was reviewed
+independently and has run once between two real machines, with the
+worker reached through Tailscale SSH. OpenSSH forced-command
+confinement and off-network workers are untested on real machines.
+
+The local CLI can open the queue directly. A jobs URL must use HTTPS,
+including on loopback. The owner sets `listen` under `[orchestrator]`
+in `jobs.toml` (default port 7879 per address) and runs `tracti jobs token`
+there before starting `serve`. The usage port has no job routes.
+`tracti jobs remote add https://HOST:7879` reads the complete private
+registration line from stdin. Never put it in arguments, chat or logs.
+Report a failed TLS check to the owner. Verify any replacement independently
+before registering again. `allow_unverified` cannot bypass the pin.
+
+Run `tracti jobs nodes --json`. If nodes are enrolled, use the configured
+queue instead of ad hoc SSH and tmux. If it fails, report the error.
+A node's `probe.observed_at` marks the scheduler's last successful
+inventory. `tracti jobs nodes probe --json` checks every enrolled node
+live and takes no node name. Read `probe.diagnostic` on failure.
+When `probe.tailscale_ssh` is true, the
+tailnet's SSH rules govern access. The dedicated key and the forced
+command in `authorized_keys` do not apply. The login shell finds `tracti`
+on `PATH` and the agent uses the default paths. A short name may resolve
+outside the tailnet. Use a verified full name with a matching host key.
+Never put secrets in a job file.
+
+Run `tracti jobs plan -f job.yaml --json` first. Check the inputs, resources
+and eligible nodes. Use `--node NAME` to query only that worker. A busy
+or unreachable worker can appear as `unreachable` in `excluded` while
+other workers remain eligible. Then use `tracti jobs submit -f job.yaml --json` and the
+returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
+(base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
+Report a literal secret refusal as withheld data. Fetch stops at a
+refusal and can leave earlier verified files in place. A confirmed OOM
+can fail a job even at exit zero, in which case `wait` returns 137.
+Check consumption with `tracti jobs stats --since 7d --json`.
+
+Ask the user before submitting at `high` priority, cancelling or removing
+a job you did not submit, draining or resuming a node, or resolving a lost
+attempt. A missing known-host entry cannot establish forced loss. Verify a
+reported host-key change independently. Re-enrolling the same worker under
+another name restores access to retained logs and outputs.
 
 ## Time ranges
 

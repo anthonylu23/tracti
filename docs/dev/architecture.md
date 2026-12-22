@@ -14,7 +14,7 @@ on), [ui.md](ui.md) and [desktop.md](desktop.md).
 - **Track first, allocate optionally.** Budgets are optional at every
   level; no budget is a valid and default state. Allocations warn, they
   never block.
-- **Interfaces are clients of one API.** The CLI, TUI, desktop app, HTTP
+- **Usage interfaces are clients of one API.** The CLI, TUI, desktop app, HTTP
   server and agents all go through `TractiApi`. Anything one interface can
   do, a script can do too.
 - **Metadata only.** Token counts, ids, timestamps, models, working
@@ -76,24 +76,36 @@ desktop app, agents through the CLI).
 
 | Crate | Role |
 |---|---|
-| `tracti-model` | Types and the `TractiApi` trait: the API contract. Serde + JSON Schema. No I/O. |
+| `tracti-model` | Shared types, `TractiApi` and `JobsApi`. Serde + JSON Schema. No I/O. |
+| `tracti-jobs` | [Compute jobs](jobs.md), a local queue and scheduler host, local and SSH transports, a fake worker and a Linux Docker worker. |
 | `tracti-collect` | Log discovery and incremental parsers per tool; account and plan detection; project resolution; plan-meter polling; resource sampling. |
 | `tracti-store` | SQLite schema, migrations, idempotent ingestion, aggregation queries. |
+| `tracti-tailnet` | Bounded local Tailscale CLI calls and direct same-owner checks for jobs. |
 | `tracti-engine` | `Engine`: scanning, pricing, attribution; implements `TractiApi` locally. |
 | `tracti-sync` | Machine-to-machine sync: `export` (peer side), pull over SSH, file watcher, the background sync loop. |
 | `tracti-server` | `tracti serve`: HTTP API over the engine; SSE; Tailscale WhoIs. |
 | `tracti-release` | GitHub release lookup, version comparison and local package installation. |
-| `tracti-client` | Blocking HTTP implementation of `TractiApi`, for `tracti --remote`. |
+| `tracti-client` | Blocking HTTP clients for `TractiApi` and `JobsApi`, shared jobs client configuration, paths and endpoint credentials. |
 | `tracti-view` | What the TUI and desktop share: plan cards, usage shares, compute readings (levels, staleness, sparklines), ranges, formatting, the request worker and its cache. |
 | `tracti-tui` | ratatui UI over `TractiApi`; its look is in [ui.md](ui.md). |
 | `tracti` | The binary: CLI commands, `tui`, `pull`, `serve`, `sync export`, hooks and the agent skill. |
 | `desktop/` | The desktop app (Rune), a separate workspace; see [desktop.md](desktop.md). |
 
-**Rule: interfaces never touch the store.** If an interface needs
+**Rule: interfaces never touch the store.** If a usage interface needs
 something, it becomes a `TractiApi` method (with its types in
 `tracti-model`) first. `tracti-view` exists so the TUI and the desktop agree
 on every number and label; it computes from API responses, never from the
 store.
+
+Compute jobs have their own `JobsApi` and unsynced `jobs.db`, including
+append-only records for queue wait and compute by project and node.
+The CLI and desktop share `tracti_client::jobs_config` and the model's
+pure text escaping routines. The desktop has no worker dependency. On Linux, the
+CLI submits and manages CPU jobs locally or over HTTP. An enabled
+scheduler runs in `tracti serve` or a foreground `jobs run --local` and
+contacts Docker workers through `jobs agent` locally or over dedicated
+SSH connections. See [jobs.md](jobs.md) for the
+contracts and recovery rules.
 
 ## Sync protocol
 
@@ -240,14 +252,17 @@ A machine's name is detected once and remembered in its database.
 `tracti serve` resolves every non-loopback caller with `tailscale whois`;
 only nodes owned by an allowed login (default: this node's owner) may call.
 Loopback callers are trusted unless relayed by a proxy (`X-Forwarded-For`,
-`Tailscale-User-Login`, …). The API is read-only except `PUT`/`DELETE
+`Tailscale-User-Login`, …). The usage API is read-only except `PUT`/`DELETE
 /v1/allocations`. Browser requests are refused (any `Origin`, a `Host` that
 is not an IP, `localhost` or the machine's own names, a non-JSON `PUT`), so
 a web page can neither read nor write it.
 
+The separate opt-in [jobs routes](jobs.md#job-http-api) have their
+own owner check and require a bearer credential on every request.
+
 ## API
 
-One Rust trait (`tracti_model::TractiApi`), two transports: `Engine`
+Usage has one Rust trait (`tracti_model::TractiApi`) and two transports, `Engine`
 (local, in-process) and `HttpClient` (`tracti serve`). The CLI's `--json`
 output is exactly the API response, so the CLI is a scripting interface,
 and `tracti schema` prints the JSON Schemas. Each method's endpoint is in

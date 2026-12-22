@@ -1982,6 +1982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "aws-lc-rs",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2303,6 +2315,19 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -2724,6 +2749,7 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
@@ -2742,6 +2768,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]
@@ -2916,19 +2952,31 @@ name = "tracti"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "comfy-table",
+ "nix 0.29.0",
+ "rcgen",
+ "rustix",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
+ "signal-hook",
+ "tar",
  "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
  "tracti-client",
  "tracti-collect",
  "tracti-engine",
+ "tracti-jobs",
  "tracti-model",
  "tracti-release",
  "tracti-server",
@@ -2941,13 +2989,24 @@ dependencies = [
 name = "tracti-client"
 version = "0.1.8"
 dependencies = [
+ "dirs",
+ "httparse",
+ "rcgen",
+ "rustix",
+ "rustls",
  "serde",
  "serde_html_form",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "toml",
  "tracing",
  "tracti-model",
  "tracti-release",
+ "tracti-tailnet",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2997,10 +3056,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracti-jobs"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tar",
+ "tempfile",
+ "toml",
+ "tracti-model",
+ "tracti-tailnet",
+]
+
+[[package]]
 name = "tracti-model"
 version = "0.1.8"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
+ "finl_unicode",
  "schemars",
  "serde",
  "serde_json",
@@ -3031,18 +3111,27 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_html_form",
  "serde_json",
+ "sha2",
+ "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
+ "tower",
  "tracing",
  "tracti-client",
  "tracti-collect",
  "tracti-engine",
  "tracti-model",
  "tracti-sync",
+ "tracti-tailnet",
 ]
 
 [[package]]
@@ -3071,6 +3160,14 @@ dependencies = [
  "tracti-engine",
  "tracti-model",
  "tracti-store",
+]
+
+[[package]]
+name = "tracti-tailnet"
+version = "0.1.8"
+dependencies = [
+ "rustix",
+ "serde_json",
 ]
 
 [[package]]
@@ -3134,6 +3231,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
@@ -3696,6 +3799,15 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

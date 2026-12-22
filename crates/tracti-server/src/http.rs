@@ -317,7 +317,7 @@ fn is_magicdns_name(name: &str, label: &str) -> bool {
 
 /// A loopback connection relaying someone else's request (`tailscale serve`,
 /// a reverse proxy) must not inherit loopback trust.
-fn is_proxied(req: &Request) -> bool {
+pub(crate) fn is_proxied(req: &Request) -> bool {
     let h = req.headers();
     [
         "x-forwarded-for",
