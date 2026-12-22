@@ -1487,6 +1487,11 @@ relative paths and reopened from the pinned root. Hashing stops at the
 observed file size within the limits above. Read after exit for stable
 contents.
 
+Unit tests and CLI agents built with the integration suite's
+`test-deadlines` feature use a fixed host sample of 16 GiB available and
+zero memory stalls, including for opt-in BusyBox tests. Pressure tests
+supply their own readings. Never deploy a test build.
+
 The `jobs_local` CLI suite runs the scheduler in an isolated process,
 uses the real agent transport and exercises foreground takeover, exit
 statuses, cancellation, credential screening, verified downloads and

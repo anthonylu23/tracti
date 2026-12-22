@@ -2253,3 +2253,15 @@ fn hello_rechecks_enrollment_after_status() {
         );
     });
 }
+
+#[test]
+fn test_agent_samples_fixed_healthy_host_memory() {
+    let agent = Agent::enrolled();
+    let AgentReply::Inventory(inv) = agent.call(AgentCommand::Inspect) else {
+        panic!("missing inventory");
+    };
+    for sample in [agent.status().evidence, inv.evidence] {
+        assert_eq!(sample.free_memory, 16 << 30);
+        assert!(!sample.pressured);
+    }
+}
