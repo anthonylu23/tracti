@@ -123,8 +123,10 @@ on 2026-12-12 and refreshed the public [Anthropic](https://models.dev/experiment
 [OpenAI](https://models.dev/experimental/v2.0/providers/openai.json),
 [Google](https://models.dev/experimental/v2.0/providers/google.json) and
 [OpenRouter](https://models.dev/experimental/v2.0/providers/openrouter.json)
-provider documents on 2026-12-17. The endpoint is experimental. A change in format can
-leave Tracti using its previously accepted prices.
+provider documents on 2026-12-17. Checked on 2026-12-21: each response has
+an `ETag`, and a request with a matching `If-None-Match` gets an empty 304.
+The endpoint is experimental. A change in format can leave Tracti using
+its previously accepted prices.
 
 - Checked OpenRouter on 2026-12-17 against
   [GLM 5.3](https://openrouter.ai/z-ai/glm-5.3). Accept only exact

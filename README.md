@@ -13,7 +13,7 @@ by machine, project/repository, session, subagent, model and account. Usage
 is priced at list API rates (cache reads and writes priced separately) to
 give an **API-equivalent cost** that is comparable across providers, next to
 the **plan windows** (5-hour / weekly) that actually limit you.
-Tracti refreshes list prices daily from [models.dev](https://models.dev)
+Tracti refreshes list prices hourly from [models.dev](https://models.dev)
 and keeps an offline copy, including retired GPT-5 Codex rates. Codex
 usage with a matching `vendor/model` ID uses OpenRouter list prices.
 Run `tracti pricing` to see input, cache-hit,

@@ -1,7 +1,11 @@
 //! Synthetic models.dev provider responses. No test requires network access.
 
 use super::{append, other_engine, remote_batch, usage_by};
-use crate::{Engine, pricing::FeedId};
+use crate::{
+    Engine,
+    pricing::{FeedId, Fetched, PricePollReport},
+};
+use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +21,21 @@ fn shard(name: &str, id: &str, cost: Value) -> Vec<u8> {
         "models": {id: {"id": id,"type": "chat","cost": cost}}
     }))
     .unwrap()
+}
+
+impl Engine {
+    /// Refresh from a server that sends no ETags.
+    fn poll_pricing_with(
+        &self,
+        force: bool,
+        now: DateTime<Utc>,
+        fetch: impl Fn(FeedId) -> Result<Vec<u8>, &'static str> + Sync,
+    ) -> Result<PricePollReport> {
+        self.refresh_pricing(force, now, |p, etag| {
+            assert_eq!(etag, None);
+            fetch(p).map(|data| Fetched::Body { data, etag: None })
+        })
+    }
 }
 
 fn prices(p: FeedId) -> Result<Vec<u8>, &'static str> {
@@ -109,7 +128,7 @@ fn cache_durations_tiers_and_date_rules_are_distinct() {
 }
 
 #[test]
-fn daily_refresh_backoff_and_restart_keep_good_prices_per_provider() {
+fn hourly_refresh_backoff_and_restart_keep_good_prices_per_provider() {
     let temp = tempfile::tempdir().unwrap();
     let e = other_engine(temp.path(), "");
     let calls = AtomicUsize::new(0);
@@ -120,7 +139,7 @@ fn daily_refresh_backoff_and_restart_keep_good_prices_per_provider() {
     e.poll_pricing_with(false, now(), counted).unwrap();
     drop(e);
     let e = other_engine(temp.path(), "");
-    let later = now() + TimeDelta::hours(24);
+    let later = now() + TimeDelta::hours(1);
     e.poll_pricing_with(false, later - TimeDelta::seconds(1), counted)
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 4);
@@ -881,4 +900,192 @@ fn upgrade_keeps_the_three_old_feeds_and_only_fetches_the_new_one() {
             .all(|t| t.feed.as_ref().unwrap().error.is_none())
     );
     assert_eq!(model(&e, "vendor/test").last_seen, Some(later));
+}
+
+/// Answers like models.dev: 304 when the ETag matches, else the catalog.
+/// Counts full downloads.
+struct Server {
+    etag: &'static str,
+    downloads: AtomicUsize,
+}
+
+impl Server {
+    fn new(etag: &'static str) -> Self {
+        Server {
+            etag,
+            downloads: AtomicUsize::new(0),
+        }
+    }
+
+    fn get(&self, p: FeedId, etag: Option<&str>) -> Result<Fetched, &'static str> {
+        if etag == Some(self.etag) {
+            return Ok(Fetched::Unchanged);
+        }
+        self.downloads.fetch_add(1, Ordering::Relaxed);
+        Ok(Fetched::Body {
+            data: prices(p)?,
+            etag: Some(self.etag.into()),
+        })
+    }
+
+    /// Poll once and return the number of downloads it took.
+    fn poll(&self, e: &Engine, force: bool, now: DateTime<Utc>) -> usize {
+        let before = self.downloads.load(Ordering::Relaxed);
+        let report = e
+            .refresh_pricing(force, now, |p, etag| self.get(p, etag))
+            .unwrap();
+        assert!(report.errors.is_empty());
+        self.downloads.load(Ordering::Relaxed) - before
+    }
+}
+
+fn feed(e: &Engine, provider: Provider) -> tracti_model::PricingFeed {
+    let mut tables = e.pricing().unwrap().into_iter();
+    tables
+        .find(|t| t.provider == provider)
+        .unwrap()
+        .feed
+        .unwrap()
+}
+
+#[test]
+fn unchanged_catalogs_are_confirmed_without_a_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    let old = Server::new("\"a\"");
+    assert_eq!(old.poll(&e, false, now()), 4);
+    let before = e.pricing().unwrap();
+
+    let later = now() + TimeDelta::hours(1);
+    assert_eq!(old.poll(&e, false, later), 0);
+    let status = feed(&e, Provider::Claude);
+    assert_eq!(status.last_attempt, Some(later));
+    assert_eq!(status.last_success, Some(later));
+    assert!(status.retained_models.is_empty());
+    assert_eq!(model(&e, "claude-test").last_seen, Some(later));
+    let rates = |tables: &[tracti_model::PricingTable]| {
+        let models = tables.iter().flat_map(|t| &t.models);
+        models
+            .map(|m| (m.patterns.clone(), m.rates))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rates(&e.pricing().unwrap()), rates(&before));
+
+    // A new ETag, or an explicit refresh, downloads.
+    let new = Server::new("\"b\"");
+    assert_eq!(new.poll(&e, false, later + TimeDelta::hours(1)), 4);
+    assert_eq!(new.poll(&e, false, later + TimeDelta::hours(2)), 0);
+    assert_eq!(new.poll(&e, true, later + TimeDelta::hours(2)), 4);
+}
+
+#[test]
+fn a_new_model_is_priced_at_the_next_hourly_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut e = other_engine(temp.path(), "");
+    Server::new("\"a\"").poll(&e, false, now());
+    let mut batch = remote_batch("peer", "s", "/w", None);
+    batch.events[0].model = "claude-new".into();
+    e.ingest(&batch).unwrap();
+    assert_eq!(usage_by(&e, &[]).total.unpriced_requests, 1);
+
+    let later = now() + TimeDelta::hours(1);
+    let report = e
+        .refresh_pricing(false, later, |p, etag| {
+            assert_eq!(etag, Some("\"a\""));
+            if p != FeedId::Anthropic {
+                return Ok(Fetched::Unchanged);
+            }
+            let mut shard: Value = serde_json::from_slice(&prices(p)?).unwrap();
+            let mut row = shard["models"]["claude-test"].clone();
+            row["id"] = json!("claude-new");
+            shard["models"]["claude-new"] = row;
+            Ok(Fetched::Body {
+                data: serde_json::to_vec(&shard).unwrap(),
+                etag: Some("\"b\"".into()),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.repriced, 1);
+    assert_eq!(usage_by(&e, &[]).total.unpriced_requests, 0);
+}
+
+#[test]
+fn an_unchanged_catalog_is_downloaded_again_when_its_dated_rates_can_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    let server = Server::new("\"a\"");
+    let midnight: DateTime<Utc> = "2027-01-12T00:00:00Z".parse().unwrap();
+    server.poll(&e, false, midnight - TimeDelta::hours(3));
+    assert_eq!(server.poll(&e, false, midnight - TimeDelta::hours(1)), 0);
+    assert_eq!(model(&e, "gemini-test").rates.input, 3.0);
+    assert_eq!(server.poll(&e, false, midnight), 4);
+    assert_eq!(model(&e, "gemini-test").rates.input, 6.0);
+}
+
+#[test]
+fn an_unchanged_catalog_clears_an_error_but_keeps_retained_quotes_marked() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    let server = Server::new("\"a\"");
+    server.poll(&e, false, now());
+    // The next version of the Google catalog drops gemini-test.
+    let second = now() + TimeDelta::hours(1);
+    e.refresh_pricing(false, second, |p, etag| {
+        if p != FeedId::Google {
+            return server.get(p, etag);
+        }
+        Ok(Fetched::Body {
+            data: shard(
+                "google",
+                "gemini-new",
+                json!({"text":{"input":{"price":2},"output":{"price":10}}}),
+            ),
+            etag: Some("\"a\"".into()),
+        })
+    })
+    .unwrap();
+    let third = second + TimeDelta::hours(1);
+    e.refresh_pricing(false, third, |_, _| Err("unavailable"))
+        .unwrap();
+    assert!(feed(&e, Provider::Antigravity).error.is_some());
+
+    let fourth = third + TimeDelta::minutes(15);
+    assert_eq!(server.poll(&e, false, fourth), 0);
+    let google = feed(&e, Provider::Antigravity);
+    assert_eq!(google.error, None);
+    assert_eq!(google.last_success, Some(fourth));
+    assert_eq!(google.retained_models, ["gemini-test"]);
+    assert_eq!(model(&e, "gemini-test").last_seen, Some(now()));
+    assert_eq!(model(&e, "gemini-new").last_seen, Some(fourth));
+}
+
+#[test]
+fn damaged_quotes_and_new_baselines_are_downloaded_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let e = other_engine(temp.path(), "");
+    let server = Server::new("\"a\"");
+    server.poll(&e, false, now());
+    let key = "pricing:models.dev:v2";
+    let mut raw: Value = serde_json::from_str(&e.store.meta_get(key).unwrap().unwrap()).unwrap();
+    let mut bad = raw["claude"]["prices"]["claude-test"].clone();
+    bad["rates"]["input"] = json!(-1);
+    raw["claude"]["prices"]["claude-bad"] = bad;
+    e.store.meta_set(key, &raw.to_string()).unwrap();
+    let second = now() + TimeDelta::hours(1);
+    assert_eq!(server.poll(&e, false, second), 1);
+
+    let path = temp.path().join("rates.toml");
+    std::fs::write(&path, "[meta]\nprovider = \"codex\"\n").unwrap();
+    let cfg = format!("[pricing]\nfile={path:?}");
+    let third = second + TimeDelta::hours(1);
+    // Another client changes the baseline while the request is in flight.
+    let opened = std::sync::Once::new();
+    e.refresh_pricing(false, third, |_, etag| {
+        assert!(etag.is_some());
+        opened.call_once(|| drop(other_engine(temp.path(), &cfg)));
+        Ok(Fetched::Unchanged)
+    })
+    .unwrap();
+    assert_eq!(feed(&e, Provider::Claude).last_attempt, Some(second));
+    assert_eq!(server.poll(&e, false, third + TimeDelta::seconds(1)), 4);
 }

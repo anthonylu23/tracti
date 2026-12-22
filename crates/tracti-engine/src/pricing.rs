@@ -20,6 +20,8 @@ mod models_dev;
 
 pub use catalog::PricePollReport;
 pub(crate) use models_dev::FeedId;
+#[cfg(test)]
+pub(crate) use models_dev::Fetched;
 pub use tracti_model::{LongContext, PriceRates as Rates};
 
 use anyhow::{Context, Result};

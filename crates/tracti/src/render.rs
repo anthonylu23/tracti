@@ -2,14 +2,14 @@
 
 use crate::fmt;
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use comfy_table::presets::NOTHING;
 use comfy_table::{Cell, CellAlignment, Table};
 use std::collections::HashMap;
 use tracti_engine::ScanReport;
 use tracti_model::{
-    Account, Confidence, DataSource, Dim, Machine, MeterWindow, PlanShare, ProjectSummary, Session,
-    Status, TractiApi, TreeNode, TreeNodeKind, UnresolvedDir, UsageTable,
+    Account, Confidence, DataSource, Dim, Machine, MeterWindow, NodeId, PlanShare, ProjectSummary,
+    Session, Status, TractiApi, TreeNode, TreeNodeKind, UnresolvedDir, UsageQuery, UsageTable,
 };
 
 /// The most characters a project name or id takes in a table; a directory
@@ -194,14 +194,51 @@ pub fn usage(engine: &dyn TractiApi, t: &UsageTable) -> Result<()> {
     }
     if t.total.unpriced_requests > 0 {
         println!(
-            "* {} request(s) use models with no known price; they are excluded from cost (see `tracti pricing`)",
-            t.total.unpriced_requests
+            "* {} request(s) use models with no known price{}; they are excluded from cost (see `tracti pricing`)",
+            t.total.unpriced_requests,
+            unpriced_models(engine, t.query.from, t.query.to, &t.query.filter)
         );
     }
     if t.rows.is_empty() {
         println!("no usage in this range");
     }
     Ok(())
+}
+
+/// Which models the unpriced requests used: ` (gpt-7, claude-x and 2 more)`,
+/// most requests first. Empty if the follow-up query fails: the answer is
+/// already printed.
+pub fn unpriced_models(
+    engine: &dyn TractiApi,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    filter: &[NodeId],
+) -> String {
+    let query = UsageQuery {
+        from,
+        to,
+        group_by: vec![Dim::Model],
+        filter: filter.to_vec(),
+        ..Default::default()
+    };
+    let mut rows = engine.usage(&query).map(|t| t.rows).unwrap_or_default();
+    rows.retain(|r| r.unpriced_requests > 0);
+    rows.sort_by_key(|r| std::cmp::Reverse(r.unpriced_requests));
+    let models: Vec<&str> = rows.iter().map(|r| r.key[&Dim::Model].as_str()).collect();
+    model_list(&models)
+}
+
+fn model_list(models: &[&str]) -> String {
+    const NAMED: usize = 3;
+    match models {
+        [] => String::new(),
+        _ if models.len() <= NAMED => format!(" ({})", models.join(", ")),
+        _ => format!(
+            " ({} and {} more)",
+            models[..NAMED].join(", "),
+            models.len() - NAMED
+        ),
+    }
 }
 
 fn session_label(s: &Session) -> String {
@@ -947,7 +984,7 @@ pub fn schemas() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tracti_model::{PaneInfo, Provider, SessionLaunch, UsageQuery, UsageRow};
+    use tracti_model::{PaneInfo, Provider, SessionLaunch, UsageRow};
 
     #[test]
     fn schema_command_includes_jobs_and_flat_log_and_output_contracts() {
@@ -1016,6 +1053,13 @@ mod tests {
         assert_eq!(names.key(&t, Dim::Pane, ""), "(no pane)");
         assert_eq!(names.key(&t, Dim::Tag, ""), "(untagged)");
         assert_eq!(names.key(&t, Dim::Tag, "team/lane-3"), "team/lane-3");
+    }
+
+    #[test]
+    fn long_lists_of_unpriced_models_are_cut_short() {
+        assert_eq!(model_list(&[]), "");
+        assert_eq!(model_list(&["a", "b", "c"]), " (a, b, c)");
+        assert_eq!(model_list(&["a", "b", "c", "d"]), " (a, b, c and 1 more)");
     }
 
     #[test]

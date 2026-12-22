@@ -51,3 +51,42 @@ fn explicit_local_refresh_conflicts_with_remote_and_no_poll_in_either_order() {
     }
     assert!(!dir.path().join("unused.db").exists());
 }
+
+#[test]
+fn unpriced_models_are_named_below_the_table() {
+    let home = tempfile::tempdir().unwrap();
+    let logs = home.path().join(".claude/projects/p");
+    std::fs::create_dir_all(&logs).unwrap();
+    let line = |id: &str, model: &str| {
+        format!(
+            r#"{{"type":"assistant","sessionId":"s","timestamp":"2026-12-01T00:00:00Z","requestId":"{id}","message":{{"id":"{id}","model":"{model}","usage":{{"input_tokens":10,"output_tokens":1}}}}}}"#
+        )
+    };
+    let lines = [
+        line("1", "claude-next-1"),
+        line("2", "claude-next-2"),
+        line("3", "claude-next-2"),
+        line("4", "claude-opus-5-5"),
+    ];
+    std::fs::write(logs.join("s.jsonl"), lines.join("\n") + "\n").unwrap();
+    for command in ["usage", "efficiency"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tracti"))
+            .env_clear()
+            .env("HOME", home.path())
+            .arg("--db")
+            .arg(home.path().join("test.db"))
+            .arg("--config")
+            .arg(home.path().join("config.toml"))
+            .args(["--machine", "box", "--no-poll", command, "--since", "all"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(
+                "3 request(s) use models with no known price (claude-next-2, claude-next-1);"
+            ),
+            "{command}: {text} {:?}",
+            out.stderr
+        );
+    }
+}

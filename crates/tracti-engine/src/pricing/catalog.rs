@@ -2,7 +2,7 @@
 //! fingerprint change together. Imported and scanned events read the same
 //! snapshot under their write lock, even in a long-lived second engine.
 
-use super::models_dev::{self, Quote};
+use super::models_dev::{self, Fetched, Quote};
 use super::{BUILTIN, FeedId, ModelPrice, PriceBook, Rates};
 use crate::{Engine, PRICING_FP_KEY};
 use anyhow::{Result, ensure};
@@ -23,11 +23,22 @@ struct Feed {
     last_success: Option<DateTime<Utc>>,
     error: Option<String>,
     prices: Prices,
+    /// The ETag of the last accepted download and when it was made. Both
+    /// are absent in databases last written by v0.1.7 or older.
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    downloaded: Option<DateTime<Utc>>,
 }
 
 type Catalog = BTreeMap<FeedId, Feed>;
 type Prices = BTreeMap<String, Quote>;
-type Download = Result<Prices, &'static str>;
+type Download = Result<Update, &'static str>;
+
+enum Update {
+    Unchanged,
+    Prices(Prices, Option<String>),
+}
 
 // Bound retained IDs across refreshes as well as the number of terms in
 // the efficiency query's SQL expression for prompt-size tiers.
@@ -54,9 +65,28 @@ impl Feed {
         let wait = if self.error.is_some() {
             TimeDelta::minutes(15)
         } else {
-            TimeDelta::hours(24)
+            TimeDelta::hours(1)
         };
         self.last_attempt.is_none_or(|t| t > now || now - t >= wait)
+    }
+
+    /// The ETag to send, if an unchanged catalog would mean unchanged
+    /// prices. Rates can have a start date and only the ones in effect are
+    /// stored, so the first check of each UTC day downloads the catalog.
+    fn validator(&self, now: DateTime<Utc>) -> Option<String> {
+        self.etag
+            .clone()
+            .filter(|_| self.downloaded.map(|t| t.date_naive()) == Some(now.date_naive()))
+    }
+
+    /// The catalog still has every quote it had at the last success. Quotes
+    /// retained from before that stay retained.
+    fn confirm(&mut self, now: DateTime<Utc>) {
+        for quote in self.prices.values_mut() {
+            if Some(quote.last_seen) == self.last_success {
+                quote.last_seen = now;
+            }
+        }
     }
 
     fn merge(
@@ -246,8 +276,13 @@ impl Engine {
             if !within_limits(&feed.prices) {
                 continue;
             }
+            let stored = feed.prices.len();
             feed.prices
                 .retain(|id, quote| models_dev::valid_id(provider, id) && quote.valid());
+            if feed.prices.len() != stored {
+                // Only a full download can restore the dropped quotes.
+                feed.etag = None;
+            }
             if !feed.prices.is_empty() || feed.error.is_some() {
                 catalog.insert(provider, feed);
             }
@@ -301,6 +336,9 @@ impl Engine {
                 // An upgraded snapshot can have more complete coverage than
                 // entries accepted by an older build.
                 for (&feed_id, feed) in &mut catalog {
+                    // Quotes are accepted against the baseline: read the
+                    // whole catalog again at the next check.
+                    feed.etag = None;
                     feed.prices.retain(|id, quote| {
                         PriceBook::snapshot()
                             .lookup_in(feed_id.provider(), id)
@@ -325,14 +363,14 @@ impl Engine {
     /// Check all public provider catalogs when due. Never called by
     /// opening an engine, a hook, an export or a remote read.
     pub fn poll_pricing(&self, force: bool) -> Result<PricePollReport> {
-        self.poll_pricing_with(force, Utc::now(), models_dev::fetch)
+        self.refresh_pricing(force, Utc::now(), models_dev::fetch)
     }
 
-    pub(crate) fn poll_pricing_with(
+    pub(crate) fn refresh_pricing(
         &self,
         force: bool,
         now: DateTime<Utc>,
-        fetch: impl Fn(FeedId) -> Result<Vec<u8>, &'static str> + Sync,
+        fetch: impl Fn(FeedId, Option<&str>) -> Result<Fetched, &'static str> + Sync,
     ) -> Result<PricePollReport> {
         if !force && !self.config.pricing.auto_refresh {
             return Ok(PricePollReport::default());
@@ -357,7 +395,14 @@ impl Engine {
         report
     }
 
-    fn claim_refresh(&self, force: bool, now: DateTime<Utc>, stamp: &str) -> Result<Vec<FeedId>> {
+    /// The catalogs to check, each with the ETag to send. An explicit
+    /// refresh always downloads.
+    fn claim_refresh(
+        &self,
+        force: bool,
+        now: DateTime<Utc>,
+        stamp: &str,
+    ) -> Result<Vec<(FeedId, Option<String>)>> {
         self.store.tx_shared(|tx| {
             if let Some(start) = self
                 .store
@@ -373,6 +418,10 @@ impl Engine {
                 .iter()
                 .map(|&(id, _, _)| id)
                 .filter(|p| force || catalog.get(p).is_none_or(|feed| feed.due(now)))
+                .map(|p| {
+                    let feed = catalog.get(&p).filter(|_| !force);
+                    (p, feed.and_then(|feed| feed.validator(now)))
+                })
                 .collect();
             if !due.is_empty() {
                 tx.meta_set(LEASE, stamp)?;
@@ -399,8 +448,25 @@ impl Engine {
             previous.files.truncate(BUILTIN.len());
             for (feed_id, result) in results {
                 let feed = catalog.entry(feed_id).or_default();
+                if matches!(result, Ok(Update::Unchanged)) && feed.etag.is_none() {
+                    // Another client changed the baseline during the request.
+                    // The feed stays due and is downloaded at the next check.
+                    continue;
+                }
                 feed.last_attempt = Some(now);
-                match result.and_then(|prices| feed.merge(feed_id.provider(), prices, &previous)) {
+                let accepted = result.and_then(|update| match update {
+                    Update::Unchanged => {
+                        feed.confirm(now);
+                        Ok(())
+                    }
+                    Update::Prices(prices, etag) => {
+                        feed.merge(feed_id.provider(), prices, &previous)?;
+                        feed.etag = etag;
+                        feed.downloaded = Some(now);
+                        Ok(())
+                    }
+                });
+                match accepted {
                     Ok(()) => {
                         feed.last_success = Some(now);
                         feed.error = None;
@@ -421,16 +487,21 @@ impl Engine {
 
 /// No database locks are held during network access or response parsing.
 fn download(
-    due: Vec<FeedId>,
+    due: Vec<(FeedId, Option<String>)>,
     now: DateTime<Utc>,
-    fetch: &(impl Fn(FeedId) -> Result<Vec<u8>, &'static str> + Sync),
+    fetch: &(impl Fn(FeedId, Option<&str>) -> Result<Fetched, &'static str> + Sync),
 ) -> Vec<(FeedId, Download)> {
     std::thread::scope(|scope| {
         let workers: Vec<_> = due
             .into_iter()
-            .map(|p| {
+            .map(|(p, etag)| {
                 let task = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    fetch(p).and_then(|bytes| models_dev::parse(p, &bytes, now))
+                    match fetch(p, etag.as_deref())? {
+                        Fetched::Unchanged => Ok(Update::Unchanged),
+                        Fetched::Body { data, etag } => {
+                            Ok(Update::Prices(models_dev::parse(p, &data, now)?, etag))
+                        }
+                    }
                 });
                 (p, task)
             })
