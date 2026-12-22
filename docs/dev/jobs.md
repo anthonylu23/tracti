@@ -2,10 +2,10 @@
 
 [CPU jobs](../jobs.md) support local execution and an opt-in remote
 candidate on Linux. The worker and scheduler are independently opt-in.
-The previous transport was reviewed and used once on a real second
-machine through Tailscale SSH. The dedicated TLS listener has been
-reviewed independently and has yet to run on a real second machine.
-Keep remote execution disabled pending that qualification.
+The dedicated TLS listener has been reviewed independently and has run
+once between two real machines, with the worker reached through
+Tailscale SSH. See [Qualification boundary](#qualification-boundary)
+for what that run did not cover.
 GPU launches remain out of scope. `tracti_model::jobs`
 owns the API types and paths. `tracti schema` includes job, output, artifact
 and protocol types. Job interfaces use `JobsApi`, independently of
@@ -599,11 +599,19 @@ peers, capacity and shutdown, authorization, interrupted replies, chunk
 replay, worker failures, stalled maintenance, enrollment replacement,
 SSH deadline expiry, classified loss evidence and queue recovery. The
 opt-in BusyBox path uses local Docker with the same loopback and SSH
-substitute. The earlier real-machine run used Tailscale SSH and the
-previous transport. The independently reviewed TLS listener has yet to
-run on a real second machine. OpenSSH forced-command confinement,
-shared or tagged devices, an off-network worker and GPU execution
-remain untested on real machines.
+substitute. Two real-machine runs used an orchestrator and client on one Linux
+machine and a worker and second client on another, with the worker
+reached through Tailscale SSH: the first on the previous transport, the
+second on the independently reviewed TLS listener. The second covered
+registration by tailnet name, address and short name with the real
+owner check, refusals of TLS 1.2, plain HTTP and missing or wrong
+bearers, an impostor on the jobs port with another certificate, bearer
+and certificate rotation, restarts with jobs running, and a trace-level
+search for the bearer and key. OpenSSH forced-command confinement, a
+caller from another login or a shared or tagged device, a server
+started before its tailnet address exists, an off-network worker, the
+desktop app against a real listener and GPU execution remain untested
+on real machines.
 
 ## Inputs and identity
 

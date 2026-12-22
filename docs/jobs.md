@@ -11,10 +11,10 @@ and stops containers on its own machine, within its policy. A worker that
 has joined a queue appears in it as a *node*. Start on one machine and
 run every step as the same Unix user. GPU launches are not available.
 
-The previous transport was reviewed and used once on a second machine
-through Tailscale SSH. The jobs listener uses pinned TLS. It was
-reviewed independently and has yet to run on a real second machine. See
-[More than one machine](#more-than-one-machine).
+The jobs listener uses pinned TLS. It was reviewed independently and
+has run once between two real machines, with the worker reached through
+Tailscale SSH. See [More than one machine](#more-than-one-machine) for
+what that run did not cover.
 
 ## Set up
 
@@ -481,9 +481,13 @@ Prefix each command in this section with `tracti jobs`.
 
 ## More than one machine
 
-**Keep remote execution disabled until the reviewed TLS listener has
-been qualified on a real second machine.** Tests of this listener use
-loopback and stand-ins for SSH and Tailscale.
+**Remote execution is new.** The TLS listener was reviewed
+independently and has run once between two real machines, with the
+worker reached through Tailscale SSH. That run did not cover OpenSSH
+with the forced command, a caller from another Tailscale login or from
+a shared or tagged device, a worker that is off the network, or the
+desktop app. The automated tests use loopback and stand-ins for SSH and
+Tailscale. Start with jobs you can afford to rerun.
 
 The orchestrator owns the queue. A client packages files locally and
 connects directly to the orchestrator over HTTPS. Only the orchestrator
