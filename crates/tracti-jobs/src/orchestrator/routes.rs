@@ -72,11 +72,12 @@ impl Orchestrator {
         ssh: &str,
         node: Option<&JobNode>,
     ) -> Option<Arc<dyn Worker>> {
-        let Some(local) = &self.local else {
-            return self.workers.get(name).cloned();
-        };
+        // Only Linux has process-backed routes. Other targets use the
+        // injected worker map, keyed solely by node name.
+        #[cfg(not(target_os = "linux"))]
+        let _ = (ssh, node);
         #[cfg(target_os = "linux")]
-        {
+        if let Some(local) = &self.local {
             let lease = node.map(|n| crate::process::Lease(self.store.clone(), n.clone()));
             if ssh == "local" {
                 let mut worker =
@@ -101,8 +102,9 @@ impl Orchestrator {
                 let link = links.entry(node.generation).or_insert_with(make);
                 return Some(link.clone());
             }
+            return None;
         }
-        None
+        self.workers.get(name).cloned()
     }
 
     pub(super) fn probe(&self, node: &mut JobNode) -> ApiResult<()> {
