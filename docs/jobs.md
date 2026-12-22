@@ -434,8 +434,12 @@ Prefix each command in this section with `tracti jobs`.
   received. A time up to 5 seconds ahead of this machine's clock shows as
   `0s ago`; further ahead shows as `clock skew`. In JSON,
   `probe.observed_at` gives its receipt time. Even a blocked worker can
-  have an old inventory. Until the first inventory, you may see a last
-  contact from enrollment and `unknown` for every check. An individual
+  have an old inventory. Adding a node wakes the scheduler to check it,
+  even with an empty queue. If you enroll locally with no scheduler
+  running, the CLI saves the enrollment. The first inventory waits for
+  `tracti serve` with scheduling enabled or a foreground `run --local`.
+  Until it succeeds, you may see a last contact from enrollment,
+  `unknown` for the checks and `?` for the pool. An individual
   check stays unknown if the worker omitted it. Use `nodes probe` for a
   live check, and read each result separately. A worker whose two remote
   request slots are both in use reports `unreachable` for that probe.

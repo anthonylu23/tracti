@@ -73,7 +73,7 @@ code.mkdir()
 (server / 'jobs.toml').write_text(f"""[orchestrator]
 enabled=true
 controller_id='{controller}'
-tick_ms=150
+tick_ms={30000 if scenario=="first" else 150}
 max_queued_per_submitter={1 if scenario=="fake" else 32}
 retention_secs={0 if scenario=='stalls' else 604800}
 """)
@@ -1114,7 +1114,7 @@ try:
         call('nodes', 'add', 'box', '--ssh=' + bad, status=1)
     if scenario == 'restart':
         reuse_archives()
-    if scenario == 'prewrite':
+    if scenario in ('first', 'prewrite'):
         (one / 'hold').touch()
     if scenario == 'replace':
         (one / 'old').touch()
@@ -1122,6 +1122,22 @@ try:
         (advice if scenario == 'advice' else diagnostics)()
         sys.exit(0)
     api('nodes', 'add', 'main', '--ssh', 'user@one', trace=True)
+    if scenario == 'first':
+        end = time.monotonic() + 5
+        while not (one / 'held').exists():
+            assert time.monotonic() < end, 'no inventory request after enrollment'
+            time.sleep(.02)
+        row = api('nodes')[0]
+        assert 'probe' not in row and 'capacity' not in row
+        time.sleep(.1)  # Keep Inspect outstanding beyond the fleet grace period.
+        (one / 'hold').unlink()
+        while 'capacity' not in (row := api('nodes')[0]):
+            assert time.monotonic() < end, 'completed inventory still waiting for a tick'
+            time.sleep(.05)
+        assert row['probe']['observed_at'] and row['capacity']['cpus'] == 1
+        assert row['probe']['nvidia_runtime_registered'] is False
+        assert b'ago' in call('nodes').stdout
+        sys.exit(0)
     if scenario == 'table':
         table()
         sys.exit(0)

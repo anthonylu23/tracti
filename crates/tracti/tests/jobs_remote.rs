@@ -79,3 +79,8 @@ fn tailscale_ssh_advice_follows_the_resolved_destination() {
 fn remote_table_distinguishes_last_inventory_from_a_live_probe() {
     run("table");
 }
+
+#[test]
+fn enrollment_publishes_first_inventory_before_periodic_tick() {
+    run("first");
+}

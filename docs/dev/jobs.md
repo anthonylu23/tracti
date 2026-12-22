@@ -547,7 +547,11 @@ another worker request or affect placement. An identical add can return
 the existing row without a handshake.
 
 Passive `nodes` reads the last successful inventory for each current
-enrollment. The scheduler records the queue receipt time in
+enrollment. Committing a new enrollment wakes the scheduler. The first
+successful background inspection also wakes it after sending the result,
+so a reply outside the fleet grace period need not wait for a periodic tick.
+Only the scheduler commits the sample after the usual enrollment and
+removal checks. The scheduler records the queue receipt time in
 `probe.observed_at` and `last_contact`. The CLI shows the age or flags
 clock skew. Reachability describes that sample even after a later
 failure. Live probes omit `observed_at`, replace the stored facts only
