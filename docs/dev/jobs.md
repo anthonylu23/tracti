@@ -716,9 +716,10 @@ serializes queue publication and eviction. Verify SHA-256, sync and
 rename under `snapshots/`. The worker uses a separate lock per digest.
 
 A tick probes `HasArtifact` and sends missing archives through bounded
-`PutArtifact` calls, once per eligible worker and digest per tick. Only
-staged snapshots can enter the reservation transaction. Transfer failure
-or interruption leaves the job queued with no launch attempt.
+`PutArtifact` calls, once per eligible worker and digest per tick. Include
+workers where draining current reservations would let the job fit.
+Select only workers that staged the snapshot. A failed or interrupted
+transfer on one worker leaves other staged workers eligible.
 
 Before staging, expire archives at the greater of retention and 60 seconds
 unless a job still references them for dispatch or collection. Recheck
@@ -793,8 +794,8 @@ reconciliation. If the number of removed job tombstones changed during
 inspection, discard the sample and retry on the next wake or tick.
 Reconcile outstanding attempts and re-read the queue, enrollment
 generations, drain status and reservations before choosing placements in
-stable order. A staging skip joins the waiting set on each fitting node,
-so later dispatches count toward the bypass limit. Validate each complete
+stable order. A snapshot job earns bypass protection only on nodes
+where staging succeeded and draining reservations would let it run. Validate each complete
 launch envelope and commit reservations **before sending any launch**.
 
 Each prepared launch has a durable `unsent` row in that transaction.

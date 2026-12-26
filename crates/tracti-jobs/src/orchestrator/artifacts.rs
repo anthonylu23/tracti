@@ -247,8 +247,15 @@ impl Orchestrator {
                 continue;
             };
             let hash = &artifact.sha256;
-            for (node, _) in
-                schedule::options(&record.job.resolved.spec, &nodes, fleet, &records).fits
+            // A resource wait earns bypass protection only if the snapshot
+            // is ready on that worker too.
+            let options =
+                schedule::options(&record.job.resolved.spec, &nodes, fleet, &records, None);
+            for node in options
+                .fits
+                .into_iter()
+                .map(|(node, _)| node)
+                .chain(options.can_drain)
             {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;

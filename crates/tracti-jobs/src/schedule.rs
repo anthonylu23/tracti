@@ -73,7 +73,7 @@ pub(crate) struct Options<'a> {
     pub fits: Vec<(&'a JobNode, Reservation)>,
     reason: PendingReason,
     /// Nodes on which draining current reservations would suffice.
-    can_drain: Vec<String>,
+    pub can_drain: Vec<&'a JobNode>,
 }
 
 impl Options<'_> {
@@ -107,6 +107,7 @@ pub(crate) fn options<'a>(
     nodes: &'a [JobNode],
     fleet: &Fleet,
     records: &[Record],
+    required: Option<&SourceArtifact>,
 ) -> Options<'a> {
     let mut out = Options {
         fits: vec![],
@@ -144,6 +145,22 @@ pub(crate) fn options<'a>(
                 continue;
             }
         };
+        // A missing or failed transfer cannot be fixed by draining the node.
+        // A concurrent submission may have missed this staging pass.
+        if let Some(artifact) = required {
+            match sample.artifacts.get(&artifact.sha256) {
+                Some(Ok(())) => (),
+                result => {
+                    out.consider(
+                        result
+                            .copied()
+                            .and_then(Result::err)
+                            .unwrap_or(PendingReason::AwaitingTick),
+                    );
+                    continue;
+                }
+            }
+        }
         let held = records
             .iter()
             .filter_map(Record::active)
@@ -183,7 +200,7 @@ pub(crate) fn options<'a>(
                     }
                 }
                 if admit(spec, &inv.capabilities, &drained, &[]).is_ok() {
-                    out.can_drain.push(name.clone());
+                    out.can_drain.push(node);
                 }
             }
         }
@@ -256,7 +273,13 @@ pub(crate) fn schedule<'a>(
     let mut waiting = BTreeMap::<String, Vec<usize>>::new();
     for i in order(records, cursors, settings.bypass_limit) {
         let job = &records[i].job;
-        let candidates = options(&job.resolved.spec, nodes, fleet, records);
+        let candidates = options(
+            &job.resolved.spec,
+            nodes,
+            fleet,
+            records,
+            job.resolved.artifact.as_ref(),
+        );
         if candidates.pending() == Some(PendingReason::NoEligibleNode) {
             records[i].job.pending = candidates.pending();
             continue;
@@ -282,28 +305,11 @@ pub(crate) fn schedule<'a>(
             if reason != PendingReason::AwaitingTick {
                 records[i].job.pending = Some(reason);
             }
-            for name in candidates.can_drain {
-                waiting.entry(name).or_default().push(i);
+            for candidate in candidates.can_drain {
+                waiting.entry(candidate.name.clone()).or_default().push(i);
             }
             continue;
         };
-        if let Some(artifact) = &job.resolved.artifact {
-            // A concurrent submission (or newly freed capacity) may have
-            // missed staging. Leave it queued until the next inspection.
-            let staged = fleet[&node.name].artifacts.get(&artifact.sha256);
-            if !matches!(staged, Some(Ok(()))) {
-                for (candidate, _) in &candidates.fits {
-                    waiting.entry(candidate.name.clone()).or_default().push(i);
-                }
-                records[i].job.pending = Some(
-                    staged
-                        .copied()
-                        .and_then(Result::err)
-                        .unwrap_or(PendingReason::AwaitingTick),
-                );
-                continue;
-            }
-        }
         for &j in waiting.get(&node.name).into_iter().flatten() {
             records[j].job.bypasses = records[j].job.bypasses.saturating_add(1);
         }

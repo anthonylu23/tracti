@@ -415,6 +415,8 @@ on workers, age out under the retention setting. Cleanup runs on
 scheduler ticks and when the worker checks its inventory. Active jobs keep
 their snapshots. Published archives, worker trees and partial uploads all
 get at least one minute of grace, even with `retention_secs = 0`. If the
+transfer fails on one worker, the scheduler can still use another that
+has the snapshot. A failed transfer does not hold up unrelated jobs. If a
 worker loses a staged snapshot (one already copied to it) before it
 creates the container, the scheduler stages it again. These retries count
 against `max_launch_refusals`, together with capacity refusals. There is

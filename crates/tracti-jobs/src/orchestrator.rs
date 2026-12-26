@@ -1357,13 +1357,18 @@ impl JobsApi for Orchestrator {
             }
             Ok((nodes, records))
         })?;
-        let options = schedule::options(&resolved.spec, &nodes, &fleet, &records);
+        let options = schedule::options(&resolved.spec, &nodes, &fleet, &records, None);
         let excluded = nodes
             .iter()
             .filter_map(|node| {
-                let reason =
-                    schedule::options(&resolved.spec, std::slice::from_ref(node), &fleet, &records)
-                        .pending()?;
+                let reason = schedule::options(
+                    &resolved.spec,
+                    std::slice::from_ref(node),
+                    &fleet,
+                    &records,
+                    None,
+                )
+                .pending()?;
                 Some((node.name.clone(), reason))
             })
             .collect();

@@ -111,6 +111,16 @@ impl Worker for Observed {
     }
 }
 
+fn settings() -> OrchestratorSettings {
+    OrchestratorSettings {
+        controller_id: "test".into(),
+        max_queued_per_submitter: 8,
+        max_running_per_submitter: 4,
+        bypass_limit: 2,
+        max_launch_refusals: 1,
+    }
+}
+
 fn setup() -> (
     tempfile::TempDir,
     Arc<TestWorker>,
@@ -123,13 +133,7 @@ fn setup() -> (
     let observed = Arc::new(Observed(w.clone(), faults.clone())) as Arc<dyn Worker>;
     let q = Orchestrator::open(
         dir.path(),
-        OrchestratorSettings {
-            controller_id: "test".into(),
-            max_queued_per_submitter: 8,
-            max_running_per_submitter: 4,
-            bypass_limit: 2,
-            max_launch_refusals: 1,
-        },
+        settings(),
         [("node".into(), observed)].into(),
         clock(),
     )
@@ -422,7 +426,59 @@ fn snapshot(q: &Orchestrator, key: &str) -> SubmitJob {
 }
 
 #[test]
-fn completed_slot_goes_to_the_earlier_snapshot_and_failed_staging_counts_bypasses() {
+fn snapshot_uses_the_first_worker_that_staged_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = worker();
+    let b = worker();
+    let faults = Arc::new(Faults::default());
+    faults.fail_upload.store(true, SeqCst);
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [
+            (
+                "a".into(),
+                Arc::new(Observed(a.clone(), faults.clone())) as Arc<dyn Worker>,
+            ),
+            ("b".into(), b.clone() as Arc<dyn Worker>),
+        ]
+        .into(),
+        clock(),
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        q.add_node(&JobNodeInput {
+            name: name.into(),
+            ssh: format!("user@{name}"),
+            command: None,
+        })
+        .unwrap();
+    }
+    let id = q.submit(&snapshot(&q, "source")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(faults.chunks.load(SeqCst), 1);
+    assert_eq!((a.starts(), b.starts()), (0, 1));
+    assert_eq!(q.get(id).unwrap().attempts[0].node, "b");
+}
+
+#[test]
+fn only_staged_snapshots_earn_protection_while_reservations_drain() {
+    for fail in [false, true] {
+        let (_dir, _w, f, q) = setup();
+        q.submit(&request("holder")).unwrap();
+        q.tick().unwrap();
+        let mut big = snapshot(&q, "big");
+        big.spec.resources.cpus = 4;
+        let id = q.submit(&big).unwrap().id;
+        f.fail_upload.store(fail, SeqCst);
+        q.submit(&request("small")).unwrap();
+        q.tick().unwrap();
+        assert_eq!(q.get(id).unwrap().job.bypasses, u32::from(!fail));
+    }
+}
+
+#[test]
+fn a_ready_snapshot_keeps_its_turn_but_failed_staging_never_blocks_other_jobs() {
     let (_dir, w, f, q) = setup();
     let full = |mut r: SubmitJob| {
         r.spec.resources.cpus = 4;
@@ -464,15 +520,10 @@ fn completed_slot_goes_to_the_earlier_snapshot_and_failed_staging_counts_bypasse
             0,
         );
         q.tick().unwrap();
-        assert_eq!(q.get(blocked).unwrap().job.bypasses, i.min(2));
-        assert_eq!(
-            q.get(later).unwrap().job.state,
-            if i < 3 {
-                JobState::Running
-            } else {
-                JobState::Queued
-            }
-        );
+        let job = q.get(blocked).unwrap().job;
+        assert_eq!(job.pending, Some(PendingReason::ArtifactMissing));
+        assert_eq!(job.bypasses, 0);
+        assert_eq!(q.get(later).unwrap().job.state, JobState::Running);
         active = later;
     }
     assert_eq!(f.uploads.load(SeqCst), 1);
