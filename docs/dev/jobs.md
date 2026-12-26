@@ -584,7 +584,7 @@ finishes. Background work retains the scheduler lock. Explicit plan and
 probe requests also query workers concurrently. A plan contacts only
 workers named in placement when that list is nonempty.
 
-Only `PutArtifact`, `ReadOutput` and `Logs` share a serial session per
+Only `PutArtifact`, `ReadOutput`, `Logs` and `InventoryPage` share a serial session per
 handle and generation. Retire it at 256 requests or 15 seconds idle.
 A bounded queue admits eight waiting frames. One deadline covers
 admission, transmission, response and at most one replay of the same
@@ -1142,8 +1142,7 @@ Check node names during enrollment and placement validation. Reject
 oversized identifiers and device lists in Hello or inventory as protocol
 errors before the worker can influence placement, provisional reservations
 or bypass counts. The controller still checks the complete launch frame
-before dispatch. Malformed and oversized frames are protocol errors. Fail
-an oversized inventory as a whole. The worker bounds manifests before
+before dispatch. Malformed and oversized frames are protocol errors. Reject an incomplete inventory as a whole. The worker bounds manifests before
 encoding the response. Check frame size before decoding. Log, artifact
 and output byte fields use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
 artifact limit apply to decoded bytes. Offsets, file sizes and digests
@@ -1171,7 +1170,23 @@ also refer to the original bytes.
   an exited or collected attempt. Outputs belong to the job and persist
   across attempts. A new attempt requires the same spec digest as earlier
   runs and cannot overlap a live or unresolved attempt of the same job.
-- Inspect returns all owned containers. Wait accepts at most 5 seconds.
+- Inspect returns all owned containers. If compact Inventory JSON exceeds
+  1 MiB minus 256 bytes, the worker freezes those bytes and sends the
+  first page. Each `InventoryPage` returns 767 KiB before base64 encoding,
+  except for a shorter last page. Every page fits one 1 MiB frame. The
+  agent checks enrollment on each request. The Docker worker keeps the
+  four most recent distinct large snapshots as disposable files under
+  `inventory/` in its private state. The fake keeps four in memory.
+  The controller requires consecutive offsets, a constant length, the
+  same snapshot SHA-256 on each page and a matching hash on reassembly.
+  Limit the whole transfer to 2 MiB plus 1 KiB and the serialized
+  reservation size per attempt recorded on this worker. Each retained
+  exit fits its own allowance. There is no fixed exit count limit.
+  Memory and transfer time still grow with the inventory.
+  Missing pages, eviction or changed identity fail the entire sample.
+  Use the original event boundary and the final page's clock and receipt.
+  Check identities and missing containers as for a single frame.
+- Wait accepts at most 5 seconds.
   Stop and Fence accept at most 300 seconds of grace. Both serialize with
   launch and prevent late starts. Stop refuses to infer an outcome for a
   vanished, previously started container. Fence can confirm its absence
@@ -1385,7 +1400,9 @@ the outcome of an operation already submitted to Docker.
 
 `docker ps` always filters by both `tracti.worker` and `tracti.controller`.
 The worker verifies those labels again in the listing before using a
-full 64-digit hex id. Inspect must confirm the id, owner labels,
+full 64-digit hex id. Bound each listing row to 1 MiB. Inspect in
+  groups of at most 64 IDs, matching each returned row to its requested
+  ID. If the command fails, check each ID separately. Inspect must confirm the id, owner labels,
 `tracti.job`, `tracti.attempt`, `tracti.digest`, expected name and journal
 entry. A single-attempt lookup also filters by job and attempt. If
 inspection exits unsuccessfully, a fresh owner-filtered listing must

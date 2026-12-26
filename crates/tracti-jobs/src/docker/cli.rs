@@ -358,17 +358,38 @@ impl Cli<'_> {
             cmd.arg(format!("--filter=label=tracti.job={}", target.job.0))
                 .arg(format!("--filter=label=tracti.attempt={}", target.number));
         }
-        let out = run(cmd.args(["--format", PS]), VERIFY)?;
-        let mut ids = Vec::new();
-        for line in std::str::from_utf8(&out)?.lines() {
-            let (id, worker, controller): (String, String, String) = serde_json::from_str(line)?;
-            ensure!(
-                valid_digest(&id)
-                    && worker == self.journal.worker_id
-                    && controller == self.controller()
-            );
-            ids.push(id);
-        }
+        // Bound each row, not the combined size of all retained exits.
+        let (status, ids) = process::stdout(
+            cmd.args(["--format", PS]),
+            process::deadline(VERIFY),
+            |pipe| {
+                use std::io::{BufRead, BufReader, Read};
+                let mut reader = BufReader::new(pipe);
+                let mut ids = Vec::new();
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    let n = reader
+                        .by_ref()
+                        .take(MAX_FRAME_BYTES as u64 + 1)
+                        .read_until(b'\n', &mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    ensure!(n <= MAX_FRAME_BYTES && line.last() == Some(&b'\n'));
+                    let (id, worker, controller): (String, String, String) =
+                        serde_json::from_slice(&line)?;
+                    ensure!(
+                        valid_digest(&id)
+                            && worker == self.journal.worker_id
+                            && controller == self.controller()
+                    );
+                    ids.push(id);
+                }
+                Ok(ids)
+            },
+        )?;
+        ensure!(status.success());
         Ok(ids)
     }
 
@@ -581,12 +602,41 @@ impl Cli<'_> {
 
     pub fn inventory(&self, target: Option<AttemptId>) -> Result<BTreeMap<AttemptId, Owned>> {
         let mut all = BTreeMap::new();
-        for id in self.ids(target)? {
-            let Some(item) = self.inspect_if_present(&id)? else {
-                continue;
-            };
+        let mut insert = |item: Owned| -> Result<()> {
             ensure!(target.is_none_or(|attempt| attempt == item.container.attempt));
             ensure!(all.insert(item.container.attempt, item).is_none());
+            Ok(())
+        };
+        // Thousands of retained exits must not mean thousands of processes
+        // within one Inspect deadline. Verify the full ID on every row.
+        for ids in self.ids(target)?.chunks(64) {
+            if ids.len() > 1
+                && let Ok(bytes) = run(
+                    self.command("container")?
+                        .args(["inspect", "--format", INSPECT])
+                        .args(ids),
+                    VERIFY,
+                )
+            {
+                let mut rows = std::str::from_utf8(&bytes)?.lines();
+                for id in ids {
+                    let row = rows
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("missing inspection"))?;
+                    if let Some(item) = self.verify_or_retire(row.as_bytes(), id)? {
+                        insert(item)?;
+                    }
+                }
+                ensure!(rows.next().is_none());
+            } else {
+                // A concurrent removal can fail the whole batch. The single
+                // lookup independently verifies absence before skipping an ID.
+                for id in ids {
+                    if let Some(item) = self.inspect_if_present(id)? {
+                        insert(item)?;
+                    }
+                }
+            }
         }
         Ok(all)
     }

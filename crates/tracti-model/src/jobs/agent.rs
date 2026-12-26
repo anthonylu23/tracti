@@ -11,6 +11,8 @@ pub const MAX_FRAME_BYTES: usize = 1 << 20;
 pub const MAX_IDENTIFIER_BYTES: usize = 128;
 /// Even fully escaped, 512 device ids leave room for the 512 KiB spec.
 pub const MAX_GPU_DEVICES: usize = 512;
+/// Leave space for base64 expansion and the page envelope.
+pub const INVENTORY_PAGE_BYTES: usize = 768 * 1024 - 1024;
 pub const MAX_CHUNK_BYTES: u32 = 64 << 10;
 pub const MAX_ARTIFACT_BYTES: u64 = 50 << 20;
 pub const MAX_WAIT_MS: u32 = 5_000;
@@ -165,6 +167,11 @@ pub enum AgentCommand {
     Hello,
     Enroll,
     Inspect,
+    /// Continue a single immutable Inspect snapshot by its SHA-256.
+    InventoryPage {
+        snapshot: String,
+        offset: u64,
+    },
     /// Admit with fresh evidence, create and start under one worker lock.
     Launch(Box<Launch>),
     Wait {
@@ -292,6 +299,18 @@ pub enum AgentReply {
     Hello(Capabilities),
     Enrolled,
     Inventory(Inventory),
+    /// Compact Inventory JSON, split only when it cannot fit a single frame.
+    InventoryPage {
+        snapshot: String,
+        offset: u64,
+        total: u64,
+        #[serde(
+            serialize_with = "payload::serialize",
+            deserialize_with = "payload::inventory"
+        )]
+        #[schemars(with = "String", extend("contentEncoding" = "base64"))]
+        bytes: Vec<u8>,
+    },
     Launched {
         container: Container,
         evidence: AdmissionEvidence,

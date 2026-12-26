@@ -1007,3 +1007,158 @@ fn pinned_plan_does_not_inspect_unselected_workers() {
     assert_eq!(plan.candidates, ["b"]);
     assert_eq!(plan.excluded["a"], PendingReason::Unreachable);
 }
+
+#[test]
+fn retained_exits_do_not_hide_live_missing_or_dispatchable_jobs() {
+    let (dir, w, q) = setup();
+    let first = q.submit(&request("short")).unwrap().id;
+    w.next_launch(LaunchFault::FastExit(0));
+    q.tick().unwrap();
+    let d = q.get(first).unwrap();
+    // Duplicate the durable completion rather than driving thousands of
+    // scheduling passes. Populate the worker via ordinary fast launches.
+    const FINISHED: u64 = 4096;
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch(&format!(r#"
+        WITH RECURSIVE ids(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM ids WHERE n<{FINISHED})
+        INSERT INTO jobs(id,submitter,idem,resolved,context,submitted,state,pending,bypasses)
+        SELECT n,submitter,'done-'||n,resolved,context,submitted,state,pending,bypasses FROM ids,jobs WHERE id=1;
+        INSERT INTO attempts SELECT j.id,a.number,a.node,a.worker_id,a.reservation,a.state,a.dispatched,
+            a.started,a.code,a.oom,a.finished,a.refusal,a.fence_pending,a.oom_evidence
+            FROM jobs j,attempts a WHERE j.id>1 AND a.job=1;
+    "#)).unwrap();
+    for n in 2..=FINISHED {
+        w.next_launch(LaunchFault::FastExit(0));
+        let reply = w
+            .call(AgentRequest {
+                protocol: JOBS_AGENT_PROTOCOL,
+                controller_id: "owner".into(),
+                worker_id: Some(w.worker_id()),
+                request_id: n,
+                command: AgentCommand::Launch(Box::new(Launch {
+                    attempt: attempt(JobId(n)),
+                    resolved: d.job.resolved.clone(),
+                    reservation: d.attempts[0].reservation.clone(),
+                })),
+            })
+            .unwrap();
+        assert!(matches!(reply.reply, AgentReply::Launched { .. }));
+    }
+    let next = q.submit(&request("live")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+    let other = q.submit(&request("another")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+    assert_eq!(q.get(other).unwrap().job.state, JobState::Running);
+    w.vanish(attempt(next));
+    w.finish(attempt(other), 3);
+    q.tick().unwrap();
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Uncertain);
+    assert_eq!(q.get(other).unwrap().job.state, JobState::Failed);
+}
+
+#[test]
+fn paged_inventory_requires_exact_offsets_size_digest_and_worker() {
+    struct Paged {
+        inner: Arc<FakeWorker>,
+        bytes: Vec<u8>,
+        digest: String,
+        fault: &'static str,
+    }
+    impl Worker for Paged {
+        fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
+            let offset = match &req.command {
+                AgentCommand::Inspect => 0,
+                AgentCommand::InventoryPage { snapshot, offset } => {
+                    assert_eq!(snapshot, &self.digest);
+                    *offset
+                }
+                _ => return self.inner.call(req),
+            };
+            let total = self.bytes.len() as u64;
+            let mut bytes = self.bytes[offset as usize..]
+                .iter()
+                .copied()
+                .take(INVENTORY_PAGE_BYTES)
+                .collect::<Vec<_>>();
+            if offset != 0 && self.fault == "digest" {
+                bytes[0] = b'y';
+            }
+            let reply = AgentReply::InventoryPage {
+                snapshot: self.digest.clone(),
+                total: total + u64::from(self.fault == "limit"),
+                offset: if self.fault == "offset" { 0 } else { offset },
+                bytes,
+            };
+            // Exercise the decoder at the full page limit too.
+            let frame = serde_json::to_vec(&AgentResponse {
+                protocol: JOBS_AGENT_PROTOCOL,
+                request_id: req.request_id,
+                worker_now: None,
+                reply,
+            })
+            .unwrap();
+            assert!(frame.len() <= MAX_FRAME_BYTES);
+            Ok(serde_json::from_slice(&frame).unwrap())
+        }
+    }
+    for fault in ["", "limit", "offset", "digest", "identity"] {
+        let dir = tempdir().unwrap();
+        let w = worker();
+        let AgentReply::Hello(caps) = w
+            .call(AgentRequest {
+                protocol: JOBS_AGENT_PROTOCOL,
+                request_id: 1,
+                worker_id: None,
+                controller_id: "owner".into(),
+                command: AgentCommand::Hello,
+            })
+            .unwrap()
+            .reply
+        else {
+            panic!()
+        };
+        let mut inv = Inventory {
+            capabilities: caps,
+            evidence: AdmissionEvidence {
+                free_memory: 18 << 30,
+                pressured: false,
+                devices: vec![],
+            },
+            containers: vec![],
+        };
+        if fault == "identity" {
+            inv.capabilities.worker_id = "other".into();
+        }
+        // No attempts yet. The exact aggregate limit is two frames.
+        let spare = 2 * MAX_FRAME_BYTES - serde_json::to_vec(&inv).unwrap().len();
+        inv.capabilities
+            .allowed_images
+            .insert("x".repeat(spare - 3));
+        let bytes = serde_json::to_vec(&inv).unwrap();
+        assert_eq!(bytes.len(), 2 * MAX_FRAME_BYTES);
+        let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let q = open(
+            &dir,
+            Arc::new(Paged {
+                inner: w,
+                bytes,
+                digest,
+                fault,
+            }),
+            settings(),
+        );
+        q.add_node(&node("node")).unwrap();
+        let plan = q.plan(&request("next")).unwrap();
+        if fault.is_empty() {
+            assert_eq!(plan.candidates, ["node"]);
+        } else {
+            assert_eq!(
+                plan.pending,
+                Some(PendingReason::ProtocolMismatch),
+                "{fault}"
+            );
+        }
+    }
+}

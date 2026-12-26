@@ -304,11 +304,80 @@ impl Orchestrator {
         }
     }
 
+    fn inspect_reply(
+        &self,
+        node: &JobNode,
+    ) -> Result<(AgentReply, Receipt, std::sync::MutexGuard<'_, ()>), PendingReason> {
+        use PendingReason::ProtocolMismatch;
+        let first = self.timed_call(node, AgentCommand::Inspect)?;
+        let AgentReply::InventoryPage {
+            snapshot,
+            offset: 0,
+            total,
+            mut bytes,
+        } = first.0
+        else {
+            return Ok(first);
+        };
+        // Release receipt ordering between requests. Only the final page
+        // can complete an observation. Keep the original event boundary.
+        drop(first.2);
+        let limit = self
+            .store
+            .read(|db| db.inventory_limit(&node.worker_id))
+            .map_err(|_| PendingReason::Unreachable)?;
+        if !crate::input::valid_digest(&snapshot)
+            || bytes.len() != INVENTORY_PAGE_BYTES
+            || total <= bytes.len() as u64
+            || total > limit
+        {
+            return Err(ProtocolMismatch);
+        }
+        loop {
+            let offset = bytes.len() as u64;
+            let (page, receipt, order) = self.timed_call(
+                node,
+                AgentCommand::InventoryPage {
+                    snapshot: snapshot.clone(),
+                    offset,
+                },
+            )?;
+            let AgentReply::InventoryPage {
+                snapshot: key,
+                offset: at,
+                total: size,
+                bytes: piece,
+            } = page
+            else {
+                return Err(ProtocolMismatch);
+            };
+            if key != snapshot
+                || at != offset
+                || size != total
+                || piece.len() as u64 != (total - offset).min(INVENTORY_PAGE_BYTES as u64)
+            {
+                return Err(ProtocolMismatch);
+            }
+            bytes.extend(piece);
+            if bytes.len() as u64 == total {
+                if crate::input::sha256(&bytes) != snapshot {
+                    return Err(ProtocolMismatch);
+                }
+                let inv: Inventory =
+                    serde_json::from_slice(&bytes).map_err(|_| ProtocolMismatch)?;
+                if !valid_capabilities(&inv.capabilities) || !valid_evidence(&inv.evidence) {
+                    return Err(ProtocolMismatch);
+                }
+                return Ok((AgentReply::Inventory(inv), receipt, order));
+            }
+        }
+    }
+
     fn inspect_node(&self, node: &JobNode, scheduling: bool) -> ApiResult<Sample> {
         // Another node may have been slow. Only acknowledgements after
         // this node's own boundary can explain a stale running observation.
         let sequence = self.store.read(|db| db.event_sequence())?;
-        let result = self.timed_call(node, AgentCommand::Inspect);
+        let result = self.inspect_reply(node);
         let (inventory, timing) = match result {
             Ok((AgentReply::Inventory(i), receipt, order))
                 if i.capabilities.worker_id == node.worker_id =>

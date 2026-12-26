@@ -649,3 +649,92 @@ fn ambiguous_start_needs_complete_history_and_charges_the_confirmed_run_once() {
     );
     q.remove(job).unwrap();
 }
+
+#[test]
+fn large_owner_listing_pages_one_complete_snapshot_across_agent_calls() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    w.next_launch(LaunchFault::FastExit(0));
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(1, common::request("short"))).unwrap()
+    else {
+        panic!()
+    };
+    let controller = "c".repeat(512);
+    let mut session = w.worker.lock().unwrap();
+    let journal = &mut session.journal;
+    journal.controller = Some(controller.clone());
+    let worker_id = journal.worker_id.clone();
+    let template = serde_json::to_vec(&journal.attempts[&container.name]).unwrap();
+    let mut data: serde_json::Value =
+        serde_json::from_slice(&fs::read(w.container(container.attempt)).unwrap()).unwrap();
+    data[2]["tracti.controller"] = controller.clone().into();
+    const COUNT: u64 = 4096;
+    for job in 1..=COUNT {
+        let attempt = AttemptId {
+            job: JobId(job),
+            number: 1,
+        };
+        let id = format!("{job:056x}00000001");
+        data[0] = id.clone().into();
+        data[1] = format!("/{}", attempt.container_name()).into();
+        data[2]["tracti.job"] = job.to_string().into();
+        fs::write(w.container(attempt), serde_json::to_vec(&data).unwrap()).unwrap();
+        journal.container_ids.insert(attempt.container_name(), id);
+        journal.attempts.insert(
+            attempt.container_name(),
+            serde_json::from_slice(&template).unwrap(),
+        );
+    }
+    journal.save(&w.worker.root).unwrap();
+    drop(session);
+    let call = |command| {
+        w.worker
+            .call(AgentRequest {
+                protocol: JOBS_AGENT_PROTOCOL,
+                request_id: u64::MAX,
+                worker_id: Some(worker_id.clone()),
+                controller_id: controller.clone(),
+                command,
+            })
+            .unwrap()
+            .reply
+    };
+    let AgentReply::InventoryPage {
+        snapshot,
+        offset: 0,
+        total,
+        mut bytes,
+    } = call(AgentCommand::Inspect)
+    else {
+        panic!()
+    };
+    assert_eq!(bytes.len(), INVENTORY_PAGE_BYTES);
+    assert!(total > MAX_FRAME_BYTES as u64);
+    // Change Docker between calls. Continuation must use exactly the
+    // original sampled bytes even though each call reopens the journal.
+    w.vanish(AttemptId {
+        job: JobId(COUNT),
+        number: 1,
+    });
+    while (bytes.len() as u64) < total {
+        let AgentReply::InventoryPage {
+            bytes: next,
+            offset,
+            ..
+        } = call(AgentCommand::InventoryPage {
+            snapshot: snapshot.clone(),
+            offset: bytes.len() as u64,
+        })
+        else {
+            panic!()
+        };
+        assert_eq!(offset, bytes.len() as u64);
+        assert!(!next.is_empty());
+        bytes.extend(next);
+    }
+    assert_eq!(crate::input::sha256(&bytes), snapshot);
+    let inv: Inventory = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(inv.containers.len() as u64, COUNT);
+    assert_eq!(inv.containers.last().unwrap().attempt.job, JobId(COUNT));
+}

@@ -167,6 +167,17 @@ impl Db<'_> {
             })?)
     }
 
+    // Bound reassembly by local state, not a worker-supplied size. Reserve
+    // two frames for capabilities and evidence, then the exact reservation
+    // plus 1 KiB for each attempt's identity, timestamps and status.
+    pub fn inventory_limit(&self, worker: &str) -> Result<u64> {
+        let extra: i64 = self.0.query_one(
+            "SELECT coalesce(sum(1024+length(CAST(reservation AS BLOB))),0) FROM attempts WHERE worker_id=?",
+            [worker], |r| r.get(0)
+        )?;
+        Ok(u64::try_from(extra)? + 2 * MAX_FRAME_BYTES as u64)
+    }
+
     pub fn event_sequence(&self) -> Result<i64> {
         Ok(self
             .0

@@ -484,11 +484,18 @@ impl Session<'_> {
                     evidence,
                     ..
                 } = status;
-                Ok(AgentReply::Inventory(Inventory {
-                    capabilities,
-                    evidence,
-                    containers,
-                }))
+                crate::inventory::reply(
+                    Inventory {
+                        capabilities,
+                        evidence,
+                        containers,
+                    },
+                    |key, bytes| crate::inventory::publish(&self.root, key, bytes),
+                )
+            }
+            InventoryPage { snapshot, offset } if valid_digest(&snapshot) => {
+                let file = File::open(self.root.join("inventory").join(&snapshot))?;
+                crate::inventory::page(snapshot, offset, file)
             }
             Launch(launch) => self.launch(*launch),
             Stop {

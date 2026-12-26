@@ -94,6 +94,19 @@ pub(crate) fn output(
     deadline: Instant,
     limit: usize,
 ) -> Result<(ExitStatus, Vec<u8>)> {
+    stdout(cmd, deadline, |pipe| {
+        let mut bytes = Vec::new();
+        pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= limit);
+        Ok(bytes)
+    })
+}
+
+pub(super) fn stdout<T>(
+    cmd: &mut Command,
+    deadline: Instant,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<(ExitStatus, T)> {
     ensure!(Instant::now() < deadline);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -101,12 +114,7 @@ pub(crate) fn output(
         .stderr(Stdio::null())
         .spawn_managed()?;
     let reader = child.stdout.take().expect("piped stdout");
-    drain(child, reader, deadline, |pipe| {
-        let mut bytes = Vec::new();
-        pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit);
-        Ok(bytes)
-    })
+    drain(child, reader, deadline, |mut pipe| read(&mut pipe))
 }
 
 pub(super) fn merged<T>(

@@ -401,6 +401,11 @@ person can use small requests to learn where a match sits. The manifest
 still lists the size and, when available, the SHA-256 hash of a file
 that contains a secret.
 
+The worker reports retained containers together with live jobs. When
+the inventory needs more than one message, the scheduler checks all
+pages of the same snapshot before using it. A missing page leaves the
+inventory unconfirmed until a new inspection succeeds.
+
 The last attempt's container, its logs and the shared output tree expire
 together, by default seven days after the scheduler observes that the job
 has completed. Collection, which removes them from the worker, runs while

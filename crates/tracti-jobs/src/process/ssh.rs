@@ -356,7 +356,9 @@ impl SshWorker {
             deadline: end,
         };
         let result = match request.command {
-            Logs { .. } | ReadOutput { .. } | PutArtifact { .. } => self.chunk(frame),
+            Logs { .. } | ReadOutput { .. } | PutArtifact { .. } | InventoryPage { .. } => {
+                self.chunk(frame)
+            }
             _ => self.endpoint.one(&frame, diagnostic),
         };
         let mut failures = self.failures.lock().unwrap();

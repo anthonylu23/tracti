@@ -133,6 +133,13 @@ elif op == 'create':
         stall_reply()
     if mode != 'lost-create':
         print(cid)
+elif op == 'container' and len(args) > 4:
+    assert args[:2] == ['inspect', '--format']
+    for cid in args[3:]:
+        data = json.loads((root / (cid + '.container')).read_text())
+        if mode == 'bad-inspect':
+            data[2]['tracti.worker'] = 'wrong'
+        emit(data)
 else:
     cid = args[-1]
     if op == 'container' and cid.startswith('tracti-'):

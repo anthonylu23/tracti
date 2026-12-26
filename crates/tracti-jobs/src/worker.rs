@@ -68,6 +68,7 @@ pub struct FakeWorker {
 
 struct Local {
     online: bool,
+    inventories: VecDeque<(String, Vec<u8>)>,
     controller: Option<String>,
     caps: Capabilities,
     live: AdmissionEvidence,
@@ -113,6 +114,7 @@ impl FakeWorker {
             now,
             state: Mutex::new(Local {
                 online: true,
+                inventories: VecDeque::new(),
                 controller: None,
                 caps,
                 live,
@@ -269,6 +271,7 @@ pub(crate) fn reply_clock(
         reply,
         AgentReply::Launched { .. }
             | AgentReply::Inventory(_)
+            | AgentReply::InventoryPage { .. }
             | AgentReply::Observed(_)
             | AgentReply::Stopped { .. }
             | AgentReply::Fenced { .. }
@@ -295,11 +298,26 @@ impl Local {
     ) -> Result<AgentReply, TransportError> {
         use AgentCommand::*;
         Ok(match command {
-            Inspect => AgentReply::Inventory(Inventory {
-                capabilities: self.caps.clone(),
-                evidence: self.live.clone(),
-                containers: self.containers.values().cloned().collect(),
-            }),
+            Inspect => crate::inventory::reply(
+                Inventory {
+                    capabilities: self.caps.clone(),
+                    evidence: self.live.clone(),
+                    containers: self.containers.values().cloned().collect(),
+                },
+                |key, bytes| {
+                    self.inventories.push_front((key, bytes));
+                    self.inventories.truncate(crate::inventory::KEEP);
+                    Ok(())
+                },
+            )
+            .map_err(|_| TransportError::InvalidFrame)?,
+            InventoryPage { snapshot, offset } => {
+                let Some((_, bytes)) = self.inventories.iter().find(|(k, _)| k == &snapshot) else {
+                    return Ok(AgentReply::NotFound);
+                };
+                crate::inventory::page(snapshot, offset, std::io::Cursor::new(bytes))
+                    .unwrap_or(AgentReply::Invalid)
+            }
             Launch(launch) => {
                 let fault = self.faults.pop_front();
                 match fault {
