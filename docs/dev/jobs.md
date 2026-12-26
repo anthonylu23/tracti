@@ -935,8 +935,10 @@ while its dispatch is current.
   before inspecting **each node**. A matching running observation can be
   stale if a stop or fence acknowledgement for that attempt committed
   after the node's boundary. Ignore it for this inspection. A later snapshot
-  still showing it running conflicts. Duplicates and mismatched identities
-  always conflict.
+  showing a cancelled or manually lost job still running is a conflict.
+  If the job is still running after a forced loss, the scheduler reopens
+  the fence and blocks placement on that worker while continuing to
+  reconcile other jobs. Duplicates and mismatched identities always conflict.
 
 ### Owner resolution
 
