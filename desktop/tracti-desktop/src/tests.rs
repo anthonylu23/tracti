@@ -1246,6 +1246,45 @@ fn nodes_show_the_age_of_their_facts_a_diagnostic_and_one_tailscale_notice() {
 }
 
 #[test]
+fn final_log_error_stays_visible_until_refresh_even_when_the_board_reloads() {
+    let sample = SampleJobs::new(Utc::now());
+    sample.fail_logs(Some(tracti_model::ApiError::unavailable("worker removed")));
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, "job-1");
+    assert!(texts(&rt).iter().any(|s| s.contains("retrying")));
+    rt.update(|s, _| {
+        for t in [10.0, 12.0, 14.0] {
+            s.poll(t);
+        }
+    });
+    sample.fail_logs(None);
+    let lists = sample.lists();
+    rt.update(|s, _| {
+        s.poll(60.0);
+    });
+    assert!(sample.lists() > lists);
+    assert_eq!(sample.log_bytes(), 0, "the board timer restarted the log");
+    rt.frame(1.0 / 60.0);
+    let t = texts(&rt);
+    assert!(t.iter().any(|s| s.contains("worker removed")));
+    assert!(!t.iter().any(|s| s.contains("retrying")));
+    assert!(t.iter().any(|s| s.contains("Refresh to retry")));
+    rt.update(|s, _| {
+        s.set_view(View::Overview);
+        s.set_view(View::Jobs);
+    });
+    assert_eq!(
+        sample.log_bytes(),
+        0,
+        "reopening the view restarted the log"
+    );
+    rt.update(|s, _| s.sync_now());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("job-log-problem").is_none());
+    assert!(rt.find("job-log").is_some());
+}
+
+#[test]
 fn a_withheld_log_shows_the_workers_reason_and_nothing_about_the_credential() {
     let sample = SampleJobs::new(Utc::now());
     let running = sample.running_job();

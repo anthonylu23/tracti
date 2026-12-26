@@ -826,7 +826,7 @@ impl State {
                 self.jobs.check_credential();
             }
             if v == View::Jobs {
-                self.jobs.refresh();
+                self.jobs.reload();
                 self.take_jobs_messages();
             }
             self.load();
@@ -1534,7 +1534,7 @@ impl State {
         self.settings.jobs_orchestrator = self.jobs.choose(&typed);
         self.save_settings();
         if self.view == View::Jobs {
-            self.jobs.refresh();
+            self.jobs.reload();
         }
         if self.view == View::Settings {
             self.jobs.check_credential();
