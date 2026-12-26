@@ -1516,3 +1516,13 @@ fn scheduler_exit_closes_admission_until_a_standby_takes_over() {
     assert!(standby.owns_queue());
     assert_ne!(api.submit(&request).unwrap().id, first.id);
 }
+
+#[test]
+fn remote_wait_and_log_follow_resume_after_serve_restarts() {
+    shutdown_fixture("monitor");
+}
+
+#[test]
+fn persistent_monitoring_outage_reports_no_job_result() {
+    shutdown_fixture("monitor-timeout");
+}

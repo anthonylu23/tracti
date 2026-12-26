@@ -329,6 +329,17 @@ lack of memory and Docker confirms it, Tracti marks the job Failed and
 one of these numbers itself, so check the job's state to tell the cases
 apart.
 
+If a poll returns `Unavailable`, `wait` and `logs --follow` retry up to
+six times. The delay starts at 250 ms and doubles up to 2 seconds.
+A successful poll resets the retry count. Log reads resume at the last
+confirmed offset. Each HTTP operation still has its own timeout.
+
+If all retries fail, the command exits 75 and reports on stderr that
+monitoring ended. The job may still be running. Check `jobs show ID` or
+resume with `jobs wait ID`. A container can also exit 75. In scripts,
+use `wait --json` and check for the final job detail on stdout. Only
+a completed wait prints it.
+
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker
 looks for an OOM event for that container, then checks the flag again if

@@ -954,7 +954,9 @@ fn client(
             job(result)?;
         }
         Action::Wait { id } => return follow::wait(api, JobId(*id), json),
-        Action::Logs { id, follow, raw } => follow::logs(api, JobId(*id), json, *follow, *raw)?,
+        Action::Logs { id, follow, raw } => {
+            return follow::logs(api, JobId(*id), json, *follow, *raw);
+        }
         Action::Fetch {
             id,
             to,

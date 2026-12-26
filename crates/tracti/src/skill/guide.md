@@ -61,6 +61,10 @@ or unreachable worker can appear as `unreachable` in `excluded` while
 other workers remain eligible. Then use `tracti jobs submit -f job.yaml --json` and the
 returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
 (base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
+`wait` and `logs --follow` retry temporary outages. If monitoring ends
+with status 75, the job may still be running. A container can also exit
+75. Check for the final job detail from `wait --json` or use
+`tracti jobs show ID --json` before taking action.
 If `logs --follow` reports rotation on stderr, the retained log starts
 again at zero. Output can repeat or be missing.
 Report a literal secret refusal as withheld data. Fetch stops at a
