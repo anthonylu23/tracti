@@ -501,6 +501,10 @@ wait for staging without using a refusal. There is
 no overall disk quota. The worker's journal of fences is kept
 permanently.
 
+The worker can also refuse a launch as `pressured` if concurrent changes
+keep it from getting a stable view of available capacity. It first fences
+the attempt so it cannot start later. This uses the same refusal limit.
+
 ## Manage the node and resolve uncertainty
 
 Prefix each command in this section with `tracti jobs`.

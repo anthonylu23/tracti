@@ -14,7 +14,7 @@ use crate::{
     input::{digest, valid_digest},
     worker::check_frame,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use cli::Cli;
 use journal::{Journal, Protection, Record, Run};
 use std::{
@@ -291,6 +291,17 @@ impl Session<'_> {
         scope: Scope,
         probe: impl Fn(&Self, &mut Containers) -> Result<T>,
     ) -> Result<(Containers, T)> {
+        self.try_snapshot(scope, probe)?
+            .context("worker snapshot changed repeatedly")
+    }
+
+    // None means the sample succeeded but was superseded on the last
+    // try. The current journal is locked. Probe and I/O errors propagate.
+    fn try_snapshot<T>(
+        &mut self,
+        scope: Scope,
+        probe: impl Fn(&Self, &mut Containers) -> Result<T>,
+    ) -> Result<Option<(Containers, T)>> {
         let target = match scope {
             Scope::Job(attempt) => Some(attempt),
             Scope::Worker { .. } => None,
@@ -334,7 +345,7 @@ impl Session<'_> {
                 self.journal.save(&self.root)?;
             }
             if stable {
-                return Ok((all, sample?));
+                return Ok(Some((all, sample?)));
             }
             let now = Instant::now();
             #[cfg(test)]
@@ -345,7 +356,10 @@ impl Session<'_> {
                 // Allow a second sample within the exchange budget.
                 Scope::Worker { deadline } => now < deadline && (tries == 1 || now < retry_until),
             };
-            ensure!(retry, "worker snapshot changed repeatedly");
+            if !retry {
+                sample?;
+                return Ok(None);
+            }
         }
     }
 
@@ -677,13 +691,22 @@ impl Session<'_> {
             self.record(attempt, Record::Fenced)?;
             return Ok(AgentReply::Invalid);
         }
-        let (mut all, (status, prepared)) =
-            self.snapshot(Scope::Worker { deadline }, |session, all| {
+        let Some((mut all, (status, prepared))) =
+            self.try_snapshot(Scope::Worker { deadline }, |session, all| {
                 let prepared = (session.policy.enabled
                     && !session.journal.attempts.contains_key(&name))
                 .then(|| session.cli().prepare(&launch, &session.policy));
                 Ok((session.status(all)?, prepared))
-            })?;
+            })?
+        else {
+            // Another launch might have won while we sampled. Acceptance
+            // always precedes create and no attempt record is ever deleted.
+            if self.journal.attempts.contains_key(&name) {
+                return Ok(CONFLICT);
+            }
+            self.record(attempt, Record::Fenced)?;
+            return Ok(AgentReply::Refused(PendingReason::Pressured));
+        };
         if let Some(previous) = self.journal.attempts.get(&name) {
             if matches!(
                 previous,

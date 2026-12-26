@@ -1418,11 +1418,18 @@ pre-integration test journals. Use matching builds for protocol 1.
   while the exchange still has time. Count from request handling,
   including the first lock wait, against the 120 seconds for Inspect
   or 180 seconds for Launch. The transport enforces its own deadline.
+  If the last successful sample is already stale, Inspect is unavailable.
+  For Launch, check the latest journal under the lock. An existing entry
+  gives an inventory conflict. Otherwise write and sync a fence before
+  refusing with `pressured`. This reports contention during admission and
+  counts toward `max_launch_refusals`. Every create requires a recorded
+  acceptance under this same lock, and no attempt entry is ever deleted.
+  A failed probe or journal write cannot give this retryable refusal.
   Stop, Fence, Collect, Wait, logs and outputs check only the requested job
   across all its attempts. Changes to its records, run evidence, container
   IDs, late creates or writer protections require a new sample. These calls
-  give up after four unstable samples. Either limit leaves the exchange
-  unavailable. Wait releases the lock before sleeping.
+  become unavailable after four unstable samples. Wait releases the lock
+  before sleeping.
   Log and output reads, hashing, artifact uploads and output cleanup run
   outside this lock. Discard a read if the job's attempt records, container
   IDs or writer protections changed during the read.

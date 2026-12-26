@@ -335,6 +335,55 @@ fn slow_launch_rechecks_capacity_taken_during_the_first_sample() {
 }
 
 #[test]
+fn unstable_launch_fences_before_a_retryable_refusal() {
+    for full in [false, true] {
+        let w = slow_worker(move |worker, n| {
+            write_fence(worker, n as u64);
+            if full && n == 2 {
+                fs::write(worker.root.join("full"), []).unwrap();
+            }
+        });
+        let cmd = launch(10, common::request("waiting"));
+        let reply = dispatch(&w, cmd.clone());
+        let journal = w.worker.lock().unwrap().journal;
+        assert!(journal.attempts.contains_key("tracti-2-a1"));
+        assert!(!journal.attempts.contains_key("tracti-3-a1"));
+        if full {
+            assert_eq!(reply, Err(TransportError::Lost));
+            assert!(!journal.attempts.contains_key("tracti-10-a1"));
+        } else {
+            assert_eq!(reply, Ok(AgentReply::Refused(PendingReason::Pressured)));
+            assert!(matches!(
+                journal.attempts["tracti-10-a1"],
+                super::Record::Fenced
+            ));
+            assert_eq!(dispatch(&w, cmd), Ok(super::CONFLICT));
+        }
+        let calls = fs::read_to_string(w.dir.path().join("calls")).unwrap();
+        assert!(!calls.contains("\"create\""));
+        assert_eq!(w.starts(), 0);
+    }
+}
+
+#[test]
+fn unstable_launch_preserves_a_competing_acceptance() {
+    let cmd = launch(10, common::request("same"));
+    let concurrent = cmd.clone();
+    let w = slow_worker(move |worker, n| match n {
+        1 => write_fence(worker, 1),
+        2 => start_competing_launch(worker, concurrent.clone()),
+        _ => (),
+    });
+    assert_eq!(dispatch(&w, cmd.clone()), Ok(super::CONFLICT));
+    assert!(matches!(
+        w.worker.lock().unwrap().journal.attempts["tracti-10-a1"],
+        super::Record::Accepted { .. }
+    ));
+    assert!(matches!(dispatch(&w, cmd), Ok(AgentReply::Launched { .. })));
+    assert_eq!(w.starts(), 1);
+}
+
+#[test]
 fn launch_retries_until_unrelated_writes_settle() {
     let w = common::worker();
     dispatch(&w, AgentCommand::Enroll).unwrap();
