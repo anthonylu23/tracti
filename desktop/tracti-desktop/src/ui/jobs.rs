@@ -829,8 +829,10 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
             .child(note(p, "No log until the job starts"));
     };
     let mut aside = vec![format!("attempt {}", tail.attempt)];
-    if matches!(j.log_problem, Some(Problem::Unavailable(_))) {
+    if j.retrying_log() {
         aside.push("retrying".into());
+    } else if matches!(j.log_problem, Some(Problem::Unavailable(_))) {
+        aside.push("use Refresh to retry".into());
     } else if !jv::is_terminal(d.job.state) && j.log_problem.is_none() {
         aside.push("following".into());
     }

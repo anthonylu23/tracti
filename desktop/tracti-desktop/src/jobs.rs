@@ -23,6 +23,9 @@ use tracti_view::jobs::{
 /// Lines of log the detail shows.
 pub const LOG_LINES: usize = 200;
 
+/// Automatic retries after the first failed read of a finished job's log.
+const FINAL_LOG_RETRIES: u8 = 3;
+
 /// Settings › Jobs › Credential: a masked field, secure from the start so
 /// nothing typed is ever kept in an undo history.
 pub struct CredentialField(pub TextEdit);
@@ -107,6 +110,7 @@ pub struct Jobs {
     pub detail_problem: Option<String>,
     pub log: Option<LogTail>,
     pub log_problem: Option<Problem>,
+    final_log_failures: u8,
     /// The job a Cancel waits to be confirmed for.
     pub confirm: Option<JobId>,
     /// A cancellation in flight.
@@ -280,7 +284,7 @@ impl Jobs {
         self.detail = None;
         self.detail_problem = None;
         self.log = None;
-        self.log_problem = None;
+        self.clear_log_problem();
         self.confirm = None;
         self.cancelling = None;
         self.board_at = None;
@@ -321,16 +325,25 @@ impl Jobs {
         }
     }
 
-    /// Reload the board, and the open detail (on entering the view, on
-    /// its timer, on Refresh).
+    /// Explicit Refresh also retries an unavailable log from its saved offset.
     pub fn refresh(&mut self) {
-        self.board_at = Some(self.now);
         if matches!(self.log_problem, Some(Problem::Unavailable(_))) {
+            self.final_log_failures = 0;
             self.log_at = self.now - jv::LOG_EVERY.as_secs_f64();
         }
+        self.reload();
+    }
+
+    /// Reloading the board and detail must not restart a stopped log.
+    pub fn reload(&mut self) {
+        self.board_at = Some(self.now);
         if !self.is_pending(Slot::Board) {
             self.request(Request::Board);
         }
+        self.reload_detail();
+    }
+
+    fn reload_detail(&mut self) {
         if let Some(id) = self.selected
             && !self.is_pending(Slot::Detail)
         {
@@ -358,7 +371,7 @@ impl Jobs {
             .cloned();
         self.detail_problem = None;
         self.log = None;
-        self.log_problem = None;
+        self.clear_log_problem();
         self.confirm = None;
         self.pending.remove(&Slot::Log);
         self.request(Request::Detail(id));
@@ -368,6 +381,7 @@ impl Jobs {
         self.selected = None;
         self.detail = None;
         self.log = None;
+        self.clear_log_problem();
         self.confirm = None;
         self.pending.remove(&Slot::Log);
         self.pending.remove(&Slot::Detail);
@@ -421,6 +435,16 @@ impl Jobs {
         self.request(Request::Cancel(id));
     }
 
+    fn clear_log_problem(&mut self) {
+        self.log_problem = None;
+        self.final_log_failures = 0;
+    }
+
+    pub fn retrying_log(&self) -> bool {
+        matches!(self.log_problem, Some(Problem::Unavailable(_)))
+            && self.final_log_failures <= FINAL_LOG_RETRIES
+    }
+
     /// Whether the open job's log should be read again now.
     fn log_due(&self) -> bool {
         let Some(log) = &self.log else { return false };
@@ -428,10 +452,8 @@ impl Jobs {
             return false;
         }
         let elapsed = self.now - self.log_at >= jv::LOG_EVERY.as_secs_f64();
-        if let Some(problem) = &self.log_problem {
-            // Retry from the saved offset, even after a live EOF and
-            // completion. A refusal or malformed reply stops the tail.
-            return matches!(problem, Problem::Unavailable(_)) && elapsed;
+        if self.log_problem.is_some() {
+            return self.retrying_log() && elapsed;
         }
         if !log.read || !log.eof {
             return true;
@@ -455,8 +477,8 @@ impl Jobs {
         });
     }
 
-    /// Drain replies; reload on the timers. Only the board waits for the
-    /// view to be visible: an open job's log follows either way.
+    /// Only the board waits for the view to be visible. Follow an open
+    /// job even before it starts or if the worker withholds its log.
     pub fn poll(&mut self, t: f64, visible: bool) -> bool {
         self.now = t;
         let mut changed = false;
@@ -475,17 +497,14 @@ impl Jobs {
                 .board_at
                 .is_none_or(|at| t - at >= jv::BOARD_EVERY.as_secs_f64())
         {
-            self.refresh();
+            self.reload();
             changed = true;
         } else if !visible
-            && self.log.is_some()
-            && matches!(self.log_problem, None | Some(Problem::Unavailable(_)))
             && !self.is_pending(Slot::Detail)
             && t - self.detail_at >= jv::BOARD_EVERY.as_secs_f64()
             && let Some(job) = self.selected_job()
             && !jv::is_terminal(job.state)
         {
-            // Without a fresh detail a live EOF would be polled forever.
             self.request(Request::Detail(job.id));
             changed = true;
         }
@@ -501,6 +520,13 @@ impl Jobs {
             return;
         }
         self.pending.remove(&reply.slot);
+        if reply.slot == Slot::Cancel {
+            self.cancelling = None;
+            // The reply can arrive on another tab. Let the next visible
+            // poll reload the list, but update the open job right away.
+            self.board_at = None;
+            self.reload_detail();
+        }
         match (reply.slot, reply.result) {
             (Slot::Board, Ok(Payload::Board(b))) => {
                 self.board = Some(*b);
@@ -539,7 +565,7 @@ impl Jobs {
                 if let Some(log) = self.log.as_mut()
                     && log.apply(&r)
                 {
-                    self.log_problem = None;
+                    self.clear_log_problem();
                     let over = self
                         .selected_job()
                         .is_some_and(|j| jv::is_terminal(j.state));
@@ -557,10 +583,16 @@ impl Jobs {
             }
             (Slot::Log, Err(p)) => {
                 self.log_at = self.now;
+                if matches!(p, Problem::Unavailable(_))
+                    && self
+                        .selected_job()
+                        .is_some_and(|j| jv::is_terminal(j.state))
+                {
+                    self.final_log_failures += 1;
+                }
                 self.log_problem = Some(p);
             }
             (Slot::Cancel, Ok(Payload::Cancelled(j))) => {
-                self.cancelling = None;
                 let text = match j.state {
                     JobState::Cancelled => format!("Job {} cancelled", j.id.0),
                     JobState::CancelRequested => {
@@ -569,13 +601,10 @@ impl Jobs {
                     s => format!("Job {} is {}", j.id.0, jv::state_text(s)),
                 };
                 self.messages.push((text, false));
-                self.refresh();
             }
             (Slot::Cancel, Err(p)) => {
-                self.cancelling = None;
                 self.messages
                     .push((format!("Cancel failed: {}", problem_text(&p)), true));
-                self.refresh();
             }
             _ => {}
         }
@@ -595,7 +624,7 @@ impl Jobs {
                 .is_some_and(|l| l.job == Some(id) && l.attempt == attempt);
             if !same {
                 self.log = Some(LogTail::new(id, attempt));
-                self.log_problem = None;
+                self.clear_log_problem();
                 self.pending.remove(&Slot::Log);
             }
         }
@@ -610,7 +639,7 @@ impl Jobs {
             if let Some(log) = &mut self.log {
                 log.eof = false;
             }
-            self.log_problem = None;
+            self.clear_log_problem();
         }
         if self.log_due() {
             self.read_log();
@@ -697,6 +726,41 @@ fn unavailable_logs_retry_on_refresh_and_after_completion_until_final_eof() {
 }
 
 #[test]
+fn hidden_final_log_stops_after_three_retries_and_refresh_resumes_at_the_cursor() {
+    use tracti_model::jobs::JobsApi;
+
+    let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+    let id = JobId(1);
+    let mut running = sample.get(id).unwrap();
+    running.job.state = JobState::Running;
+    sample.set_log(id, b"running\n".to_vec());
+    let mut jobs = Jobs::default();
+    jobs.use_link(Link::new(sample.access()));
+    jobs.selected = Some(id);
+    jobs.set_detail(running);
+    sample.fail_logs(Some(tracti_model::ApiError::unavailable(
+        "worker is no longer enrolled",
+    )));
+    jobs.poll(5.0, false);
+    assert_eq!(jobs.selected_job().unwrap().state, JobState::Succeeded);
+    let first = jobs.generation;
+    for t in [7.0, 9.0, 11.0, 13.0, 60.0, 600.0] {
+        jobs.poll(t, false);
+    }
+    assert_eq!(jobs.generation - first, 3);
+    assert_eq!(
+        jobs.log_problem.as_ref().map(problem_text).as_deref(),
+        Some("worker is no longer enrolled")
+    );
+    sample.fail_logs(None);
+    sample.append_log(id, b"finished\n");
+    jobs.refresh();
+    assert_eq!(jobs.log.as_ref().unwrap().text, "running\nfinished\n");
+    assert_eq!(sample.log_bytes(), b"running\nfinished\n".len());
+    assert!(jobs.log_problem.is_none());
+}
+
+#[test]
 fn withheld_logs_stay_stopped_through_refresh_and_completion() {
     let (mut jobs, sample, id) = running_tail();
     sample.fail_logs(Some(tracti_model::ApiError::forbidden("withheld")));
@@ -725,6 +789,83 @@ fn completion_after_rotation_discards_the_previous_utf8_carry() {
     assert!(tail.eof);
     assert_eq!(tail.text, "new\n");
     assert_eq!(tail.offset, 4);
+}
+
+#[test]
+fn hidden_queued_job_observes_cancellation_without_refreshing_the_board() {
+    use tracti_model::jobs::JobsApi;
+
+    let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+    let id = sample.queued_job();
+    let mut jobs = Jobs::default();
+    jobs.configure(Some("https://desk:7879".into()), "");
+    jobs.use_link(Link::new(sample.access()));
+    jobs.select(id);
+    assert!(jobs.log.is_none());
+    sample.cancel(id).unwrap();
+    jobs.poll(4.0, false);
+    assert_eq!(jobs.selected_job().unwrap().state, JobState::Queued);
+    jobs.poll(5.0, false);
+    assert_eq!(jobs.selected_job().unwrap().state, JobState::Cancelled);
+    jobs.poll(10.0, false);
+    assert_eq!(sample.gets(), 2, "stop checking after cancellation");
+    assert_eq!(sample.lists(), 0);
+}
+
+#[test]
+fn a_cancel_reply_while_hidden_defers_the_board_until_the_view_is_visible() {
+    use tracti_model::jobs::JobsApi;
+
+    let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+    let id = sample.queued_job();
+    let mut jobs = Jobs::default();
+    jobs.configure(Some("https://desk:7879".into()), "");
+    jobs.use_link(Link::new(sample.access()));
+    jobs.select(id);
+    let (tx, rx) = mpsc::channel();
+    jobs.rx = Some(rx);
+    jobs.pending.insert(Slot::Cancel, 2);
+    tx.send(Reply {
+        generation: 2,
+        slot: Slot::Cancel,
+        result: Ok(Payload::Cancelled(Box::new(sample.cancel(id).unwrap()))),
+    })
+    .unwrap();
+    jobs.poll(6.0, false);
+    assert_eq!(jobs.selected_job().unwrap().state, JobState::Cancelled);
+    assert_eq!(sample.lists(), 0);
+    jobs.poll(7.0, true);
+    assert_eq!(sample.lists(), 1);
+}
+
+#[test]
+fn hidden_detail_finds_the_first_log_and_keeps_updating_after_a_refusal() {
+    use tracti_model::jobs::JobsApi;
+
+    let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+    let id = sample.running_job();
+    let mut queued = sample.get(id).unwrap();
+    queued.job.state = JobState::Queued;
+    queued.attempts.clear();
+    let mut jobs = Jobs::default();
+    jobs.use_link(Link::new(sample.access()));
+    jobs.selected = Some(id);
+    jobs.set_detail(queued);
+    assert!(jobs.log.is_none());
+    jobs.poll(5.0, false);
+    assert_eq!(jobs.selected_job().unwrap().state, JobState::Running);
+    assert!(jobs.log.as_ref().unwrap().read);
+    sample.fail_logs(Some(tracti_model::ApiError::forbidden("withheld")));
+    jobs.poll(7.0, false);
+    sample.cancel(id).unwrap();
+    sample.fail_logs(None);
+    jobs.poll(10.0, false);
+    assert_eq!(
+        jobs.selected_job().unwrap().state,
+        JobState::CancelRequested
+    );
+    assert!(matches!(jobs.log_problem, Some(Problem::Failed(_))));
+    assert_eq!(sample.lists(), 0);
 }
 
 #[test]

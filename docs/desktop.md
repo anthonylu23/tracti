@@ -172,8 +172,11 @@ counts, then:
   events. A long log opens at its end (its last 256 KiB, when the
   orchestrator reports its length; an older one is read from the start),
   then follows a running job every 2 seconds, keeping the last 256 KiB.
-  If the log is temporarily unavailable, the app tries again every
-  2 seconds or when you refresh, even after the job finishes.
+  If the log is temporarily unavailable, the app retries every 2 seconds
+  while the job runs. Once the job finishes, the app reads the last lines
+  and retries an unavailable log up to three times. If the read still
+  fails, the error stays visible. Use **Refresh** to try again from the
+  last offset.
   If the worker reports a shorter log, the app reloads the retained
   log and warns that output may be missing.
   Control characters and invisible format characters in job
@@ -190,8 +193,10 @@ shown, and with Refresh: one listing of the active jobs and the latest
 finished ones, plus the nodes. Only an older orchestrator, whose listing
 lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
 board stays, marked stale, under the error. While another view is
-shown, the app still checks the open job's state and log until it
-finishes and the last lines have been read.
+shown, the app checks the open job every 5 seconds until it finishes,
+even if it is still queued or the worker withholds the log. The board
+waits until you return. The same log reads and retry limits apply in
+the background.
 
 ## Keys
 

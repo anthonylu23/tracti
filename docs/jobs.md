@@ -263,11 +263,14 @@ from one read of the queue. A new job shows `awaiting tick` until the
 scheduler evaluates it. While the next inspection is in progress, `list`
 and `show` keep the last recorded reason. Repeat `--state` to include
 several states.
+
 A job is `uncertain` when the queue cannot confirm what happened to it on
 the worker, for example because the reply to its launch was lost or its
-container is missing. The queue then keeps its reservation and places no
-new jobs on that node until the question is settled (see [Manage the
-node and resolve uncertainty](#manage-the-node-and-resolve-uncertainty)).
+container is missing. The queue keeps the job's full reservation. If the
+worker verifies the matching container but cannot confirm its state,
+other jobs can use the remaining capacity. Otherwise, uncertainty blocks
+new placements on that node. See [Manage the node and resolve
+uncertainty](#manage-the-node-and-resolve-uncertainty).
 
 `--finished-limit N` keeps only the N most recent completions among the
 matching jobs, counting failures and cancellations as completions. A job
@@ -346,6 +349,12 @@ monitoring ended. The job may still be running. Check `jobs show ID` or
 resume with `jobs wait ID`. A container can also exit 75. In scripts,
 use `wait --json` and check for the final job detail on stdout. Only
 a completed wait prints it.
+
+Once the job finishes, `run --local` uses the same six retries if the
+last log read returns `Unavailable`. It resumes at the last confirmed
+offset. If the log is still incomplete, the command warns on stderr and
+keeps the job's exit status and JSON detail. Use `tracti jobs logs ID`
+on the local queue to read the retained log from the start.
 
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker
@@ -837,8 +846,10 @@ For each node, the Jobs view shows the age of the stored inventory (or
 "clock skew" if its time is more than 5 seconds ahead of this machine's
 clock), any diagnostic and the Tailscale SSH notice, as `tracti jobs
 nodes` does. When the open job finishes, the view reads the last log
-lines before it stops following. If a worker withholds a log, the view
-shows that reason in place of the missing text.
+lines. If the log is unavailable, the view retries up to three times
+and then keeps the error on screen. Use **Refresh** to try again.
+If a worker withholds a log, the view shows that reason in place of
+the missing text.
 
 An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
 under `[client]` lets the client use ordinary DNS and skips the client's
