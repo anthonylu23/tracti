@@ -441,7 +441,7 @@ impl Orchestrator {
             generation: node.generation,
             // Confirmation can commit before the reply arrives, even if
             // the inventory contains no trace of the lost attempt.
-            blocked: (scheduling && !boundary.pending_fences.is_empty())
+            blocked: (scheduling && inventory.is_ok() && !boundary.pending_fences.is_empty())
                 .then_some(PendingReason::InventoryConflict),
             boundary,
             inventory,
