@@ -159,8 +159,10 @@ counts, then:
   ahead of this machine's clock reads `0s ago`; further ahead reads `clock
   skew`. In a narrow window the age moves to a line under the node. Any
   diagnostic and the Tailscale SSH notice appear there too.
-- **Queue**: running jobs, then queued ones in the order the orchestrator
-  will try them, then the 20 most recently finished. Each row shows the
+- **Queue**: running jobs, then queued jobs in submission order,
+  then the 20 most recently finished. The scheduler considers priority
+  and rotates between projects, so jobs can start in a different order.
+  Each row shows the
   state, number, name, project, priority, node, requested resources, run
   time (or time waiting) and result. A queued job says what it waits for
   (`waits: cpu pool`).
