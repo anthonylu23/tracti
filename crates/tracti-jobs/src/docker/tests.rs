@@ -772,6 +772,7 @@ fn removal_replays_every_journal_state_through_collection() {
         ("die-only", "started", Some(137)),
         ("running", "started", Some(143)),
         ("exited", "started", Some(12)),
+        ("collect-first", "started", Some(0)),
         ("dead", "started", None),
         ("removed-exit", "started", Some(12)),
     ] {
@@ -823,6 +824,9 @@ fn removal_replays_every_journal_state_through_collection() {
                     ));
                     if state == "dead" {
                         edit_state(&w, attempt, |s| s["Status"] = "dead".into());
+                    } else if state == "collect-first" {
+                        w.finish(attempt, 0);
+                        assert_eq!(call(collect.clone()).unwrap(), AgentReply::Collected);
                     } else if state != "running" {
                         w.finish(attempt, 12);
                         assert!(matches!(
@@ -855,11 +859,11 @@ fn removal_replays_every_journal_state_through_collection() {
             let mut replies = None;
             for pass in 0..3 {
                 let s = call(stop.clone()).unwrap();
-                if pass == 2 {
+                if pass == 2 || state == "collect-first" {
                     assert!(!w.dir.path().join("state/job-1.lock").exists());
                 }
                 let f = call(fence.clone()).unwrap();
-                if pass == 2 {
+                if pass == 2 || state == "collect-first" {
                     assert!(!w.dir.path().join("state/job-1.lock").exists());
                 }
                 let AgentReply::Stopped {
