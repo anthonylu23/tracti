@@ -354,6 +354,7 @@ impl Session<'_> {
             getent: &self.worker.getent,
             root: &self.root,
             journal: &self.journal,
+            oom_deadline: Default::default(),
         }
     }
 

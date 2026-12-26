@@ -837,7 +837,9 @@ while its dispatch is current.
   Docker OOM detection is best effort. Use a positive `State.OOMKilled`
   flag. For exit 137 without that flag, query bounded OOM event history
   for the verified full container id and recheck the flag if needed.
-  Events can age out and a signal alone is ambiguous. The legacy `oom`
+  Optional lookups share three seconds per inventory, starting with the
+  first lookup. After that, keep the exits and report unknown OOM cause
+  unless positive evidence is already available. Events can age out and a signal alone is ambiguous. The legacy `oom`
   bool remains a positive indicator. Additive `oom_evidence` reports
   `inspect` or `event`, defaulting to `unknown` for absent evidence.
 - A worker refusal under the launch lock fences that attempt against later

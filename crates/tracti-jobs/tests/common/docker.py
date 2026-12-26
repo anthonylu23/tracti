@@ -106,6 +106,8 @@ elif op == 'events':
             print('die', cid, end - 1000000000, 9)
         print('destroy', cid, end)
         sys.exit(0)
+    if mode == 'slow-oom':
+        time.sleep(6)
     if (root / 'oom').exists():
         mode = (root / 'oom').read_text()
         if mode == 'event':

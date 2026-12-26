@@ -1147,3 +1147,28 @@ fn undecodable_state_is_local_to_a_verified_attempt() {
         );
     }
 }
+#[test]
+fn slow_oom_queries_share_one_inventory_budget() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    for job in 1..=3 {
+        w.next_launch(LaunchFault::FastExit(137));
+        dispatch(&w, launch(job, common::request("memory"))).unwrap();
+    }
+    fs::write(w.dir.path().join("fault"), "slow-oom").unwrap();
+    let start = std::time::Instant::now();
+    let AgentReply::Inventory(inv) = dispatch(&w, AgentCommand::Inspect).unwrap() else {
+        panic!()
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(inv.containers.len(), 3);
+    assert!(
+        inv.containers
+            .iter()
+            .all(|c| c.exit.as_ref().unwrap().oom_evidence == OomEvidence::Unknown)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "optional probes took {elapsed:?}"
+    );
+}

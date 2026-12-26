@@ -201,6 +201,8 @@ pub(super) struct Cli<'a> {
     pub getent: &'a OsStr,
     pub program: &'a OsStr,
     pub root: &'a Path,
+    // One Cli spans every batch and single-ID fallback of an inventory.
+    pub oom_deadline: std::cell::OnceCell<std::time::Instant>,
     pub journal: &'a Journal,
 }
 
@@ -410,7 +412,12 @@ impl Cli<'_> {
             return OomEvidence::Unknown;
         }
         let probe = || -> Result<OomEvidence> {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = *self
+                .oom_deadline
+                .get_or_init(|| std::time::Instant::now() + Duration::from_secs(3));
+            if std::time::Instant::now() >= deadline {
+                return Ok(OomEvidence::Unknown);
+            }
             let since = state.started_at.timestamp().saturating_sub(1).to_string();
             let now = Utc::now();
             let until = (state.finished_at + chrono::Duration::milliseconds(250))
