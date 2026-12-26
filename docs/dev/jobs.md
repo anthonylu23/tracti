@@ -595,9 +595,11 @@ and verify it again in the result transaction.
 **Only a failed route check backs off the route. A failed operation
 delays only another try at that operation.** Keep the timers per handle
 and enrollment generation. Double the delay from one second up to 30
-seconds. Before starting concurrent work on an SSH worker, the scheduler
-opens one SSH connection to the agent and closes stdin without sending a
-request. Allow five seconds for a successful exit. A failed check leaves
+seconds. The scheduler checks the route before first use and after an
+exchange fails without a reply. A refusal counts as a reply. Healthy
+passes need no extra connection. To check the route, open one SSH
+connection to the agent and close stdin without sending a request.
+Allow five seconds for a successful exit. A failed check leaves
 the route closed until a later check succeeds. While down, try just once
 per retry window regardless of the number of pending jobs. This check
 cannot authorize forced loss. Explicit Hello and loss probes remain fresh.

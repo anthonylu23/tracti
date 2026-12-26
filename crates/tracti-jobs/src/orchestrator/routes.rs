@@ -433,7 +433,8 @@ impl Orchestrator {
             .clone();
         // Dispatch and sampling are serialized on this enrollment.
         let mut work = state.lock().unwrap();
-        if !self.ssh_link(node).check_route() {
+        let link = self.ssh_link(node);
+        if !link.check_route() {
             // Mark cancellations uncertain, with no additional SSH children.
             if let Some((boundary, _)) = &mut work.inventory {
                 // Drain but never use an older sample after losing the route.
@@ -452,7 +453,11 @@ impl Orchestrator {
             self.recover_forced(&mut fleet, Some(tasks))?;
             self.stage_queued(&mut fleet, Some(tasks))?;
         }
-        work.start(self, node)?;
+        // Inspect itself may have lost the link. Check before sending
+        // several independent requests to a newly unreachable worker.
+        if !tasks.actions.is_empty() && link.check_route() {
+            work.start(self, node)?;
+        }
         Ok(fleet.remove(&node.name))
     }
 

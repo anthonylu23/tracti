@@ -316,6 +316,7 @@ pub(crate) struct SshWorker {
     endpoint: Endpoint,
     sessions: Mutex<Vec<mpsc::SyncSender<Exchange>>>,
     failures: Mutex<BTreeMap<Operation, (u32, Instant)>>,
+    route_check_due: AtomicBool,
 }
 
 impl SshWorker {
@@ -334,6 +335,7 @@ impl SshWorker {
             },
             sessions: Mutex::default(),
             failures: Mutex::default(),
+            route_check_due: AtomicBool::new(true),
         }
     }
 
@@ -361,12 +363,17 @@ impl SshWorker {
         *count = (*count + 1).min(5);
     }
 
-    // Check the scheduler route once before fanning out. EOF without any
+    // Check a new or doubtful scheduler route before fanning out. EOF without any
     // request exercises SSH and agent startup without invoking Docker or
     // attributing a job-specific failure to the whole destination.
     pub(crate) fn check_route(&self) -> bool {
         if self.delayed(&Operation::Route) {
             return false;
+        }
+        // Sampling is serialized per enrollment. Consume the flag before
+        // I/O so a concurrent lost reply can request another check.
+        if !self.route_check_due.swap(false, Ordering::AcqRel) {
+            return true;
         }
         let mut state = self.endpoint.progress();
         let end = Instant::now() + Duration::from_secs(5);
@@ -387,6 +394,9 @@ impl SshWorker {
                     && state.status.is_some_and(|s| s.success())
             });
         self.record(Operation::Route, ok);
+        if !ok {
+            self.route_check_due.store(true, Ordering::Release);
+        }
         ok
     }
 
@@ -468,6 +478,9 @@ impl SshWorker {
             }
             _ => self.endpoint.one(&frame, diagnostic),
         };
+        if result.is_err() {
+            self.route_check_due.store(true, Ordering::Release);
+        }
         if let Some(key) = key {
             // Presence checks and intermediate chunks do not complete an
             // upload. Preserve its failure count until the tree is ready.

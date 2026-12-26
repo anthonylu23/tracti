@@ -142,13 +142,14 @@ impl Fixture {
             .count()
     }
 
-    fn assert_three_windows(&self, name: &str) {
+    fn assert_three_windows(&self, name: &str, prior: usize) {
         let times: Vec<f64> = fs::read_to_string(self.scheduler.directory.join(name))
             .unwrap()
             .lines()
             .map(|t| t.parse().unwrap())
             .collect();
-        assert_eq!(times.len(), 3);
+        assert_eq!(times.len(), prior + 3);
+        let times = &times[prior..];
         assert!(
             times[1] - times[0] >= 1.0 && times[2] - times[1] >= 2.0,
             "{times:?}"
@@ -277,7 +278,7 @@ fn other_stops_complete_across_repeated_stop_failures() {
             f.until(|| f.count("failed") > window && f.state(peer) == JobState::Cancelled);
             assert_eq!(f.state(bad), JobState::CancelRequested);
         }
-        f.assert_three_windows("failed");
+        f.assert_three_windows("failed", 0);
         assert_eq!(
             f.scheduler.nodes().unwrap()[0]
                 .reserved
@@ -329,15 +330,63 @@ fn a_stalled_upload_does_not_hold_up_inventory_or_other_transfers() {
 }
 
 #[test]
+fn a_healthy_link_costs_one_connection_per_inspection_after_the_first_check() {
+    run(|f| {
+        let node = &f.scheduler.nodes().unwrap()[0];
+        let inspect = || {
+            let sample = f.scheduler.sample_node(node, 0).unwrap().unwrap();
+            assert!(sample.inventory.is_ok());
+        };
+        for pass in 1..=5 {
+            inspect();
+            assert_eq!(f.count("inspections"), pass);
+            assert_eq!(f.count("opened"), pass + 1);
+        }
+
+        // A refusal still proves the agent replied. A lost exchange needs a
+        // fresh check, even if it concerned a different operation.
+        let check = |name: &[u8]| {
+            f.scheduler
+                .call(
+                    node,
+                    AgentCommand::HasArtifact {
+                        sha256: crate::input::sha256(name),
+                    },
+                )
+                .unwrap_err()
+        };
+        f.mark("deny-refresh");
+        assert_eq!(check(b"refused"), PendingReason::ArtifactMissing);
+        let before = f.count("opened");
+        inspect();
+        assert_eq!(f.count("opened") - before, 1);
+        f.mark("down");
+        assert_eq!(check(b"lost"), PendingReason::Unreachable);
+        fs::remove_file(f.scheduler.directory.join("down")).unwrap();
+        let before = f.count("opened");
+        inspect();
+        assert_eq!(f.count("opened") - before, 2);
+        inspect();
+        assert_eq!(f.count("opened") - before, 3);
+    });
+}
+
+#[test]
 fn an_offline_worker_costs_one_connection_per_retry_window() {
     run(|f| {
         let jobs = f.running();
         f.mark("down");
+        let before = f.count("opened");
+        // Separate the lost exchange on the previously healthy link from
+        // the three route retry windows that follow it.
+        f.until(|| f.state(jobs[0]) == JobState::Uncertain);
+        assert_eq!(f.count("connections"), 1);
         for id in jobs {
             f.client.cancel(id).unwrap();
         }
-        f.until(|| f.count("connections") >= 3);
-        f.assert_three_windows("connections");
+        f.until(|| f.count("connections") >= 4);
+        f.assert_three_windows("connections", 1);
+        assert_eq!(f.count("opened") - before, 4);
         assert!(
             jobs.iter()
                 .all(|&job| f.state(job) == JobState::CancelRequested)

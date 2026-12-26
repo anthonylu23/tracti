@@ -21,6 +21,7 @@ def fail(name):
     sys.exit(1)
 
 
+record('opened')
 if (root / 'down').exists():
     record('connections')
     sys.exit(255)
