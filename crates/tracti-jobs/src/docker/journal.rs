@@ -73,7 +73,8 @@ pub(super) struct Run {
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub exit: Option<ExitStatus>,
     // A dead or removing row can supply times without proving quiescence.
-    pub confirmed_exit: bool,
+    // Keep the exact confirmed status separately for inventory replay.
+    pub confirmed_exit: Option<(AttemptId, ExitStatus)>,
     pub oom_evidence: OomEvidence,
 }
 
@@ -83,7 +84,6 @@ impl Run {
     pub fn merge(&mut self, other: Self) {
         self.started_at = self.started_at.or(other.started_at);
         self.exit = self.exit.take().or(other.exit);
-        self.confirmed_exit |= other.confirmed_exit;
         if self.oom_evidence == OomEvidence::Unknown {
             self.oom_evidence = other.oom_evidence;
         }
@@ -199,7 +199,37 @@ impl Journal {
     }
 
     pub fn exited(&self, name: &str) -> bool {
-        self.runs.get(name).is_some_and(|r| r.confirmed_exit)
+        self.runs
+            .get(name)
+            .is_some_and(|r| r.confirmed_exit.is_some())
+    }
+
+    pub fn missing_exits(&self, listed: &super::Containers) -> impl Iterator<Item = Container> {
+        self.attempts.iter().filter_map(|(name, record)| {
+            let Record::Accepted {
+                digest,
+                reservation,
+                ..
+            } = record
+            else {
+                return None;
+            };
+            let run = self.runs.get(name)?;
+            let (attempt, exit) = run.confirmed_exit.as_ref()?;
+            if listed.contains_key(attempt) || attempt.container_name() != *name {
+                return None;
+            }
+            Some(Container {
+                attempt: *attempt,
+                name: name.clone(),
+                digest: digest.clone(),
+                reservation: reservation.clone(),
+                resident: None,
+                unconfirmed_status: None,
+                started_at: run.started_at,
+                exit: Some(exit.clone()),
+            })
+        })
     }
 
     pub fn observe(&mut self, owned: &mut super::cli::Owned) -> bool {
@@ -217,7 +247,7 @@ impl Journal {
         run.merge(Run {
             started_at: c.started_at,
             exit: c.exit.clone(),
-            confirmed_exit: c.exit.is_some() && c.unconfirmed_status.is_none(),
+            confirmed_exit: None,
             oom_evidence: if !same_exit {
                 OomEvidence::Unknown
             } else if owned.oom_killed {
@@ -233,6 +263,16 @@ impl Journal {
         {
             exit.oom = true;
             exit.oom_evidence = run.oom_evidence;
+        }
+        if c.unconfirmed_status.is_none()
+            && let Some(exit) = &c.exit
+        {
+            let (_, saved) = run
+                .confirmed_exit
+                .get_or_insert_with(|| (c.attempt, exit.clone()));
+            if saved.code == exit.code && saved.finished_at == exit.finished_at && exit.oom {
+                *saved = exit.clone();
+            }
         }
         before != *run
     }

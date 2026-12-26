@@ -1157,6 +1157,50 @@ fn unconfirmed_oom_without_an_exit_survives_removal() {
 }
 
 #[test]
+fn inspect_recovers_only_confirmed_exits_after_container_pruning() {
+    for confirmed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = common::worker();
+        let q = queue_at(&dir, &w);
+        enroll(&q);
+        let job = q.submit(&common::request("original")).unwrap().id;
+        q.tick().unwrap();
+        let id = q.get(job).unwrap().attempts[0].id;
+        w.finish(id, 9);
+        edit_state(&w, id, |s| s["Status"] = "dead".into());
+        // The worker saw a timestamp without a confirmed exit. Lose this
+        // reply, and the later correction if Docker provides one.
+        dispatch(&w, AgentCommand::Inspect).unwrap();
+        if confirmed {
+            w.finish(id, 0);
+            dispatch(&w, AgentCommand::Inspect).unwrap();
+        }
+        w.vanish(id);
+        q.tick().unwrap();
+        let d = q.get(job).unwrap();
+        let reserved = q.nodes().unwrap().remove(0).reserved.unwrap().cpus;
+        if confirmed {
+            assert_eq!(d.job.state, JobState::Succeeded);
+            assert_eq!(d.attempts[0].exit.as_ref().unwrap().code, 0);
+            assert_eq!(reserved, 0);
+        } else {
+            assert_eq!(d.job.state, JobState::Uncertain);
+            assert!(d.attempts[0].exit.is_none());
+            assert_eq!(reserved, 1);
+        }
+        let next = q.submit(&common::request("next")).unwrap().id;
+        q.tick().unwrap();
+        if confirmed {
+            assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+            q.remove(job).unwrap();
+            assert_eq!(q.plan(&common::request("plan")).unwrap().pending, None);
+        } else {
+            assert_eq!(q.get(next).unwrap().job.state, JobState::Queued);
+        }
+    }
+}
+
+#[test]
 fn unconfirmed_exit_does_not_release_capacity_on_a_missing_listing() {
     let w = common::worker();
     dispatch(&w, AgentCommand::Enroll).unwrap();

@@ -482,7 +482,8 @@ impl Session<'_> {
                     std::time::SystemTime::now(),
                 );
                 let (all, status) = self.snapshot(None, Self::status)?;
-                let containers = all.into_values().map(|o| o.container).collect();
+                let mut containers: Vec<_> = self.journal.missing_exits(&all).collect();
+                containers.extend(all.into_values().map(|o| o.container));
                 let WorkerStatus {
                     capabilities,
                     evidence,

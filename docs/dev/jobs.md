@@ -1206,7 +1206,12 @@ also refer to the original bytes.
   an exited or collected attempt. Outputs belong to the job and persist
   across attempts. A new attempt requires the same spec digest as earlier
   runs and cannot overlap a live or unresolved attempt of the same job.
-- Inspect returns all owned containers. If compact Inventory JSON exceeds
+- Inspect returns all owned containers. For an accepted attempt missing
+  from the listing, include its journaled confirmed exit with the original
+  attempt ID, digest, reservation and recorded start if available. A current
+  row always takes precedence, even when unreadable. Never replay a timestamp
+  from a dead or removing container as proof of exit. Collection ends replay.
+  If compact Inventory JSON exceeds
   1 MiB minus 256 bytes, the worker freezes those bytes and sends the
   first page. Each `InventoryPage` returns 767 KiB before base64 encoding,
   except for a shorter last page. Every page fits one 1 MiB frame. The
@@ -1377,7 +1382,9 @@ pre-integration test journals. Use matching builds for protocol 1.
   preparation also leave the exchange uncertain. A missing accepted
   attempt holds its full reservation until resolved, unless a confirmed
   exit was already journaled. The worker records natural exits on
-  observation, including immediately after start.
+  observation, including immediately after start. Keep the confirmed status
+  and attempt ID separately from partial history so a lost Inspect reply
+  can be recovered after pruning.
   A Docker `created` observation has neither start nor exit. A replay may
   observe the same container, including a fast exit. It cannot start it.
   If Fence confirms absence after acceptance with no known container ID,
@@ -1398,7 +1405,7 @@ pre-integration test journals. Use matching builds for protocol 1.
 | Fenced before acceptance | Never started | S | F | Clean outputs | Refuse | Absent |
 | Accepted before start intent | Never started | Remove or prove absence, S | Same, F | Refuse a created container, not found if missing | Observe only | Created or absent |
 | Accepted with start intent, including interrupted stopping | Unknown until evidence arrives | Stop live, remove created or indeterminate, or prove absence, S | Same, F | Only an exit or a collectible state permits removal | Observe only, refuse while stopping | Current state or absent |
-| Accepted with confirmed start or exit, including interrupted stopping | Started | Confirm exit, remove indeterminate or prove absence, S | Same, F | Collect an exit or collectible state | Observe only, refuse while stopping | Current state or absent |
+| Accepted with confirmed start or exit, including interrupted stopping | Started | Confirm exit, remove indeterminate or prove absence, S | Same, F | Collect an exit or collectible state | Observe only, refuse while stopping | Current state, otherwise recorded confirmed exit if any |
 | Removed | Recorded result | S | F | Clean outputs | Refuse | Absent |
 | Collecting | Recorded result | Confirm exit or finish removal, S | Same, F | Resume removal and cleanup | Refuse | Retained state or absent |
 | Cleanup failed | Recorded result | S | F | Retry cleanup | Refuse | Absent |
