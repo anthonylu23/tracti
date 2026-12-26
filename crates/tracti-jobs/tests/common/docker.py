@@ -43,6 +43,10 @@ if (root / 'observe-lock').exists():
             held = True
         with (root / 'locks').open('a') as f:
             print(op, held, os.readlink('/proc/self/fd/0'), file=f)
+if op == 'rm' and (root / 'rm').exists():
+    with (root / 'rm').open() as gate:
+        (root / 'rm.ready').touch()
+        fcntl.flock(gate, fcntl.LOCK_EX)
 if mode == 'pause-' + op or (op == 'rm' and mode == 'pause-lost-remove'):
     (root / 'waiting').touch()
     for _ in range(2400 if op == 'create' else 300):

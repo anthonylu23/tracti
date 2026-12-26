@@ -215,6 +215,8 @@ fn clean_at(
         other => other?,
     };
     let mut dir = repair(root, proc_fd)?;
+    #[cfg(feature = "test-deadlines")]
+    crate::pause_fixture("cleanup");
     let mut path = vec![name];
     loop {
         if let Some(entry) = dir.next() {

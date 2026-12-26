@@ -783,11 +783,23 @@ impl Session<'_> {
             .attempts
             .iter()
             .filter_map(|(name, record)| {
+                let observed = by_name.get(name.as_str());
                 let reservation = match record {
                     Record::Accepted { reservation, .. } => reservation,
-                    // Until removal is recorded even a missing id can be
-                    // the result of an interrupted or concurrent rm.
                     Record::Collecting { reservation, .. } => {
+                        // Removal can hide a verified exit. Never infer one
+                        // from a partial timestamp or a missing ID alone.
+                        if self.journal.exited(name)
+                            && observed.is_none_or(|c| {
+                                c.exit.is_some()
+                                    || matches!(
+                                        c.unconfirmed_status.as_deref(),
+                                        Some("removing" | "dead")
+                                    )
+                            })
+                        {
+                            return None;
+                        }
                         return Some(Held {
                             reservation,
                             resident: None,
@@ -795,7 +807,6 @@ impl Session<'_> {
                     }
                     _ => return None,
                 };
-                let observed = by_name.get(name.as_str());
                 // Missing attempts without a confirmed exit still hold their limit.
                 if observed.map_or_else(
                     || self.journal.exited(name),

@@ -1175,9 +1175,13 @@ new_memory + reserve + sum(max(0, held_limit - resident)) <= free_now
 Use zero resident credit for pending starts or missing attribution.
 An unresolved accepted attempt still holds its reservation after its
 container disappears. Both workers retain that job's outputs when an
-earlier attempt is collected. The Docker worker charges a collecting
-attempt's entire reservation until it records confirmed removal or
-absence, including during retries after an ambiguous removal.
+earlier attempt is collected. Once the Docker worker confirms an exit,
+the reservation stays released during collection, even if the row changes
+to `removing` or `dead` or disappears.
+A live or unreadable row still holds the full reservation. Without a
+confirmed exit, keep the full reservation until the worker records removal
+or absence, even across a crash or a lost removal reply. Collect writes
+that record after trying output cleanup, whether cleanup succeeds or fails.
 In the 16 GiB regression, 5 GiB outside use and 1 GiB resident leave
 10 GiB free. A new 6 GiB request, 2 GiB reserve and 7 GiB remaining
 growth require 15 GiB. Admission fails even if the managed limits fit.

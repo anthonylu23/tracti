@@ -1682,6 +1682,105 @@ fn worker_refuses_unversioned_and_unknown_journals() {
 }
 
 #[test]
+fn confirmed_exit_frees_the_pool_during_container_removal() {
+    launch_during_collection("rm");
+}
+
+#[test]
+fn confirmed_exit_frees_the_pool_during_output_cleanup() {
+    launch_during_collection("cleanup");
+}
+
+fn finish_for_collection(a: &Agent, confirmed: bool) -> (Launch, PathBuf) {
+    let l = job(1, "");
+    run_job(a, &l);
+    let path = a.path(&format!("{:056x}00000001.container", 1));
+    let mut row: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // The same timestamp on a dead container is only partial history.
+    row[3]["Status"] = if confirmed { "exited" } else { "dead" }.into();
+    row[3]["FinishedAt"] = "2026-12-20T00:00:01Z".into();
+    fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+    (l, path)
+}
+
+fn assert_pool_available(reply: AgentReply, available: bool) {
+    if available {
+        assert!(matches!(reply, AgentReply::Launched { .. }), "{reply:?}");
+    } else {
+        assert_eq!(reply, AgentReply::Refused(PendingReason::CpuPool));
+    }
+}
+
+fn launch_during_collection(stage: &str) {
+    use std::time::{Duration, Instant};
+    for confirmed in [false, true] {
+        let a = Agent::enrolled();
+        a.write("jobs.toml", &POLICY.replace("134217728", "67108864"));
+        let (l, path) = finish_for_collection(&a, confirmed);
+        assert!(matches!(a.call(AgentCommand::Inspect),
+            AgentReply::Inventory(i) if i.containers[0].exit.is_some()
+                && i.containers[0].unconfirmed_status.is_none() == confirmed));
+
+        let gate = fs::File::create(a.path(stage)).unwrap();
+        gate.lock().unwrap();
+        let mut child = a
+            .cmd()
+            .env("TRACTI_TEST_JOBS_PAUSES", a.dir.path())
+            .arg("agent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &a.request(collect(&l))).unwrap();
+        let start = Instant::now();
+        while !a.path(&format!("{stage}.ready")).exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(path.exists(), stage == "rm");
+        assert!(a.path("state/outputs/1").is_dir());
+        // Let this probe exit immediately so the next launch tests the
+        // original reservation again.
+        a.write("fault", "exit:0");
+        let first = a.launch(2, "");
+        a.write("fault", "");
+        assert!(child.try_wait().unwrap().is_none());
+        let second;
+        if stage == "rm" {
+            // Removal can replace an observed exit with a transient state.
+            // Without a confirmed exit, neither a timestamp nor an unreadable
+            // row can release the reservation.
+            let mut row: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if confirmed {
+                row[3]["Status"] = "removing".into();
+                row[3]["FinishedAt"] = "0001-01-01T00:00:00Z".into();
+            } else {
+                row[3]["FinishedAt"] = serde_json::Value::Null;
+            }
+            fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+            second = a.launch(3, "");
+            drop(gate);
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let response: AgentResponse = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(response.reply, AgentReply::Collected);
+        } else {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // A fresh worker sees the same reservation after a crash.
+            second = a.launch(3, "");
+            assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+        }
+        assert_pool_available(first, confirmed);
+        assert_pool_available(second, confirmed);
+        // Only job 3 can still be running.
+        assert_pool_available(a.launch(4, ""), !confirmed);
+    }
+}
+
+#[test]
 fn collecting_holds_capacity_until_removal_is_recorded() {
     let a = Agent::enrolled();
     let l = job(1, "");
@@ -1846,22 +1945,22 @@ fn create_verification_and_start_timeouts_preserve_acceptance() {
 }
 
 #[test]
-fn absent_container_stays_charged_after_a_lost_removal_reply() {
-    let a = Agent::enrolled();
-    let l = job(1, "");
-    a.write("fault", "exit:0");
-    run_job(&a, &l);
-    a.write("fault", "lost-remove");
-    assert_eq!(
-        a.call(collect(&l)),
-        AgentReply::Refused(PendingReason::Unreachable)
-    );
-    assert!(
-        matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i) if i.containers.is_empty())
-    );
-    assert_eq!(a.launch(2, ""), AgentReply::Refused(PendingReason::CpuPool));
-    assert_eq!(a.call(collect(&l)), AgentReply::Collected);
-    assert!(matches!(a.launch(3, ""), AgentReply::Launched { .. }));
+fn lost_removal_reply_keeps_only_unconfirmed_attempts_charged() {
+    for confirmed in [false, true] {
+        let a = Agent::enrolled();
+        let (l, _) = finish_for_collection(&a, confirmed);
+        a.write("fault", "lost-remove");
+        assert_eq!(
+            a.call(collect(&l)),
+            AgentReply::Refused(PendingReason::Unreachable)
+        );
+        assert!(
+            matches!(a.call(AgentCommand::Inspect),AgentReply::Inventory(i) if i.containers.is_empty())
+        );
+        assert_pool_available(a.launch(2, ""), confirmed);
+        assert_eq!(a.call(collect(&l)), AgentReply::Collected);
+        assert_pool_available(a.launch(3, ""), !confirmed);
+    }
 }
 
 #[test]
