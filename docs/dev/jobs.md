@@ -34,9 +34,15 @@ On Linux the CLI gives `serve_with_jobs` a startup callback.
 After the usage listeners bind, a companion thread loads the settings
 and opens the queue independently of HTTP startup. Missing or disabled
 settings create no queue and produce no jobs diagnostic. Unreadable or
-invalid settings produce one diagnostic. If the scheduler lock is held,
-log once and retry every 500 ms until takeover or shutdown. Job requests
-use a separate handle.
+invalid settings produce one diagnostic. Job requests use a separate
+handle. Open both handles before publishing the listener. If SQLite
+reports a busy or locked database, return `Unavailable`. During startup,
+log this once and retry after 500 ms until success or shutdown.
+
+If another scheduler holds the lock, the companion can publish with a
+standby handle. Log once and poll every 500 ms until takeover or shutdown.
+The companion holds the publication guard. On exit, dropping it stops
+the jobs listeners even if usage keeps running.
 
 The owner ticks immediately, then every `tick_ms` (default two seconds)
 or on a local queue change. Clients send nonblocking empty Unix datagrams

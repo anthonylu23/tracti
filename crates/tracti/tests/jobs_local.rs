@@ -1312,16 +1312,26 @@ fn token_creation_and_rotation_explain_refresh_on_stderr() {
 }
 
 #[test]
+fn serve_never_publishes_jobs_if_the_second_queue_handle_fails() {
+    shutdown_fixture("second-open");
+}
+
+#[test]
+fn serve_retries_a_busy_queue_without_delaying_usage_or_shutdown() {
+    shutdown_fixture("busy-start");
+}
+
+#[test]
 fn serve_learns_magicdns_after_publication() {
-    late_magicdns("learn");
+    shutdown_fixture("learn");
 }
 
 #[test]
 fn serve_stops_a_stalled_magicdns_retry() {
-    late_magicdns("stall");
+    shutdown_fixture("stall");
 }
 
-fn late_magicdns(case: &str) {
+fn shutdown_fixture(case: &str) {
     let f = Fixture::new(false);
     fs::remove_file(f.path("usage.db")).unwrap();
     let status = f

@@ -1378,6 +1378,24 @@ async fn partial_hello_and_tiny_records_cannot_extend_handshake_deadline() {
     assert!(start.elapsed() >= Duration::from_millis(4900));
 }
 
+#[tokio::test]
+async fn jobs_runtime_stops_if_the_companion_exits_during_takeover() {
+    let (publisher, runtime) = channel("server".into(), vec![]);
+    let serving = tokio::spawn(runtime.run(std::future::pending()));
+    {
+        let _published =
+            publisher.publish(vec![], tls().0.clone(), Arc::new(Stub::default()), || {
+                Some(TOKEN)
+            });
+        tokio::task::yield_now().await;
+        assert!(!serving.is_finished());
+    }
+    tokio::time::timeout(Duration::from_secs(1), serving)
+        .await
+        .expect("jobs runtime outlived its scheduler companion")
+        .unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sigterm_cancels_an_active_owner_lookup() {
@@ -1412,7 +1430,7 @@ exec sleep 8
     };
     let (publisher, runtime) = channel("server".into(), vec![]);
     let routes = publisher.jobs.clone();
-    publisher.publish(vec![], tls().0.clone(), Arc::new(Stub::default()), || {
+    let _published = publisher.publish(vec![], tls().0.clone(), Arc::new(Stub::default()), || {
         Some(TOKEN)
     });
     let run = tokio::spawn(runtime.run(crate::shutdown_signal()));

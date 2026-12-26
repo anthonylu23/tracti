@@ -99,8 +99,11 @@ you retry an interrupted operation.
 
 Without `jobs.toml`, the server prints nothing about jobs.
 If the file is unreadable or invalid, the server prints one jobs
-diagnostic and usage stays available. If a foreground
-run (`run --local`, below) owns the queue, the server keeps trying to
+diagnostic and usage stays available. If the queue database is busy
+during startup, the server reports this once and retries in the
+background. The jobs port opens only after the scheduler is running or
+ready to take over. If a foreground run (`run --local`, below) owns
+the queue, the server keeps trying to
 take over and does so after that run exits. Local queue commands work
 without the server. Jobs stay queued until a scheduler runs, and a
 foreground `run --local` can drive the queue itself.

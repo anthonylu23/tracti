@@ -60,15 +60,17 @@ impl JobIdentity {
     }
 }
 
+type Publication = (Vec<SocketAddr>, JobIdentity, oneshot::Receiver<()>);
+
 pub struct JobPublisher {
     pub(super) jobs: JobRoutes,
-    ready: oneshot::Sender<(Vec<SocketAddr>, JobIdentity)>,
+    ready: oneshot::Sender<Publication>,
 }
 
 pub(crate) struct Runtime {
     jobs: JobRoutes,
     hosts: Arc<Vec<String>>,
-    ready: oneshot::Receiver<(Vec<SocketAddr>, JobIdentity)>,
+    ready: oneshot::Receiver<Publication>,
 }
 
 pub(crate) fn channel(local: String, hosts: Vec<String>) -> (JobPublisher, Runtime) {
@@ -113,21 +115,26 @@ impl JobPublisher {
         }
         result
     }
+    /// Dropping the guard stops the listener even if the companion exits
+    /// before the usage server (for example, on a failed takeover).
+    #[must_use]
     pub fn publish(
         self,
         addresses: Vec<SocketAddr>,
         identity: JobIdentity,
         api: Arc<Api>,
         token: impl Fn() -> Option<[u8; 64]> + Send + Sync + 'static,
-    ) {
+    ) -> impl Drop {
+        let (guard, exited) = oneshot::channel();
         if self.ready.is_closed() {
-            return;
+            return guard;
         }
         if self.jobs.enable(api, token) {
-            let _ = self.ready.send((addresses, identity));
+            let _ = self.ready.send((addresses, identity, exited));
         } else {
             eprintln!("tracti jobs: cannot start jobs credential refresher");
         }
+        guard
     }
 }
 
@@ -139,14 +146,19 @@ impl Runtime {
             _=&mut stopped=>{self.jobs.stop_lookup();return;}
             ready=self.ready=>ready,
         };
-        let Ok((addrs, identity)) = ready else { return };
+        let Ok((addrs, identity, exited)) = ready else {
+            return;
+        };
         let app = self.jobs.clone().router(self.hosts);
         let (shutdown, rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
         for addr in addrs {
             tasks.spawn(bind(addr, app.clone(), identity.clone(), rx.clone()));
         }
-        stopped.await;
+        tokio::select! {
+            _ = stopped => {},
+            _ = exited => {},
+        }
         let deadline = Clock::now() + crate::DRAIN;
         shutdown.send_replace(true);
         self.jobs.stop_lookup();
