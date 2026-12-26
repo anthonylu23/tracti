@@ -1023,6 +1023,7 @@ log = (server / 'log').open('wb')
 
 def start_server(bind_port):
     env = dict(environment(server), HOME=tempfile.mkdtemp(dir=server), TRACTI_LOG='trace')
+    env['PATH'] = f'{server}:/usr/bin:/bin'
     config = server / 'jobs.toml'
     settings = re.sub(r'(?m)^listen=.*\n', '', config.read_text())
     config.write_text(settings + f"listen=['127.0.0.1:{bind_port}']\n")
@@ -1030,6 +1031,7 @@ def start_server(bind_port):
                              '--no-pull', '--machine', 'fixture'], cwd=server, env=env, stderr=log)
 
 
+(server / 'nvidia-smi').symlink_to('/usr/bin/false')
 serving = start_server(0)
 try:
     startup_deadline = time.monotonic() + 15

@@ -201,12 +201,15 @@ fn companion(
     wake: std::sync::mpsc::Receiver<()>,
     routes: tracti_server::JobPublisher,
 ) -> Result<()> {
-    let (root, config) = (state_path()?, config_path()?);
-    if !config.try_exists()? {
-        anyhow::bail!("missing jobs.toml");
+    let config = config_path()?;
+    if config
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
     }
     ensure!(config.is_file(), "cannot read jobs.toml as a regular file");
-    let local = LocalJobs::load(root, &config)?;
+    let local = LocalJobs::load(state_path()?, &config)?;
     if !local.enabled() {
         return Ok(());
     }

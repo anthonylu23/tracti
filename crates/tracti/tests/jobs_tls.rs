@@ -16,13 +16,15 @@ const CLI: &str = env!("CARGO_BIN_EXE_tracti");
 struct Fixture(tempfile::TempDir);
 impl Fixture {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", dir.path().join("nvidia-smi")).unwrap();
+        Self(dir)
     }
     fn cmd(&self) -> Command {
         let d = self.0.path();
         let mut c = Command::new(CLI);
         c.env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}:/usr/bin:/bin", d.display()))
             .env("HOME", d)
             .env("TRACTI_DB", d.join("usage.db"))
             .env("TRACTI_CONFIG", d.join("config.toml"))

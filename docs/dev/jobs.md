@@ -32,10 +32,11 @@ for job commands.
 
 On Linux the CLI gives `serve_with_jobs` a startup callback.
 After the usage listeners bind, a companion thread loads the settings
-and opens the queue independently of HTTP startup. Missing, unreadable
-or invalid settings produce one diagnostic. Valid disabled settings
-create no queue. If the scheduler lock is held, log once and retry every
-500 ms until takeover or shutdown. Job requests use a separate handle.
+and opens the queue independently of HTTP startup. Missing or disabled
+settings create no queue and produce no jobs diagnostic. Unreadable or
+invalid settings produce one diagnostic. If the scheduler lock is held,
+log once and retry every 500 ms until takeover or shutdown. Job requests
+use a separate handle.
 
 The owner ticks immediately, then every `tick_ms` (default two seconds)
 or on a local queue change. Clients send nonblocking empty Unix datagrams

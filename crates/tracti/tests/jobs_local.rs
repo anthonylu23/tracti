@@ -89,7 +89,10 @@ impl Fixture {
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
+            // The Tailscale lookup checks absolute paths before PATH.
+            .env("TRACTI_TAILSCALE", "/usr/bin/false")
             .env("TRACTI_SSH", "/usr/bin/false")
+            .env("TRACTI_TEST_SSH_TCP", "127.0.0.1:0")
             .env("GIT_CEILING_DIRECTORIES", self.dir.path())
             .env(
                 "PATH",
@@ -638,13 +641,14 @@ fn serve_keeps_usage_available_when_jobs_malformed() {
 #[test]
 fn serve_keeps_usage_available_when_jobs_unreadable() {
     serve_case("unreadable");
+    serve_case("dangling");
 }
 #[test]
 fn serve_keeps_usage_available_when_jobs_invalid() {
     serve_case("invalid");
 }
 #[test]
-fn serve_keeps_usage_available_when_jobs_missing() {
+fn serve_keeps_usage_available_and_jobs_silent_when_config_is_missing() {
     serve_case("missing");
 }
 #[test]
@@ -722,7 +726,6 @@ fn plain_serve(f: &Fixture, delay_ms: u64, hold_scan: Option<fs::File>) {
 fn plain_starts(case: &str) {
     for delay_ms in [300, 3000] {
         let f = Fixture::new(false);
-        symlink("/usr/bin/false", f.path("tailscale")).unwrap();
         fs::remove_file(f.path("usage.db")).unwrap();
         fs::create_dir_all(f.path(".claude/projects/fixture")).unwrap();
         f.write(".claude/projects/fixture/test.jsonl", "{}\n");
@@ -782,7 +785,6 @@ fn shutdown_during_scan(enabled: bool) {
     if !enabled {
         fs::remove_file(f.path("jobs.toml")).unwrap();
     }
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
     // Block account discovery under the engine lock without populating
     // the server's temporary HOME. Only the synthetic config has a pipe.
@@ -898,7 +900,6 @@ fn snapshot_uses_configured_git_executable() {
 fn serve_case(case: &str) {
     use rustix::process::{Pid, Signal, kill_process};
     let f = Fixture::new(false);
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
     let config = f.path("jobs.toml");
     let owner = match case {
@@ -929,6 +930,10 @@ fn serve_case(case: &str) {
         "unreadable" => {
             fs::remove_file(&config).unwrap();
             fs::create_dir(config).unwrap();
+        }
+        "dangling" => {
+            fs::remove_file(&config).unwrap();
+            symlink(f.path("gone"), &config).unwrap();
         }
         "disabled" => f.write("jobs.toml", "[orchestrator]\nenabled=false"),
         _ => (),
@@ -1068,7 +1073,7 @@ fn serve_case(case: &str) {
     if case != "stalled" {
         assert_eq!(
             log.matches("tracti jobs:").count(),
-            usize::from(case != "disabled"),
+            usize::from(!matches!(case, "disabled" | "missing")),
             "{case} {log}"
         );
     }
@@ -1374,7 +1379,6 @@ fn shutdown_during_launch(ssh: bool) {
     };
     f.json(&["submit", "-f", "image.yaml"]);
     fs::remove_file(f.path("usage.db")).unwrap();
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     let status = f
         .env(Command::new("/usr/bin/python3"))
         .env("FIXTURE_TLS", std::env::current_exe().unwrap())

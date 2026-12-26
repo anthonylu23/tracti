@@ -97,8 +97,9 @@ running. The scheduler reconciles them after it restarts, matching its
 records against what the worker reports. Check the job's state before
 you retry an interrupted operation.
 
-If the jobs configuration is missing, unreadable or invalid, the server
-prints one jobs diagnostic and usage stays available. If a foreground
+Without `jobs.toml`, the server prints nothing about jobs.
+If the file is unreadable or invalid, the server prints one jobs
+diagnostic and usage stays available. If a foreground
 run (`run --local`, below) owns the queue, the server keeps trying to
 take over and does so after that run exits. Local queue commands work
 without the server. Jobs stay queued until a scheduler runs, and a
