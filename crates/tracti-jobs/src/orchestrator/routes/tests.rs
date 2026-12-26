@@ -1,0 +1,294 @@
+//! Drive real scheduler ticks and SSH pipes with an isolated, scripted peer.
+use super::*;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+struct Fixture {
+    scheduler: Orchestrator,
+    client: Orchestrator,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.scheduler.shutdown.stop();
+    }
+}
+
+fn run(test: impl FnOnce(&Fixture)) {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(path) = std::env::var_os("TRACTI_SCHEDULER_FIXTURE") else {
+        let script = dir.path().join("peer");
+        fs::write(
+            &script,
+            include_str!("../../../tests/common/scheduler_ssh.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .env("TRACTI_SSH", &script)
+                .env("TRACTI_SCHEDULER_FIXTURE", &script)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    };
+    assert_eq!(std::env::var_os("TRACTI_SSH").unwrap(), path);
+    let root = Path::new(&path).parent().unwrap();
+    let key = root.join(ssh::KEY);
+    fs::write(&key, b"fixture").unwrap();
+    fs::set_permissions(key, fs::Permissions::from_mode(0o600)).unwrap();
+    let open = || {
+        Orchestrator::open(
+            root,
+            OrchestratorSettings {
+                controller_id: "owner".into(),
+                max_queued_per_submitter: 16,
+                max_running_per_submitter: 8,
+                bypass_limit: 1,
+                max_launch_refusals: 1,
+            },
+            BTreeMap::new(),
+            Arc::new(chrono::Utc::now),
+        )
+        .unwrap()
+    };
+    let mut scheduler = open();
+    scheduler.set_local("/bin/false".into(), Arc::default());
+    // Seed the enrollment directly. No DNS, key generation or diagnostics.
+    scheduler
+        .store
+        .tx(|db| {
+            db.put_node(&JobNode {
+                name: "box".into(),
+                worker_id: "box".into(),
+                ssh: "user@box".into(),
+                generation: 1,
+                capacity: None,
+                reserved: None,
+                fence_pending: false,
+                command: None,
+                probe: None,
+                draining: false,
+                last_contact: None,
+                blocked: None,
+            })
+        })
+        .unwrap();
+    test(&Fixture {
+        scheduler,
+        client: open().serving(),
+    });
+}
+
+impl Fixture {
+    fn submit(&self, key: &str, snapshot: bool) -> JobId {
+        let mut spec = crate::parse_yaml("name: job\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 1GiB}").unwrap();
+        let artifact = snapshot.then(|| {
+            spec.source.mode = SourceMode::Worktree;
+            let sha256 = crate::input::sha256(key.as_bytes());
+            self.scheduler
+                .put_artifact(&ArtifactChunk {
+                    bytes: key.as_bytes().to_vec(),
+                    sha256: sha256.clone(),
+                    offset: 0,
+                    last: true,
+                })
+                .unwrap();
+            SourceArtifact {
+                sha256,
+                git_commit: "test".into(),
+                dirty: true,
+            }
+        });
+        self.scheduler
+            .submit(&SubmitJob {
+                spec,
+                artifact,
+                idempotency_key: key.into(),
+                context: SubmissionContext {
+                    transport: None,
+                    submitter: "owner".into(),
+                    machine: "here".into(),
+                    project: "p".into(),
+                    tags: vec![],
+                    session: None,
+                    rex_pane: None,
+                },
+            })
+            .unwrap()
+            .id
+    }
+
+    fn mark(&self, name: &str) {
+        fs::write(self.scheduler.directory.join(name), []).unwrap();
+    }
+
+    fn count(&self, name: &str) -> usize {
+        fs::read_to_string(self.scheduler.directory.join(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn assert_three_windows(&self, name: &str) {
+        let times: Vec<f64> = fs::read_to_string(self.scheduler.directory.join(name))
+            .unwrap()
+            .lines()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[1] - times[0] >= 1.0 && times[2] - times[1] >= 2.0,
+            "{times:?}"
+        );
+    }
+
+    fn until(&self, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(6);
+        while !done() {
+            assert!(
+                Instant::now() < end,
+                "scheduler stalled, {} failed stops, {} uploads, {} offline connections",
+                self.count("failed"),
+                self.count("uploads"),
+                self.count("connections")
+            );
+            self.scheduler.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn state(&self, id: JobId) -> JobState {
+        self.scheduler.get(id).unwrap().job.state
+    }
+
+    fn running(&self) -> [JobId; 4] {
+        let jobs = ["one", "two", "three", "four"].map(|key| self.submit(key, false));
+        self.until(|| jobs.iter().all(|&job| self.state(job) == JobState::Running));
+        jobs
+    }
+}
+
+#[test]
+fn other_stops_complete_across_repeated_stop_failures() {
+    run(|f| {
+        let [bad, peers @ ..] = f.running();
+        f.mark("refuse");
+        f.client.cancel(bad).unwrap();
+        for (window, peer) in peers.into_iter().enumerate() {
+            f.client.cancel(peer).unwrap();
+            f.until(|| f.count("failed") > window && f.state(peer) == JobState::Cancelled);
+            assert_eq!(f.state(bad), JobState::CancelRequested);
+        }
+        f.assert_three_windows("failed");
+        assert_eq!(
+            f.scheduler.nodes().unwrap()[0]
+                .reserved
+                .as_ref()
+                .unwrap()
+                .cpus,
+            1
+        );
+    });
+}
+
+#[test]
+fn image_only_jobs_launch_across_repeated_upload_failures() {
+    run(|f| {
+        let snapshot = f.submit("broken", true);
+        for window in 1..=3 {
+            let job = f.submit(&format!("image-{window}"), false);
+            f.until(|| f.count("uploads") >= window * 2 && f.state(job) == JobState::Running);
+            assert_eq!(f.scheduler.get(job).unwrap().attempts.len(), 1);
+            assert!(f.scheduler.get(snapshot).unwrap().attempts.is_empty());
+        }
+    });
+}
+
+#[test]
+fn a_stalled_stop_does_not_hold_up_another_stop() {
+    run(|f| {
+        let [bad, good, ..] = f.running();
+        f.mark("stall");
+        f.client.cancel(bad).unwrap();
+        f.until(|| f.count("failed") == 1);
+        f.client.cancel(good).unwrap();
+        f.until(|| f.state(good) == JobState::Cancelled);
+        assert_eq!(f.count("failed"), 1);
+    });
+}
+
+#[test]
+fn a_stalled_upload_does_not_hold_up_inventory_or_other_transfers() {
+    run(|f| {
+        f.mark("stall");
+        f.submit("broken", true);
+        f.until(|| f.count("uploads") == 1);
+        let image = f.submit("image", false);
+        let other = f.submit("other", true);
+        f.until(|| f.state(image) == JobState::Running && f.state(other) == JobState::Running);
+        assert_eq!(f.count("uploads"), 1);
+    });
+}
+
+#[test]
+fn an_offline_worker_costs_one_connection_per_retry_window() {
+    run(|f| {
+        let jobs = f.running();
+        f.mark("down");
+        for id in jobs {
+            f.client.cancel(id).unwrap();
+        }
+        f.until(|| f.count("connections") >= 3);
+        f.assert_three_windows("connections");
+        assert!(
+            jobs.iter()
+                .all(|&job| f.state(job) == JobState::CancelRequested)
+        );
+    });
+}
+
+#[test]
+fn pending_cancellation_does_not_wait_for_a_stalled_inspection() {
+    run(|f| {
+        let [_, good, ..] = f.running();
+        f.mark("hold-inventory");
+        f.until(|| f.count("inspecting") == 1);
+        f.client.cancel(good).unwrap();
+        f.until(|| f.state(good) == JobState::Cancelled);
+        assert_eq!(f.count("inspecting"), 1);
+    });
+}
+
+#[test]
+fn a_pending_forced_fence_blocks_placement_but_not_other_observations() {
+    run(|f| {
+        let [lost, live, cancel, ..] = f.running();
+        fs::remove_file(f.scheduler.directory.join("1.container")).unwrap();
+        f.until(|| f.state(lost) == JobState::Uncertain);
+        // Seed the committed loss directly. There is no network probe here.
+        let attempt = f.scheduler.get(lost).unwrap().attempts[0].id;
+        f.scheduler
+            .finish_resolution(
+                attempt,
+                &f.scheduler.nodes().unwrap()[0],
+                Some(LossEvidence::TransportUnreachable),
+                None,
+            )
+            .unwrap();
+        let waiting = f.submit("waiting", false);
+        f.until(|| f.count("fencing") == 1);
+        f.client.cancel(cancel).unwrap();
+        f.until(|| f.state(cancel) == JobState::Cancelled);
+        assert_eq!(f.state(live), JobState::Running);
+        assert_eq!(f.state(waiting), JobState::Queued);
+        assert_eq!(f.count("fencing"), 1);
+    });
+}

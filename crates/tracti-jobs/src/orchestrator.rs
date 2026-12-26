@@ -10,6 +10,7 @@ use crate::{
     store::{Db, Observation, Receipt, Record, Store},
     worker::{TransportError, check_frame},
 };
+use routes::{Action, Pending};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -549,9 +550,9 @@ impl Orchestrator {
         let (parallel, active) = self.active_deliveries()?;
         self.release_unsent(|id| !active.contains(&id))?;
         if !parallel {
-            self.retry_stops(None)?;
+            self.retry_stops(None, None)?;
         }
-        self.expire(None, parallel)?;
+        self.expire(None, parallel, None)?;
         if !self.stopping() && self.expire_archives().is_err() {
             eprintln!("tracti jobs: snapshot cleanup pending");
         }
@@ -565,7 +566,7 @@ impl Orchestrator {
             self.inspect(None)?
         };
         if !parallel {
-            self.recover_forced(&mut fleet)?;
+            self.recover_forced(&mut fleet, None)?;
         }
         if self.stopping() {
             return Ok(());
@@ -584,6 +585,9 @@ impl Orchestrator {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;
                 };
+                // An outstanding background fence bars placement from
+                // this sample. Still validate and reconcile its other rows.
+                let placement_block = sample.blocked.take();
                 let mut unreserved = false;
                 if let Ok(inv) = &sample.inventory {
                     node.last_contact = sample.received;
@@ -657,6 +661,7 @@ impl Orchestrator {
                     _ => None,
                 };
                 db.put_node(node)?;
+                sample.blocked = sample.blocked.or(placement_block);
                 // Derive uncertainty from reservations so a successful stop or
                 // manual resolution clears this block in the same transaction.
                 if schedule::blocked_by_attempt(&node.worker_id, &records, &sample.unconfirmed)
@@ -671,7 +676,7 @@ impl Orchestrator {
             return Ok(());
         }
         if !parallel {
-            self.stage_queued(&mut fleet)?;
+            self.stage_queued(&mut fleet, None)?;
         }
         if self.stopping() {
             return Ok(());
@@ -748,7 +753,11 @@ impl Orchestrator {
         self.deliver_batch(launches)
     }
 
-    fn retry_stops(&self, node: Option<&JobNode>) -> ApiResult<()> {
+    fn retry_stops(
+        &self,
+        node: Option<&JobNode>,
+        mut pending: Option<&mut Pending>,
+    ) -> ApiResult<()> {
         let tasks = self.store.read(|db| {
             let nodes = db.nodes()?;
             let mut tasks = Vec::new();
@@ -775,16 +784,30 @@ impl Orchestrator {
             if self.stopping() {
                 break;
             }
-            if resolve {
-                let attempt = record.active().unwrap();
-                // A missing acknowledgement leaves the same intent durable.
-                if let Ok((observation, _order)) =
-                    self.fence(&route, attempt, record.job.resolved.spec.grace_period)
-                {
-                    self.finish_resolution(attempt.id, &route, None, Some(observation))?;
-                }
+            let id = record.active().unwrap().id;
+            let key = if resolve {
+                Action::Fence(id)
             } else {
-                self.stop(record, &route)?;
+                Action::Stop(id)
+            };
+            let retry = move |q: &Self, node: &JobNode| {
+                if resolve {
+                    let attempt = record.active().unwrap();
+                    // A missing acknowledgement leaves the same intent durable.
+                    if let Ok((observation, _order)) =
+                        q.fence(node, attempt, record.job.resolved.spec.grace_period)
+                    {
+                        q.finish_resolution(id, node, None, Some(observation))?;
+                    }
+                } else {
+                    q.stop(record, node)?;
+                }
+                Ok(())
+            };
+            if let Some(tasks) = &mut pending {
+                tasks.add(key, retry);
+            } else {
+                retry(self, &route)?;
             }
         }
         Ok(())
@@ -1109,7 +1132,11 @@ impl Orchestrator {
 
     // A forced loss releases the submitter's slot but leaves a durable
     // fence obligation. Even an empty inventory cannot rule out late delivery.
-    fn recover_forced(&self, fleet: &mut Fleet) -> ApiResult<()> {
+    fn recover_forced(
+        &self,
+        fleet: &mut Fleet,
+        mut pending: Option<&mut Pending>,
+    ) -> ApiResult<()> {
         let forced = self.store.read(|db| {
             Ok(db
                 .records()?
@@ -1149,9 +1176,18 @@ impl Orchestrator {
                 // before contacting the worker in case the reply is lost.
                 self.update_forced(&node, a.id, true, None)?;
             }
-            if let Ok((observation, _order)) =
-                self.fence(&node, a, record.job.resolved.spec.grace_period)
-            {
+            let grace = record.job.resolved.spec.grace_period;
+            if let Some(tasks) = &mut pending {
+                let attempt = a.clone();
+                tasks.add(Action::Fence(a.id), move |q, node| {
+                    if let Ok((observation, _order)) = q.fence(node, &attempt, grace) {
+                        q.update_forced(node, attempt.id, false, Some(observation))?;
+                    }
+                    Ok(())
+                });
+                // Await a fresh sample after the background fence commits.
+                fleet.get_mut(&node.name).unwrap().blocked = Some(PendingReason::InventoryConflict);
+            } else if let Ok((observation, _order)) = self.fence(&node, a, grace) {
                 self.update_forced(&node, a.id, false, Some(observation))?;
                 refresh.insert((route.clone(), a.worker_id.clone()));
             }

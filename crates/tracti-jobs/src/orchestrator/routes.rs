@@ -9,6 +9,7 @@ use crate::process::ssh::{self, SshWorker};
 pub(super) struct Remote {
     links: Mutex<BTreeMap<i64, Arc<SshWorker>>>,
     inspections: Mutex<BTreeMap<i64, Inspection>>,
+    maintenance: Mutex<BTreeMap<i64, Arc<Mutex<Maintenance>>>>,
     deliveries: Mutex<BTreeMap<String, InFlight>>,
     distributed: std::sync::atomic::AtomicBool,
 }
@@ -16,12 +17,153 @@ pub(super) struct Remote {
 #[cfg(target_os = "linux")]
 struct Inspection {
     removals: i64,
-    result: std::sync::mpsc::Receiver<ApiResult<Sample>>,
+    result: std::sync::mpsc::Receiver<ApiResult<Option<Sample>>>,
 }
 #[cfg(target_os = "linux")]
 struct InFlight {
     ids: Vec<AttemptId>,
     handle: std::thread::JoinHandle<ApiResult<()>>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Action {
+    Stop(AttemptId),
+    Fence(AttemptId),
+    Collect(JobId),
+    Stage(String),
+}
+
+type Outcome = Result<(), PendingReason>;
+type Task = Box<dyn FnOnce(&Orchestrator, &JobNode) -> Outcome + Send>;
+
+// Rebuild from current intents on each pass. Only work already started
+// survives to the next inventory, keyed by the enrollment generation.
+#[derive(Default)]
+pub(super) struct Pending {
+    pub(super) actions: BTreeMap<Action, Task>,
+    pub(super) staged: BTreeMap<String, Outcome>,
+}
+
+impl Pending {
+    pub(super) fn add(
+        &mut self,
+        key: Action,
+        f: impl FnOnce(&Orchestrator, &JobNode) -> ApiResult<()> + Send + 'static,
+    ) {
+        self.actions.insert(
+            key,
+            Box::new(move |q, n| f(q, n).map_err(|_| PendingReason::Unreachable)),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Maintenance {
+    inventory: Option<(i64, std::sync::mpsc::Receiver<ApiResult<Sample>>)>,
+    active: BTreeMap<Action, std::thread::JoinHandle<Outcome>>,
+    last: Option<Action>,
+}
+
+#[cfg(target_os = "linux")]
+impl Maintenance {
+    // A stalled inventory cannot delay a new cancellation. Keep one
+    // inspection across passes with its original tombstone boundary.
+    fn inspect(
+        &mut self,
+        owner: &Orchestrator,
+        node: &JobNode,
+        removals: i64,
+    ) -> ApiResult<Option<Sample>> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        // Only a successful inventory can have created active reservations
+        // on this enrollment. Preserve the first-sample wake on a slow link.
+        if node.probe.is_none() {
+            return owner.inspect_node(node, true).map(Some);
+        }
+        if self.inventory.is_none() {
+            let queue = Orchestrator(owner.0.clone());
+            let n = node.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("jobs-inspect".into())
+                .spawn(move || {
+                    let _ = tx.send(queue.inspect_node(&n, true));
+                })
+                .map_err(ApiError::internal)?;
+            self.inventory = Some((removals, rx));
+        }
+        let (before, result) = self.inventory.as_ref().unwrap();
+        let same = *before == removals;
+        let reply = result.recv_timeout(std::time::Duration::from_millis(40));
+        if matches!(reply, Err(RecvTimeoutError::Timeout)) {
+            return Ok(None);
+        }
+        self.inventory = None;
+        let sample = reply.map_err(|_| ApiError::internal("inspection interrupted"))??;
+        Ok(same.then_some(sample))
+    }
+
+    fn poll(&mut self, have_sample: bool) -> Pending {
+        let mut pending = Pending::default();
+        for (key, handle) in std::mem::take(&mut self.active) {
+            if !handle.is_finished() || (!have_sample && matches!(key, Action::Stage(_))) {
+                self.active.insert(key, handle);
+                continue;
+            }
+            let result = handle.join().unwrap_or(Err(PendingReason::Unreachable));
+            if let Action::Stage(hash) = key {
+                pending.staged.insert(hash, result);
+            } else if result.is_err() {
+                eprintln!("tracti jobs: worker action pending");
+            }
+        }
+        pending
+    }
+
+    fn start(
+        &mut self,
+        owner: &Orchestrator,
+        node: &JobNode,
+        mut pending: Pending,
+    ) -> ApiResult<()> {
+        // Rotate even if earlier requests fail immediately on every pass.
+        const LIMIT: usize = 4;
+        let mut first = BTreeMap::new();
+        if let Some(last) = &self.last {
+            first = pending.actions.split_off(last);
+            if let Some(old) = first.remove(last) {
+                pending.actions.insert(last.clone(), old);
+            }
+        }
+        let running = self.active.values().filter(|h| !h.is_finished()).count();
+        let mut slots = LIMIT - running;
+        for (key, task) in first.into_iter().chain(pending.actions) {
+            if slots == 0 || owner.stopping() {
+                break;
+            }
+            if self.active.contains_key(&key) {
+                continue;
+            }
+            slots -= 1;
+            let queue = Orchestrator(owner.0.clone());
+            let route = node.clone();
+            let stage = matches!(key, Action::Stage(_));
+            let handle = std::thread::Builder::new()
+                .name("jobs-action".into())
+                .spawn(move || {
+                    let result = task(&queue, &route);
+                    if stage && result.is_ok() {
+                        crate::host::wake(&queue.directory);
+                    }
+                    result
+                })
+                .map_err(ApiError::internal)?;
+            self.last = Some(key.clone());
+            self.active.insert(key, handle);
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Slot<'a>(&'a Mutex<BTreeMap<String, usize>>, String);
@@ -78,33 +220,43 @@ impl Orchestrator {
         let _ = (ssh, node);
         #[cfg(target_os = "linux")]
         if let Some(local) = &self.local {
-            let lease = node.map(|n| crate::process::Lease(self.store.clone(), n.clone()));
             if ssh == "local" {
                 let mut worker =
                     crate::ProcessWorker::local(local.clone()).with_shutdown(self.shutdown.clone());
-                worker.lease = lease;
+                worker.lease = node.map(|n| crate::process::Lease(self.store.clone(), n.clone()));
                 return Some(Arc::new(worker));
             }
             if ssh::valid(ssh) {
-                let make = || {
-                    Arc::new(SshWorker::new(
+                return Some(match node {
+                    Some(node) => self.ssh_link(node),
+                    None => Arc::new(SshWorker::new(
                         &self.directory,
                         ssh,
                         self.shutdown.clone(),
-                        lease,
-                    ))
-                };
-                let Some(node) = node else {
-                    return Some(make());
-                };
-                self.evict_retired();
-                let mut links = self.remote.links.lock().unwrap();
-                let link = links.entry(node.generation).or_insert_with(make);
-                return Some(link.clone());
+                        None,
+                    )),
+                });
             }
             return None;
         }
         self.workers.get(name).cloned()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ssh_link(&self, node: &JobNode) -> Arc<SshWorker> {
+        self.evict_retired();
+        let mut links = self.remote.links.lock().unwrap();
+        links
+            .entry(node.generation)
+            .or_insert_with(|| {
+                Arc::new(SshWorker::new(
+                    &self.directory,
+                    &node.ssh,
+                    self.shutdown.clone(),
+                    Some(crate::process::Lease(self.store.clone(), node.clone())),
+                ))
+            })
+            .clone()
     }
 
     pub(super) fn probe(&self, node: &mut JobNode) -> ApiResult<()> {
@@ -221,15 +373,46 @@ impl Orchestrator {
 
     // Per-enrollment maintenance. No queue lock spans an agent reply.
     #[cfg(target_os = "linux")]
-    fn sample_node(&self, node: &JobNode) -> ApiResult<Sample> {
-        self.retry_stops(Some(node))?;
-        self.expire(Some(node), true)?;
-        let mut fleet = Fleet::from([(node.name.clone(), self.inspect_node(node, true)?)]);
-        self.recover_forced(&mut fleet)?;
-        self.stage_queued(&mut fleet)?;
-        fleet
-            .remove(&node.name)
-            .ok_or_else(|| ApiError::unavailable("obsolete enrollment"))
+    fn sample_node(&self, node: &JobNode, removals: i64) -> ApiResult<Option<Sample>> {
+        if node.ssh == "local" {
+            self.retry_stops(Some(node), None)?;
+            self.expire(Some(node), true, None)?;
+            let mut fleet = Fleet::from([(node.name.clone(), self.inspect_node(node, true)?)]);
+            self.recover_forced(&mut fleet, None)?;
+            self.stage_queued(&mut fleet, None)?;
+            return Ok(fleet.remove(&node.name));
+        }
+        let state = self
+            .remote
+            .maintenance
+            .lock()
+            .unwrap()
+            .entry(node.generation)
+            .or_default()
+            .clone();
+        // Only this generation's own sampling thread takes this lock.
+        let mut work = state.lock().unwrap();
+        if !self.ssh_link(node).check_route() {
+            // Mark cancellations uncertain, with no additional SSH children.
+            if let Some((boundary, _)) = &mut work.inventory {
+                // Drain but never use an older sample after losing the route.
+                *boundary = -1;
+            }
+            self.retry_stops(Some(node), None)?;
+            return self.inspect_node(node, true).map(Some);
+        }
+        let sample = work.inspect(self, node, removals)?;
+        let mut tasks = work.poll(sample.is_some());
+        self.retry_stops(Some(node), Some(&mut tasks))?;
+        self.expire(Some(node), true, Some(&mut tasks))?;
+        let mut fleet = Fleet::new();
+        if let Some(sample) = sample {
+            fleet.insert(node.name.clone(), sample);
+            self.recover_forced(&mut fleet, Some(&mut tasks))?;
+            self.stage_queued(&mut fleet, Some(&mut tasks))?;
+        }
+        work.start(self, node, tasks)?;
+        Ok(fleet.remove(&node.name))
     }
 
     #[cfg(target_os = "linux")]
@@ -239,6 +422,11 @@ impl Orchestrator {
         pending.retain(|id, _| nodes.iter().any(|n| n.generation == *id));
         self.remote
             .links
+            .lock()
+            .unwrap()
+            .retain(|id, _| nodes.iter().any(|n| n.generation == *id));
+        self.remote
+            .maintenance
             .lock()
             .unwrap()
             .retain(|id, _| nodes.iter().any(|n| n.generation == *id));
@@ -265,12 +453,12 @@ impl Orchestrator {
             std::thread::Builder::new()
                 .name("jobs-maintenance".into())
                 .spawn(move || {
-                    let sample = queue.sample_node(&n);
+                    let sample = queue.sample_node(&n, removals);
                     // Enrollment already woke the scheduler, but this first
                     // inspection may outlast the fleet grace period. Notify
                     // after sending, without making every poll self-trigger.
                     let first =
-                        n.probe.is_none() && sample.as_ref().is_ok_and(|s| s.inventory.is_ok());
+                        n.probe.is_none() && matches!(&sample, Ok(Some(s)) if s.inventory.is_ok());
                     if tx.send(sample).is_ok() && first {
                         crate::host::wake(&queue.directory);
                     }
@@ -284,7 +472,7 @@ impl Orchestrator {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(40);
         loop {
             pending.retain(|id, p| match p.result.try_recv() {
-                Ok(Ok(sample)) => {
+                Ok(Ok(Some(sample))) => {
                     if p.removals == removals
                         && let Some(n) = nodes.iter().find(|n| n.generation == *id)
                     {
@@ -355,3 +543,6 @@ fn serving_cache_drops_revoked_generations() {
         assert!(serving.remote.links.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

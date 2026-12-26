@@ -592,14 +592,32 @@ generation links on node listing, removal and SSH link lookup. Carry
 each maintenance task's captured binding through Stop, Fence and Collect
 and verify it again in the result transaction.
 
-A handle backs off failed destinations exponentially from one to 30
-seconds. Stop, Fence and Collect share a separate backoff so their
-failures cannot suppress Inspect, inventory pages or dispatch. Hello
-bypasses backoff. Once a production scheduler sees SSH,
-run one maintenance task per enrolled generation for stop retries, due
-collection, pending loss requests, inspection, fence recovery and staging.
-Poll results across ticks with one fleet-wide grace of at most 40 ms for new work. Each
-sample carries the event boundary and removal count. Skip pending workers.
+**Only a failed route check backs off the route. A failed operation
+delays only another try at that operation.** Keep the timers per handle
+and enrollment generation. Double the delay from one second up to 30
+seconds. Before starting concurrent work on an SSH worker, the scheduler
+opens one SSH connection to the agent and closes stdin without sending a
+request. Allow five seconds for a successful exit. A failed check leaves
+the route closed until a later check succeeds. While down, try just once
+per retry window regardless of the number of pending jobs. This check
+cannot authorize forced loss. Explicit Hello and loss probes remain fresh.
+
+Key Stop, Fence, Collect, Launch and Wait separately by attempt. Give
+Inspect its own timer. Track inventory pages by snapshot and offset,
+manifests by attempt, and reads by attempt, file where applicable and
+offset. Presence checks and upload chunks for one archive share a timer
+by digest. Only confirmation of the complete tree clears its failures.
+A lost job reply alone says nothing about the route, even on SSH exit 255.
+
+Once a production scheduler sees SSH, poll each enrollment independently
+with one fleet-wide grace of at most 40 ms for new work. Keep one
+inspection in flight with its original event boundary and removal count.
+After the initial inventory, a slow inspection can span passes while
+stops, requested fences and collections proceed. On each SSH worker
+run up to four background operations for these actions, forced fence
+recovery and staging. Rotate among pending operations and skip those
+already running. Rebuild the pending list from the queue on each pass.
+After a forced fence, require a fresh inspection before placement.
 After committing reservations, deliver in order per worker concurrently
 across workers. Only join finished batches. Exclude unfinished batches
 from unsent recovery and their workers from new inspections until delivery
@@ -607,10 +625,11 @@ finishes. Background work retains the scheduler lock. Explicit plan and
 probe requests also query workers concurrently. A plan contacts only
 workers named in placement when that list is nonempty.
 
-Only `PutArtifact`, `ReadOutput`, `Logs` and `InventoryPage` share a serial
-session per handle and generation. Retire it at 256 requests or 15 seconds idle.
-A bounded queue admits eight waiting frames. One deadline covers
-admission, transmission, response and at most one replay of the same
+Only `PutArtifact`, `ReadOutput`, `Logs` and `InventoryPage` reuse SSH
+sessions. Lend an idle session to one exchange at a time. Concurrent
+transfers on the same enrollment use separate pipes so a stalled chunk
+cannot block another transfer. Retire a session at 256 requests or
+15 seconds idle. One deadline covers transmission, response and at most one replay of the same
 frame on a new session. Require the exact request id, protocol and frame
 size. A delayed reply for a previous request fails the next id check.
 All other operations use one exchange per child, including Launch,
@@ -739,7 +758,9 @@ serializes queue publication and eviction. Verify SHA-256, sync and
 rename under `snapshots/`. The worker uses a separate lock per digest.
 
 A tick probes `HasArtifact` and sends missing archives through bounded
-`PutArtifact` calls, once per eligible worker and digest per tick. Include
+`PutArtifact` calls. Start at most one transfer per eligible worker and
+digest per tick. On SSH, a later inventory pass takes the result of the
+background transfer. Image-only jobs can use the current inventory. Include
 workers where draining current reservations would let the job fit.
 Select only workers that staged the snapshot. A failed or interrupted
 transfer on one worker leaves other staged workers eligible.
@@ -812,7 +833,7 @@ at a time is serialized with enrollment changes.
 Each tick recovers unsent reservations outside active delivery batches.
 Retry stops, run due collections, inspect workers including exited
 containers and recover forced fences. In a distributed queue the worker
-task stages eligible snapshots with its inspection. Otherwise stage after
+task checks which snapshots to stage with its inspection. Otherwise stage after
 reconciliation. If the number of removed job tombstones changed during
 inspection, discard the sample and retry on the next wake or tick.
 Reconcile outstanding attempts and re-read the queue, enrollment

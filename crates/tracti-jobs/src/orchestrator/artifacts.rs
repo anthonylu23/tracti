@@ -233,7 +233,11 @@ impl Orchestrator {
 
     // Do this before committing Dispatching. Even an interruption halfway
     // through the upload must leave no attempt to reconcile.
-    pub(super) fn stage_queued(&self, fleet: &mut Fleet) -> ApiResult<()> {
+    pub(super) fn stage_queued(
+        &self,
+        fleet: &mut Fleet,
+        mut pending: Option<&mut Pending>,
+    ) -> ApiResult<()> {
         let (records, nodes) = self.store.read(|db| Ok((db.records()?, db.nodes()?)))?;
         retain_current(fleet, &nodes);
         for record in &records {
@@ -260,10 +264,20 @@ impl Orchestrator {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;
                 };
-                sample
-                    .artifacts
-                    .entry(hash.clone())
-                    .or_insert_with(|| self.stage(node, hash));
+                sample.artifacts.entry(hash.clone()).or_insert_with(|| {
+                    let Some(tasks) = &mut pending else {
+                        return self.stage(node, hash);
+                    };
+                    if let Some(result) = tasks.staged.remove(hash) {
+                        return result;
+                    }
+                    let hash = hash.clone();
+                    tasks.actions.insert(
+                        Action::Stage(hash.clone()),
+                        Box::new(move |q, n| q.stage(n, &hash)),
+                    );
+                    Err(PendingReason::AwaitingTick)
+                });
             }
         }
         Ok(())

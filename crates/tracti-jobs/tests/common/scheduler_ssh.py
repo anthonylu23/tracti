@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+"""One synthetic SSH destination. Only the first Stop and 'broken' upload fail."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).parent
+
+
+def record(name):
+    with (root / name).open('a') as out:
+        print(time.monotonic(), file=out)
+
+
+def fail(name):
+    record(name)
+    if (root / 'stall').exists():
+        time.sleep(30)
+    sys.exit(1)
+
+
+if (root / 'down').exists():
+    record('connections')
+    sys.exit(255)
+
+caps = dict(worker_id='box', enabled=True, docker=True, pool=dict(cpus=8, memory=16 << 30),
+            reserve=0, allowed_images=['img'], volumes={}, gpu_devices=[])
+host = dict(free_memory=16 << 30, pressured=False, devices=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req['command']
+    if cmd == 'inspect':
+        if (root / 'hold-inventory').exists():
+            record('inspecting')
+            time.sleep(30)
+        rows = []
+        for path in root.glob('*.container'):
+            try:
+                rows.append(json.loads(path.read_text()))
+            except FileNotFoundError:
+                pass  # A concurrent stop removed it.
+        reply = dict(inventory=dict(capabilities=caps, evidence=host, containers=rows))
+    elif 'launch' in cmd:
+        launch = cmd['launch']
+        attempt = launch['attempt']
+        job = attempt['job']
+        c = dict(attempt=attempt, name=f"tracti-{job}-a{attempt['number']}",
+                 digest=launch['resolved']['digest'], reservation=launch['reservation'],
+                 started_at='2026-12-20T00:00:00Z')
+        (root / f'{job}.container').write_text(json.dumps(c))
+        reply = dict(launched=dict(container=c, evidence=host))
+    elif 'fence' in cmd:
+        record('fencing')
+        time.sleep(30)
+    elif 'stop' in cmd:
+        attempt = cmd['stop']['attempt']
+        job = attempt['job']
+        if job == 1:
+            if (root / 'refuse').exists() and (root / 'failed').exists():
+                record('failed')
+                print(json.dumps(dict(protocol=1, request_id=req['request_id'],
+                                      reply=dict(refused='unreachable'))), flush=True)
+                continue
+            fail('failed')
+        (root / f'{job}.container').unlink(missing_ok=True)
+        reply = dict(stopped=dict(attempt=attempt, execution='started', oom_evidence='unknown'))
+    elif 'has_artifact' in cmd:
+        reply = dict(artifact=dict(present=False))
+    elif 'put_artifact' in cmd:
+        if cmd['put_artifact']['sha256'] == hashlib.sha256(b'broken').hexdigest():
+            fail('uploads')
+        reply = dict(artifact=dict(present=True))
+    else:
+        sys.exit(1)
+    print(json.dumps(dict(protocol=1, request_id=req['request_id'], reply=reply)), flush=True)

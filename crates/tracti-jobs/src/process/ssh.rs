@@ -9,6 +9,7 @@ enum Mode {
 }
 use super::*;
 use std::{
+    collections::BTreeMap,
     os::unix::fs::MetadataExt,
     path::Path,
     sync::{Mutex, mpsc},
@@ -183,7 +184,7 @@ impl Endpoint {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => break,
             };
-            // Only the three idempotent operations below get here. On
+            // Only the idempotent operations below get here. On
             // loss retry exactly the same bytes, including the offset.
             let mut result = Err(TransportError::NotSent);
             for _ in 0..2 {
@@ -264,11 +265,57 @@ impl Frame {
     }
 }
 
+// Scope a retry to what failed. In particular, a lost reply (even an SSH
+// exit 255) says nothing about the availability of a different command.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Operation {
+    Route,
+    Enroll,
+    Inspect,
+    Page(String, u64),
+    Launch(AttemptId),
+    Wait(AttemptId),
+    Stop(AttemptId),
+    Fence(AttemptId),
+    Collect(AttemptId),
+    Logs(AttemptId, u64),
+    Manifest(AttemptId),
+    Output(AttemptId, OutputPath, u64),
+    Upload(String),
+}
+
+impl Operation {
+    fn key(command: &AgentCommand) -> Option<Self> {
+        use AgentCommand::*;
+        Some(match command {
+            Hello => return None, // Explicit probes are always fresh.
+            Enroll => Self::Enroll,
+            Inspect => Self::Inspect,
+            InventoryPage { snapshot, offset } => Self::Page(snapshot.clone(), *offset),
+            Launch(l) => Self::Launch(l.attempt),
+            Wait { attempt, .. } => Self::Wait(*attempt),
+            Stop { attempt, .. } => Self::Stop(*attempt),
+            Fence { attempt, .. } => Self::Fence(*attempt),
+            Collect { attempt, .. } => Self::Collect(*attempt),
+            Logs {
+                attempt, offset, ..
+            } => Self::Logs(*attempt, *offset),
+            OutputManifest { attempt } => Self::Manifest(*attempt),
+            ReadOutput {
+                attempt,
+                path,
+                offset,
+                ..
+            } => Self::Output(*attempt, path.clone(), *offset),
+            HasArtifact { sha256 } | PutArtifact { sha256, .. } => Self::Upload(sha256.clone()),
+        })
+    }
+}
+
 pub(crate) struct SshWorker {
     endpoint: Endpoint,
-    session: Mutex<Option<mpsc::SyncSender<Exchange>>>,
-    failures: Mutex<(u32, Instant)>,
-    maintenance: Mutex<(u32, Instant)>,
+    sessions: Mutex<Vec<mpsc::SyncSender<Exchange>>>,
+    failures: Mutex<BTreeMap<Operation, (u32, Instant)>>,
 }
 
 impl SshWorker {
@@ -285,45 +332,96 @@ impl SshWorker {
                 shutdown,
                 lease,
             },
-            session: Mutex::default(),
-            failures: Mutex::new((0, Instant::now())),
-            maintenance: Mutex::new((0, Instant::now())),
+            sessions: Mutex::default(),
+            failures: Mutex::default(),
         }
+    }
+
+    fn delayed(&self, key: &Operation) -> bool {
+        let failures = self.failures.lock().unwrap();
+        let now = Instant::now();
+        // Only a fresh route check can reopen a failed route.
+        (*key != Operation::Route && failures.contains_key(&Operation::Route))
+            || failures.get(key).is_some_and(|(_, until)| now < *until)
+    }
+
+    fn record(&self, key: Operation, success: bool) {
+        let mut failures = self.failures.lock().unwrap();
+        if success {
+            failures.remove(&key);
+            return;
+        }
+        let now = Instant::now();
+        // Discard old attempt, page and file keys once retries have ceased.
+        failures.retain(|k, (_, until)| {
+            *k == Operation::Route || now < *until + Duration::from_secs(30)
+        });
+        let (count, until) = failures.entry(key).or_insert((0, now));
+        *until = now + Duration::from_secs((1u64 << *count).min(30));
+        *count = (*count + 1).min(5);
+    }
+
+    // Check the scheduler route once before fanning out. EOF without any
+    // request exercises SSH and agent startup without invoking Docker or
+    // attributing a job-specific failure to the whole destination.
+    pub(crate) fn check_route(&self) -> bool {
+        if self.delayed(&Operation::Route) {
+            return false;
+        }
+        let mut state = self.endpoint.progress();
+        let end = Instant::now() + Duration::from_secs(5);
+        let ok = self
+            .endpoint
+            .spawn_for(Mode::Normal)
+            .is_ok_and(|mut child| {
+                ProcessWorker::exchange(
+                    &self.endpoint.shutdown.stopped,
+                    false,
+                    &mut child,
+                    &[],
+                    &mut false,
+                    end,
+                    &mut state,
+                )
+                .is_ok()
+                    && state.status.is_some_and(|s| s.success())
+            });
+        self.record(Operation::Route, ok);
+        ok
     }
 
     fn chunk(&self, frame: Frame) -> Reply {
         let (tx, rx) = mpsc::channel();
         let deadline = frame.deadline;
         let mut exchange = (frame, tx);
+        // Lend each session to one caller at a time. A stalled upload must
+        // never occupy the pipe needed for another digest or inventory page.
         loop {
             if Instant::now() >= deadline || self.endpoint.revoked() {
                 return Err(TransportError::NotSent);
             }
-            let mut slot = self.session.lock().unwrap();
-            if slot.is_none() {
-                let (sender, requests) = mpsc::sync_channel(8);
+            let idle = self.sessions.lock().unwrap().pop();
+            let sender = if let Some(sender) = idle {
+                sender
+            } else {
+                let (sender, requests) = mpsc::sync_channel(1);
                 let endpoint = self.endpoint.clone();
                 thread::Builder::new()
                     .name("jobs-ssh".into())
                     .spawn(move || endpoint.bulk(requests))
                     .map_err(|_| TransportError::NotSent)?;
-                *slot = Some(sender);
+                sender
+            };
+            if let Err(e) = sender.send(exchange) {
+                exchange = e.0;
+                continue;
             }
-            match slot.as_ref().unwrap().try_send(exchange) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Disconnected(e)) => {
-                    *slot = None;
-                    exchange = e;
-                }
-                Err(mpsc::TrySendError::Full(e)) => {
-                    exchange = e;
-                    drop(slot);
-                    thread::sleep(Duration::from_millis(2));
-                }
-            }
+            let result = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| TransportError::Lost)?;
+            self.sessions.lock().unwrap().push(sender);
+            return result;
         }
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(Err(TransportError::Lost))
     }
 }
 
@@ -349,13 +447,8 @@ impl SshWorker {
         use AgentCommand::*;
         let end = Instant::now() + budget(&request.command);
         let hello = matches!(request.command, Hello);
-        // Maintenance runs first on each tick. Its failures must never
-        // consume the next slot for Inspect, inventory pages or dispatch.
-        let backoff = match request.command {
-            Stop { .. } | Fence { .. } | Collect { .. } => &self.maintenance,
-            _ => &self.failures,
-        };
-        if !hello && Instant::now() < backoff.lock().unwrap().1 {
+        let key = Operation::key(&request.command);
+        if key.as_ref().is_some_and(|op| self.delayed(op)) {
             return Err(TransportError::NotSent);
         }
         let mut bytes = serde_json::to_vec(&request).map_err(|_| TransportError::InvalidFrame)?;
@@ -375,15 +468,20 @@ impl SshWorker {
             }
             _ => self.endpoint.one(&frame, diagnostic),
         };
-        let mut failures = backoff.lock().unwrap();
-        if result.is_err() {
-            let delay = (1u64 << failures.0.min(5)).min(30);
-            *failures = (
-                failures.0.saturating_add(1),
-                Instant::now() + Duration::from_secs(delay),
-            );
-        } else {
-            *failures = (0, Instant::now());
+        if let Some(key) = key {
+            // Presence checks and intermediate chunks do not complete an
+            // upload. Preserve its failure count until the tree is ready.
+            match result.as_ref().map(|r| &r.reply) {
+                Ok(AgentReply::Artifact { present: false }) => (),
+                Err(_)
+                | Ok(
+                    AgentReply::Refused(_)
+                    | AgentReply::Invalid
+                    | AgentReply::StorageFull
+                    | AgentReply::OutputCleanupFailed { .. },
+                ) => self.record(key, false),
+                Ok(_) => self.record(key, true),
+            }
         }
         result
     }
@@ -444,6 +542,7 @@ for line in sys.stdin:
             number: 1,
         };
         let digest = "a".repeat(64);
+        let worker = SshWorker::new(dir.path(), "user@box", Arc::default(), None);
         for failed in [
             AgentCommand::Collect {
                 attempt,
@@ -460,7 +559,6 @@ for line in sys.stdin:
                 grace_period: 0,
             },
         ] {
-            let worker = SshWorker::new(dir.path(), "user@box", Arc::default(), None);
             let call = |command| {
                 worker
                     .call(AgentRequest {

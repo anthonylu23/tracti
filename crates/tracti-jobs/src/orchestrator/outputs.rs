@@ -137,7 +137,12 @@ impl Orchestrator {
         Ok(())
     }
 
-    pub(super) fn expire(&self, node: Option<&JobNode>, parallel: bool) -> ApiResult<()> {
+    pub(super) fn expire(
+        &self,
+        node: Option<&JobNode>,
+        parallel: bool,
+        mut pending: Option<&mut Pending>,
+    ) -> ApiResult<()> {
         let Some(retention) = self.retention_secs else {
             return Ok(());
         };
@@ -165,7 +170,11 @@ impl Orchestrator {
             }
             // A disconnected worker or an ongoing cleanup cannot prevent
             // reconciliation and dispatch of other jobs.
-            if self.collect_bound(id, node).is_err() {
+            if let Some(tasks) = &mut pending {
+                tasks.add(Action::Collect(id), move |q, route| {
+                    q.collect_bound(id, Some(route))
+                });
+            } else if self.collect_bound(id, node).is_err() {
                 eprintln!("tracti jobs: collection pending for job {}", id.0);
             }
         }
