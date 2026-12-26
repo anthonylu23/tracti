@@ -474,7 +474,10 @@ fn a_create_published_after_fencing_is_removed_without_hiding_other_jobs() {
         ));
         fs::rename(w.dir.path().join("pending"), w.container(attempt)).unwrap();
         fs::write(&fault, "bad-inspect").unwrap();
-        assert_eq!(dispatch(&w, AgentCommand::Inspect), Err(TransportError::Lost));
+        assert_eq!(
+            dispatch(&w, AgentCommand::Inspect),
+            Err(TransportError::Lost)
+        );
         assert!(w.container(attempt).exists());
         fs::remove_file(&fault).unwrap();
         let AgentReply::Inventory(inv) = dispatch(&w, AgentCommand::Inspect).unwrap() else {
@@ -491,4 +494,68 @@ fn a_create_published_after_fencing_is_removed_without_hiding_other_jobs() {
         assert_eq!(dispatch(&w, cmd).unwrap(), super::CONFLICT);
         assert_eq!(w.starts(), 1);
     }
+}
+
+#[test]
+fn stop_replays_after_losing_the_reply_to_created_container_removal() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let cmd = launch(1, common::request("created"));
+    let AgentCommand::Launch(l) = &cmd else {
+        unreachable!()
+    };
+    let attempt = l.attempt;
+    let digest = l.resolved.digest.clone();
+    let stop = AgentCommand::Stop {
+        attempt,
+        digest: digest.clone(),
+        grace_period: 0,
+    };
+    w.next_launch(LaunchFault::LoseAfterCreate);
+    assert_eq!(dispatch(&w, cmd.clone()), Err(TransportError::Lost));
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "lost-remove").unwrap();
+    assert_eq!(dispatch(&w, stop.clone()), Err(TransportError::Lost));
+    assert!(!w.container(attempt).exists());
+    fs::write(&fault, "omit-error").unwrap();
+    assert_eq!(dispatch(&w, stop.clone()), Err(TransportError::Lost));
+    fs::remove_file(fault).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            dispatch(&w, stop.clone()).unwrap(),
+            AgentReply::Stopped {
+                attempt,
+                started_at: None,
+                exit: None
+            }
+        );
+    }
+    assert_eq!(dispatch(&w, cmd).unwrap(), super::CONFLICT);
+    assert_eq!(w.starts(), 0);
+    assert_eq!(
+        dispatch(&w, AgentCommand::Collect { attempt, digest }).unwrap(),
+        AgentReply::Collected
+    );
+}
+
+#[test]
+fn stop_intent_for_a_live_container_is_not_proof_of_removal() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(1, common::request("running"))).unwrap()
+    else {
+        panic!()
+    };
+    let stop = AgentCommand::Stop {
+        attempt: container.attempt,
+        digest: container.digest,
+        grace_period: 0,
+    };
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "stop-error").unwrap();
+    assert_eq!(dispatch(&w, stop.clone()), Err(TransportError::Lost));
+    fs::remove_file(fault).unwrap();
+    w.vanish(container.attempt);
+    assert_eq!(dispatch(&w, stop).unwrap(), super::CONFLICT);
 }

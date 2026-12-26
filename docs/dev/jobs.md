@@ -1331,7 +1331,10 @@ pre-integration test journals. Use matching builds for protocol 1.
   Docker removal or the grace wait. Replays are refused during this interval.
   The worker reacquires the lock to confirm the result. Retry after an
   interruption. Stop removes a created container or stops a live one and
-  confirms exit. A missing accepted attempt needs Fence for loss resolution.
+  confirms exit. Persist the intent to remove a verified created container
+  separately from a live stop. If removal loses its reply, Stop can finish
+  on replay after independent confirmation of absence. Otherwise a missing
+  accepted attempt needs Fence for loss resolution.
   Ambiguous CLI failures return no positive acknowledgement. Reconcile
   with Inspect before making any terminal decision.
 - Collect accepts a matching exited, dead or removing container. It records

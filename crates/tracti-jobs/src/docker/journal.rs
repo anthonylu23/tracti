@@ -51,6 +51,7 @@ pub(super) enum Record {
         snapshot: Option<String>,
         stopped: bool,
         stopping: bool,
+        removing_created: bool,
     },
     Collecting {
         digest: String,

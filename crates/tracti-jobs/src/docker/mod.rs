@@ -722,6 +722,7 @@ impl Session<'_> {
                 ),
                 stopped: false,
                 stopping: false,
+                removing_created: false,
             },
         )?;
         let id = self.cli().create(create, attempt)?;
@@ -810,11 +811,17 @@ impl Session<'_> {
             if owned.container.digest != digest {
                 return Ok(CONFLICT);
             }
-            let Some(Record::Accepted { stopping, .. }) = self.journal.attempts.get_mut(&name)
+            let Some(Record::Accepted {
+                stopping,
+                removing_created,
+                ..
+            }) = self.journal.attempts.get_mut(&name)
             else {
                 return Ok(CONFLICT);
             };
             *stopping = true;
+            *removing_created =
+                started_at.is_none() && owned.container.unconfirmed_status.is_none();
             self.journal.save(&self.root)?;
             self.unlock();
             let exit = if owned.container.started_at.is_none() {
@@ -851,7 +858,18 @@ impl Session<'_> {
             }
             exit
         } else {
-            if known.is_some() && !fence {
+            // Only a verified created-container removal can turn a lost
+            // rm reply and independently confirmed absence into a Stop.
+            let removed_created = matches!(
+                self.journal.attempts.get(&name),
+                Some(Record::Accepted {
+                    stopping: true,
+                    removing_created: true,
+                    stopped: false,
+                    ..
+                })
+            );
+            if known.is_some() && !fence && !removed_created {
                 return Ok(CONFLICT);
             }
             if !matches!(
@@ -862,7 +880,7 @@ impl Session<'_> {
                         | Record::CleanupFailed { .. }
                 )
             ) {
-                let accepted = known.map(str::to_owned);
+                let accepted = known.filter(|_| !removed_created).map(str::to_owned);
                 if matches!(
                     self.journal.attempts.get(&name),
                     Some(Record::Accepted { .. })
