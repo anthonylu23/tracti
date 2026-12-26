@@ -506,8 +506,13 @@ Prefix each command in this section with `tracti jobs`.
   even under a new node name, you regain access to its retained logs and
   outputs, and the same fence is still required. A local node can be
   removed only after all its fences have cleared.
-- A launch that is missing, unconfirmed or ambiguous blocks new placements
-  on its node. A matching observation later can restore progress. Use
+- A missing or ambiguous launch blocks new placements on its node.
+  If the worker identifies the container but cannot confirm its state,
+  an active attempt keeps its full reservation and other jobs can use
+  the remaining capacity. Without a matching active reservation, the
+  container blocks placement. The cached `nodes` summary can still show
+  an inventory conflict for an uncertain attempt. Use `plan` for a fresh
+  check. A matching observation later can restore progress. Use
   `show ID` to find the current attempt, written as `JOB.NUMBER`.
 - `resolve-lost 7.1` asks the worker to stop that exact uncertain attempt
   and fence it permanently. From a remote client, the request is saved

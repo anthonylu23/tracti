@@ -1316,6 +1316,9 @@ fn undecodable_state_is_local_to_a_verified_attempt() {
                 && c.resident.is_none()
         );
         assert_eq!(inv.containers[1].exit.as_ref().unwrap().code, 17);
+        let conflict = retained.then_some(PendingReason::InventoryConflict);
+        let plan = common::request("plan");
+        assert_eq!(q.plan(&plan).unwrap().pending, conflict);
         let next = q.submit(&common::request("next")).unwrap().id;
         q.tick().unwrap();
         assert_eq!(q.get(good).unwrap().job.state, JobState::Failed);
@@ -1327,16 +1330,30 @@ fn undecodable_state_is_local_to_a_verified_attempt() {
                 JobState::Uncertain
             }
         );
+        let next = q.get(next).unwrap().job;
+        assert_eq!(next.pending, conflict);
         assert_eq!(
-            q.get(next).unwrap().job.pending,
-            Some(PendingReason::InventoryConflict)
+            next.state,
+            if retained {
+                JobState::Queued
+            } else {
+                JobState::Running
+            }
         );
-        assert_eq!(
-            q.plan(&common::request("plan")).unwrap().pending,
-            Some(PendingReason::InventoryConflict)
-        );
+        assert_eq!(q.plan(&plan).unwrap().pending, conflict);
+        let node = q.nodes().unwrap().remove(0);
+        // The cached node summary has reservations but no live container
+        // identities. Plan and dispatch above use the verified sample.
+        if retained {
+            assert_eq!(node.blocked, conflict);
+        }
+        assert_eq!(node.reserved.unwrap().cpus, if retained { 0 } else { 2 });
         let mut big = common::request("full");
         big.spec.resources.cpus = 4;
+        assert_eq!(
+            q.plan(&big).unwrap().pending,
+            conflict.or(Some(PendingReason::CpuPool))
+        );
         assert_eq!(
             dispatch(&w, launch(5, big)).unwrap(),
             AgentReply::Refused(PendingReason::CpuPool)

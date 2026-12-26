@@ -3,7 +3,10 @@ use crate::{
     Held, admit,
     store::{Cursors, Record},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 use tracti_model::jobs::*;
 
 pub(crate) type Fleet = BTreeMap<String, Sample>;
@@ -13,6 +16,8 @@ pub(crate) struct Sample {
     pub generation: i64,
     pub sequence: i64,
     pub inventory: Result<Inventory, PendingReason>,
+    // Shared with this sample's deliveries for the pre-send reservation check.
+    pub unconfirmed: Arc<BTreeSet<AttemptId>>,
     // Retain the static resource facts even when placement is blocked.
     pub blocked: Option<PendingReason>,
     pub artifacts: BTreeMap<String, Result<(), PendingReason>>,
@@ -34,12 +39,15 @@ pub(crate) fn matches(a: &Attempt, c: &Container) -> bool {
         && a.reservation == c.reservation
 }
 
+// An unreserved but verified row blocks placement only. Identity conflicts
+// also invalidate reconciliation of the snapshot.
 pub(crate) fn check_inventory(
     inventory: &Inventory,
     records: &[Record],
     stopped_since_inspection: &BTreeSet<AttemptId>,
-) -> Result<(), PendingReason> {
+) -> Result<bool, PendingReason> {
     let mut seen = BTreeSet::new();
+    let mut unreserved = false;
     for c in &inventory.containers {
         let Some(record) = records.iter().find(|r| r.job.id == c.attempt.job) else {
             return Err(PendingReason::InventoryConflict);
@@ -59,14 +67,33 @@ pub(crate) fn check_inventory(
         {
             return Err(PendingReason::InventoryConflict);
         }
+        unreserved |= c.unconfirmed_status.is_some() && record.active().is_none();
     }
-    Ok(())
+    Ok(unreserved)
 }
 
-pub(crate) fn blocked_by_attempt(worker_id: &str, records: &[Record]) -> bool {
-    records.iter().filter_map(|r| r.attempts.last()).any(|a| {
-        a.worker_id == worker_id && (a.state == AttemptState::Uncertain || a.fence_pending)
-    })
+// Only a verified inventory can account for an uncertain attempt. Conversely,
+// every unconfirmed row needs its full reservation through the final send.
+pub(crate) fn blocked_by_attempt(
+    worker_id: &str,
+    records: &[Record],
+    unconfirmed: &BTreeSet<AttemptId>,
+) -> bool {
+    let mut held = 0;
+    for record in records {
+        let Some(a) = record.attempts.last().filter(|a| a.worker_id == worker_id) else {
+            continue;
+        };
+        if a.fence_pending {
+            return true;
+        }
+        if unconfirmed.contains(&a.id) && record.active().is_some() {
+            held += 1;
+        } else if a.state == AttemptState::Uncertain {
+            return true;
+        }
+    }
+    held != unconfirmed.len()
 }
 
 pub(crate) struct Options<'a> {
@@ -169,7 +196,7 @@ pub(crate) fn options<'a>(
                 let resident = inv
                     .containers
                     .iter()
-                    .find(|c| matches(a, c))
+                    .find(|c| matches(a, c) && c.unconfirmed_status.is_none())
                     .and_then(|c| c.resident);
                 Held {
                     reservation: &a.reservation,

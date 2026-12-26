@@ -869,9 +869,13 @@ while its dispatch is current.
 - A lost launch reply, ambiguous worker error, missing container or creation
   without a confirmed start leaves the attempt uncertain. Keep the
   reservation. Never create a replacement or repeat the launch on a guess.
-  Both `plan` and `tick` exclude a node while any attempt there remains
-  uncertain, including an attempt whose job has a pending cancellation.
-  Node responses show this block even when draining or resuming. A tick
+  Both `plan` and `tick` exclude a node for an uncertain attempt, including
+  during cancellation, unless the current inventory verifies a matching
+  container with `unconfirmed_status` and an active reservation. A missing
+  container, a merely created container or a pending fence still blocks
+  placement. The cached node summary lacks the live container identities.
+  It reports an inventory conflict for uncertain attempts even when a fresh
+  plan can use the remaining capacity. A tick
   can reconcile uncertainty from a matching start or exit when there is
   no pending cancellation or resolution. A confirmed exit without any
   reported start records only the end and contributes no compute.
@@ -1227,7 +1231,8 @@ also refer to the original bytes.
   In the owner's `show --json` attempt list, either endpoint proves execution.
   A refusal or proven non-delivery establishes non-execution. The queue
   labels other attempts without endpoints `unknown` even when the worker
-  could rule out a start locally.
+  could rule out a start locally. Plain `show` prints `Execution unknown`
+  only for cancelled or lost attempts with that result.
   Keep a previously confirmed start if the reply lacks one. The fake
   keeps fence records in memory across orchestrator reopens. The Linux
   worker journals them across processes.
@@ -1481,16 +1486,18 @@ malformed identity fields and conflicting labels fail the exchange.
 After verifying identity, report an undecodable state or mount list as
 `unconfirmed_status: "undecodable"` with the recorded reservation and no
 resident credit. Reconcile the other rows even if the damaged row belongs
-to a finished job. Keep scheduler placement blocked until it clears.
+to a finished job.
 Unrecognized Docker states appear in `unconfirmed_status` and still count
 against capacity. Keep explicit times on dead or removing containers for
 recovery. Their status alone establishes neither endpoint. Fence and Collect can
 target dead or removing containers by verified id for non-forced removal.
 The worker can still service other jobs. The scheduler treats an
 unconfirmed observation as uncertain even if it also contains timestamps.
-It retains the reservation and blocks new placements on the whole node
-until reconciliation or a confirmed fence. This preserves the same
-fence rules as any other lost launch reply.
+If the row matches an active attempt, charge its full reservation and
+allow other jobs to use the remaining capacity. Check that the same
+reservation still covers the row after staging and before each send.
+An unconfirmed row without an active reservation, including a retained
+container for a finished job, blocks new placements on the whole node.
 The result of create must agree with the filtered listing, inspection
 and exact mount set before start. When a targeted listing comes up
 empty on an accepted attempt, Stop, Fence and Collect independently

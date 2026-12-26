@@ -61,7 +61,13 @@ pub struct Queue {
 // Release every unsent reservation on early returns and unwind. If the
 // database itself is unavailable the durable rows are retried before the
 // next owner's first inspection. A delivery already begun has no such row.
-type Delivery = (JobNode, AttemptId, Arc<dyn Worker>, AgentRequest);
+type Delivery = (
+    JobNode,
+    AttemptId,
+    Arc<dyn Worker>,
+    AgentRequest,
+    Arc<BTreeSet<AttemptId>>,
+);
 struct Batch<'a> {
     queue: &'a Orchestrator,
     known_unsent: Mutex<BTreeSet<AttemptId>>,
@@ -423,7 +429,14 @@ impl Orchestrator {
                 Ok(())
             })?;
         }
+        let unconfirmed = inventory
+            .iter()
+            .flat_map(|i| &i.containers)
+            .filter(|c| c.unconfirmed_status.is_some())
+            .map(|c| c.attempt)
+            .collect();
         Ok(Sample {
+            unconfirmed: Arc::new(unconfirmed),
             received,
             generation: node.generation,
             sequence,
@@ -479,6 +492,7 @@ impl Orchestrator {
                 let sample = match self.worker_slot(&node.ssh) {
                     Ok(_slot) => self.inspect_node(&node, plan.is_none())?,
                     Err(_) if plan.is_some() => Sample {
+                        unconfirmed: Default::default(),
                         received: None,
                         generation: node.generation,
                         sequence: 0,
@@ -570,6 +584,7 @@ impl Orchestrator {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;
                 };
+                let mut unreserved = false;
                 if let Ok(inv) = &sample.inventory {
                     node.last_contact = sample.received;
                     let caps = &inv.capabilities;
@@ -609,7 +624,10 @@ impl Orchestrator {
                             .collect(),
                     });
                     let stopped = db.stopped_since(sample.sequence)?;
-                    sample.blocked = schedule::check_inventory(inv, &records, &stopped).err();
+                    match schedule::check_inventory(inv, &records, &stopped) {
+                        Ok(found) => unreserved = found,
+                        Err(reason) => sample.blocked = Some(reason),
+                    }
                 }
                 for record in records
                     .iter_mut()
@@ -628,13 +646,9 @@ impl Orchestrator {
                     });
                     observe(&db, record, observation, None, now)?;
                 }
-                // A verified but unreadable row (even a retained exit)
-                // blocks placement, not reconciliation of its neighbors.
-                if sample.inventory.as_ref().is_ok_and(|inv| {
-                    inv.containers
-                        .iter()
-                        .any(|c| c.unconfirmed_status.is_some())
-                }) {
+                // Reconcile healthy neighbors first. A retained, unconfirmed
+                // row no longer has a reservation to bound its resource use.
+                if unreserved {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
                 node.blocked = match sample.usable() {
@@ -645,7 +659,7 @@ impl Orchestrator {
                 db.put_node(node)?;
                 // Derive uncertainty from reservations so a successful stop or
                 // manual resolution clears this block in the same transaction.
-                if schedule::blocked_by_attempt(&node.worker_id, &records)
+                if schedule::blocked_by_attempt(&node.worker_id, &records, &sample.unconfirmed)
                     && sample.usable().is_ok()
                 {
                     sample.blocked = Some(PendingReason::InventoryConflict);
@@ -669,9 +683,9 @@ impl Orchestrator {
             retain_current(&mut fleet, &nodes);
             let mut records = db.records()?;
             for node in &nodes {
-                if schedule::blocked_by_attempt(&node.worker_id, &records)
-                    && let Some(sample) = fleet.get_mut(&node.name)
+                if let Some(sample) = fleet.get_mut(&node.name)
                     && sample.usable().is_ok()
+                    && schedule::blocked_by_attempt(&node.worker_id, &records, &sample.unconfirmed)
                 {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
@@ -699,7 +713,13 @@ impl Orchestrator {
                 match request.and_then(|req| worker.map(|w| (req, w))) {
                     Ok((request, worker)) => {
                         db.reserve_delivery(attempt)?;
-                        prepared.push((node.clone(), attempt, worker, request))
+                        prepared.push((
+                            node.clone(),
+                            attempt,
+                            worker,
+                            request,
+                            fleet[&node.name].unconfirmed.clone(),
+                        ))
                     }
                     Err(reason) => {
                         let record = records
@@ -783,7 +803,7 @@ impl Orchestrator {
 
     fn deliver(&self, launches: Vec<Delivery>, batch: &Batch<'_>) -> ApiResult<()> {
         let mut blocked = BTreeSet::new();
-        for (node, attempt, worker, request) in launches {
+        for (node, attempt, worker, request, unconfirmed) in launches {
             if self.stopping() {
                 break;
             }
@@ -801,7 +821,7 @@ impl Orchestrator {
                 // retired this dispatch. Never send without claiming it.
                 anyhow::ensure!(db.take_delivery(attempt)?, "missing delivery reservation");
                 if blocked.contains(&node.worker_id)
-                    || schedule::blocked_by_attempt(&node.worker_id, &db.records()?)
+                    || schedule::blocked_by_attempt(&node.worker_id, &db.records()?, &unconfirmed)
                 {
                     blocked.insert(node.worker_id.clone());
                     record.not_sent(PendingReason::InventoryConflict)?;
@@ -861,7 +881,11 @@ impl Orchestrator {
                         || matches!(reason, PendingReason::Policy | PendingReason::Disabled)
                 });
                 if (result.is_err() && refusal.is_none())
-                    || schedule::blocked_by_attempt(&worker_id, std::slice::from_ref(&record))
+                    || schedule::blocked_by_attempt(
+                        &worker_id,
+                        std::slice::from_ref(&record),
+                        &BTreeSet::new(),
+                    )
                 {
                     blocked.insert(worker_id);
                 }
@@ -1238,7 +1262,9 @@ fn node_status(mut node: JobNode, records: &[Record]) -> JobNode {
         held.devices.extend_from_slice(&a.reservation.devices);
     }
     node.reserved = Some(held);
-    if node.blocked.is_none() && schedule::blocked_by_attempt(&node.worker_id, records) {
+    if node.blocked.is_none()
+        && schedule::blocked_by_attempt(&node.worker_id, records, &BTreeSet::new())
+    {
         node.blocked = Some(PendingReason::InventoryConflict);
     }
     node
@@ -1443,14 +1469,18 @@ impl JobsApi for Orchestrator {
                             a.worker_id == inv.capabilities.worker_id
                                 && a.state != AttemptState::CancelRequested
                         })
-                        .any(|a| !inv.containers.iter().any(|c| matches(a, c) && confirmed(c)));
+                        .any(|a| {
+                            !inv.containers.iter().any(|c| {
+                                matches(a, c) && (confirmed(c) || c.unconfirmed_status.is_some())
+                            })
+                        });
                     if missing
-                        || inv
-                            .containers
-                            .iter()
-                            .any(|c| c.unconfirmed_status.is_some())
-                        || schedule::blocked_by_attempt(&inv.capabilities.worker_id, &records)
-                        || schedule::check_inventory(inv, &records, &stopped).is_err()
+                        || schedule::blocked_by_attempt(
+                            &inv.capabilities.worker_id,
+                            &records,
+                            &sample.unconfirmed,
+                        )
+                        || schedule::check_inventory(inv, &records, &stopped) != Ok(false)
                     {
                         sample.blocked = Some(PendingReason::InventoryConflict);
                     }

@@ -212,7 +212,7 @@ fn upload_failure_precedes_reservation_and_worker_cache_is_reused() {
 }
 
 #[test]
-fn unconfirmed_even_with_timestamps_blocks_node_until_reconciled() {
+fn unconfirmed_timestamps_keep_the_reservation_but_allow_spare_capacity() {
     let (_dir, w, f, q) = setup();
     let id = q.submit(&request("a")).unwrap().id;
     f.unconfirmed.store(true, SeqCst);
@@ -224,11 +224,10 @@ fn unconfirmed_even_with_timestamps_blocks_node_until_reconciled() {
     let d = q.get(id).unwrap();
     assert_eq!(d.job.state, JobState::Uncertain);
     assert!(d.attempts[0].exit.is_none());
-    assert!(q.plan(&request("c")).unwrap().candidates.is_empty());
-    assert_eq!(
-        q.get(second.id).unwrap().job.pending,
-        Some(PendingReason::InventoryConflict)
-    );
+    assert_eq!(q.plan(&request("c")).unwrap().candidates.len(), 1);
+    assert_eq!(q.get(second.id).unwrap().attempts.len(), 1);
+    assert_eq!(w.starts(), 2);
+    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 2);
     f.unconfirmed.store(false, SeqCst);
     q.tick().unwrap();
     assert_eq!(q.get(id).unwrap().job.state, JobState::Succeeded);
