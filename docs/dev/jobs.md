@@ -632,7 +632,11 @@ After a forced fence, require a fresh inspection before placement.
 After committing reservations, deliver in order per worker concurrently
 across workers. Only join finished batches. Exclude unfinished batches
 from unsent recovery and their workers from new inspections until delivery
-finishes. Background work retains the scheduler lock. Explicit plan and
+finishes. During SSH delivery, continue stops, requested fences and
+collections. Return no inventory sample for that worker, even after a
+failed route check. A stop can fence its own launch before the worker
+accepts it. The worker then refuses the late launch and the cancellation
+stands. Background work retains the scheduler lock. Explicit plan and
 probe requests also query workers concurrently. A plan contacts only
 workers named in placement when that list is nonempty.
 

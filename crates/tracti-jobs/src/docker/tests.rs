@@ -221,6 +221,32 @@ fn launch(job: u64, req: SubmitJob) -> AgentCommand {
 }
 
 #[test]
+fn stopping_an_unseen_attempt_refuses_its_late_launch_before_create() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let cmd = launch(1, common::request("late"));
+    let AgentCommand::Launch(l) = &cmd else {
+        unreachable!()
+    };
+    let attempt = l.attempt;
+    let stop = AgentCommand::Stop {
+        attempt,
+        digest: l.resolved.digest.clone(),
+        grace_period: 0,
+    };
+    assert!(matches!(dispatch(&w, stop), Ok(AgentReply::Stopped {
+        attempt: id, execution: Execution::NeverStarted, ..
+    }) if id == attempt));
+    assert_eq!(dispatch(&w, cmd).unwrap(), super::CONFLICT);
+    assert!(!w.container(attempt).exists());
+    assert!(
+        !fs::read_to_string(w.dir.path().join("calls"))
+            .unwrap()
+            .contains("\"create\"")
+    );
+}
+
+#[test]
 fn session_reloads_the_log_from_the_last_offset_after_exit() {
     let mut w = Arc::try_unwrap(common::worker()).ok().unwrap();
     w.worker.log_window = Some(Default::default());

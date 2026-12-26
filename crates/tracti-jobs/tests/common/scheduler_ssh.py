@@ -21,6 +21,10 @@ def hold(kind, marker=None):
             time.sleep(.01)
 
 
+def stopped(attempt):
+    return root / f"{attempt['job']}-{attempt['number']}.stopped"
+
+
 def fail(name):
     record(name)
     if (root / 'stall').exists():
@@ -63,11 +67,16 @@ for line in sys.stdin:
         launch = cmd['launch']
         attempt = launch['attempt']
         job = attempt['job']
-        c = dict(attempt=attempt, name=f"tracti-{job}-a{attempt['number']}",
-                 digest=launch['resolved']['digest'], reservation=launch['reservation'],
-                 started_at='2026-12-20T00:00:00Z')
-        (root / f'{job}.container').write_text(json.dumps(c))
-        reply = dict(launched=dict(container=c, evidence=host))
+        hold('launches', f'hold-launch-{job}')
+        if stopped(attempt).exists():
+            record('late-refusals')
+            reply = dict(refused='inventory_conflict')
+        else:
+            c = dict(attempt=attempt, name=f"tracti-{job}-a{attempt['number']}",
+                     digest=launch['resolved']['digest'], reservation=launch['reservation'],
+                     started_at='2026-12-20T00:00:00Z')
+            (root / f'{job}.container').write_text(json.dumps(c))
+            reply = dict(launched=dict(container=c, evidence=host))
     elif 'fence' in cmd:
         record('fencing')
         while not (root / 'confirm-fence').exists():
@@ -86,8 +95,11 @@ for line in sys.stdin:
                                       reply=dict(refused='unreachable'))), flush=True)
                 continue
             fail('failed')
-        (root / f'{job}.container').unlink(missing_ok=True)
-        reply = dict(stopped=dict(attempt=attempt, execution='started', oom_evidence='unknown'))
+        container = root / f'{job}.container'
+        execution = 'started' if container.exists() else 'never_started'
+        container.unlink(missing_ok=True)
+        stopped(attempt).touch()
+        reply = dict(stopped=dict(attempt=attempt, execution=execution, oom_evidence='unknown'))
     elif 'collect' in cmd:
         record('collects')
         hold('collects')

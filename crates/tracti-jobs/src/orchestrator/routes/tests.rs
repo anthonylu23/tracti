@@ -185,6 +185,14 @@ impl Fixture {
         jobs
     }
 
+    fn hold_launch(&self) -> JobId {
+        let id = self.submit("held", false);
+        self.mark(&format!("hold-launch-{}", id.0));
+        self.until(|| self.count("held-launches") == 1);
+        assert_eq!(self.state(id), JobState::Dispatching);
+        id
+    }
+
     fn force_loss(&self, lost: JobId) {
         fs::remove_file(
             self.scheduler
@@ -468,7 +476,7 @@ fn a_healthy_link_costs_one_connection_per_inspection_after_the_first_check() {
     run(|f| {
         let node = &f.scheduler.nodes().unwrap()[0];
         let inspect = || {
-            let sample = f.scheduler.sample_node(node).unwrap().unwrap();
+            let sample = f.scheduler.sample_node(node, false).unwrap().unwrap();
             assert!(sample.inventory.is_ok());
         };
         for pass in 1..=5 {
@@ -557,6 +565,87 @@ fn removing_queued_jobs_during_ssh_inspection_does_not_delay_exits() {
                 .cpus,
             3
         );
+    });
+}
+
+#[test]
+fn a_held_launch_pauses_inspection_but_allows_other_stops_and_collection() {
+    run_with(
+        |q| q.with_retention(0),
+        |f| {
+            let other = f.submit("other", false);
+            f.until(|| f.state(other) == JobState::Running);
+            let held = f.hold_launch();
+            let before = f.count("inspections");
+            f.client.cancel(other).unwrap();
+            f.until(|| f.scheduler.get(other).unwrap().collection == Collection::Collected);
+            assert_eq!(f.state(other), JobState::Cancelled);
+            assert_eq!(f.state(held), JobState::Dispatching);
+            assert_eq!(f.count("inspections"), before);
+            f.mark("release-launches");
+            f.until(|| f.state(held) == JobState::Running);
+            assert_eq!(f.scheduler.get(held).unwrap().attempts.len(), 1);
+        },
+    );
+}
+
+#[test]
+fn cancellation_fences_its_own_held_launch_and_frees_capacity() {
+    run(|f| {
+        let held = f.hold_launch();
+        assert_eq!(
+            f.client.cancel(held).unwrap().state,
+            JobState::CancelRequested
+        );
+        f.until(|| f.state(held) == JobState::Cancelled);
+        assert_eq!(f.count("late-refusals"), 0);
+        f.mark("release-launches");
+        f.until(|| {
+            f.count("late-refusals") == 1
+                && f.scheduler.remote.deliveries.lock().unwrap().is_empty()
+        });
+        let row = f.scheduler.get(held).unwrap();
+        assert_eq!(row.job.state, JobState::Cancelled);
+        assert_eq!(row.attempts.len(), 1);
+        assert_eq!(row.attempts[0].state, AttemptState::Cancelled);
+        assert!(
+            !f.scheduler
+                .directory
+                .join(format!("{}.container", held.0))
+                .exists()
+        );
+        let node = f.scheduler.nodes().unwrap().pop().unwrap();
+        assert_eq!(node.reserved.unwrap().cpus, 0);
+        let next = f.submit_cpus("next", false, 8);
+        f.until(|| f.state(next) == JobState::Running);
+        assert_eq!(
+            f.scheduler.get(next).unwrap().attempts[0].worker_id,
+            node.worker_id
+        );
+    });
+}
+
+#[test]
+fn a_lost_route_during_delivery_retries_stops_without_reconciling_the_launch() {
+    run(|f| {
+        let other = f.submit("other", false);
+        f.until(|| f.state(other) == JobState::Running);
+        let held = f.hold_launch();
+        f.mark("down");
+        let node = &f.scheduler.nodes().unwrap()[0];
+        let probe = AgentCommand::HasArtifact {
+            sha256: crate::input::sha256(b"lost"),
+        };
+        assert_eq!(
+            f.scheduler.call(node, probe),
+            Err(PendingReason::Unreachable)
+        );
+        f.client.cancel(other).unwrap();
+        f.until(|| {
+            f.scheduler.get(other).unwrap().attempts[0].state == AttemptState::Uncertain
+                && f.scheduler.remote.inspections.lock().unwrap().is_empty()
+        });
+        assert_eq!(f.state(held), JobState::Dispatching);
     });
 }
 

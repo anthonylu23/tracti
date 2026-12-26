@@ -435,7 +435,7 @@ impl Orchestrator {
 
     // Per-enrollment maintenance. No queue lock spans an agent reply.
     #[cfg(target_os = "linux")]
-    fn sample_node(&self, node: &JobNode) -> ApiResult<Option<Sample>> {
+    fn sample_node(&self, node: &JobNode, delivering: bool) -> ApiResult<Option<Sample>> {
         if node.ssh == "local" {
             self.retry_stops(Some(node), None)?;
             self.expire(Some(node), true, None)?;
@@ -452,7 +452,6 @@ impl Orchestrator {
             .entry(node.generation)
             .or_default()
             .clone();
-        // Dispatch and sampling are serialized on this enrollment.
         let mut work = state.lock().unwrap();
         let link = self.ssh_link(node);
         if !link.check_route() {
@@ -460,9 +459,16 @@ impl Orchestrator {
             // Drain but never use an older sample after losing the route.
             work.route_lost = true;
             self.retry_stops(Some(node), None)?;
+            if delivering {
+                return Ok(None);
+            }
             return self.inspect_node(node, true).map(Some);
         }
-        let sample = work.inspect(self, node)?;
+        let sample = if delivering {
+            None
+        } else {
+            work.inspect(self, node)?
+        };
         let tasks = work.poll();
         self.retry_stops(Some(node), Some(tasks))?;
         self.expire(Some(node), true, Some(tasks))?;
@@ -500,13 +506,13 @@ impl Orchestrator {
         for node in &nodes {
             // Do not reconcile or schedule this worker against an inventory
             // captured before delivery completes.
-            if self
+            let delivering = self
                 .remote
                 .deliveries
                 .lock()
                 .unwrap()
-                .contains_key(&node.worker_id)
-            {
+                .contains_key(&node.worker_id);
+            if delivering && node.ssh == "local" {
                 continue;
             }
             if pending.contains_key(&node.generation) {
@@ -518,7 +524,7 @@ impl Orchestrator {
             std::thread::Builder::new()
                 .name("jobs-maintenance".into())
                 .spawn(move || {
-                    let sample = queue.sample_node(&n);
+                    let sample = queue.sample_node(&n, delivering);
                     // Enrollment already woke the scheduler, but this first
                     // inspection may outlast the fleet grace period. Notify
                     // after sending, without making every poll self-trigger.
