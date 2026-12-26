@@ -26,7 +26,7 @@ CREATE TABLE attempts (
     PRIMARY KEY(job,number)
 );
 
--- Only the scheduler owner consumes a delivery reservation.
+-- The sender or cancellation consumes this proof of non-delivery.
 CREATE TABLE unsent (job INTEGER PRIMARY KEY REFERENCES jobs(id), number INTEGER NOT NULL);
 
 CREATE TABLE events (

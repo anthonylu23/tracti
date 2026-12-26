@@ -771,7 +771,7 @@ table, including self transitions. A repeated observation needs no transition.
 | Dispatching | Running, uncertain, cancel requested, succeeded, failed, not sent (attempt only), queued (job only after non-delivery or a fenced capacity or missing-artifact refusal) |
 | Running | Uncertain, cancel requested, succeeded, failed |
 | Uncertain | Running, cancel requested, succeeded, failed, manually lost, forced lost |
-| Cancel requested | Cancelled, uncertain (attempt only after an unconfirmed stop), manually lost or forced lost (job only with an uncertain attempt) |
+| Cancel requested | Cancelled, not sent (attempt only with proof of non-delivery), uncertain (attempt only after an unconfirmed stop), manually lost or forced lost (job only with an uncertain attempt) |
 | Not sent, cancelled, succeeded, failed, manually lost, forced lost | None |
 
 Starting a host or ticking a standalone handle takes an exclusive OS file lock on
@@ -846,8 +846,11 @@ while its dispatch is current.
   can reconcile uncertainty from a matching start or exit when there is
   no pending cancellation or resolution. A confirmed exit without any
   reported start records only the end and contributes no compute.
-- Queued cancellation completes locally. Otherwise commit cancel intent
-  first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
+- Queued cancellation completes locally. For a reserved dispatch, cancel
+  and delivery compete for the exact attempt's unsent row under the writer
+  lock. If cancellation consumes it, mark the attempt not sent and the job
+  cancelled together. Recovery does the same for a pending cancellation
+  with restored proof of non-delivery. Otherwise commit cancel intent first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
   A matching stop acknowledgement saves the confirmed start and exit
   if still missing, completes cancellation and releases capacity.

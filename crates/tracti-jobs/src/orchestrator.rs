@@ -453,9 +453,15 @@ impl Orchestrator {
                 }
                 db.take_delivery(id)?;
                 if let Some(mut record) = db.batch_record(id.job)?
-                    && dispatching(&record, id)
+                    && record.active().is_some_and(|a| a.id == id)
                 {
-                    record.not_sent(PendingReason::AwaitingTick)?;
+                    match record.job.state {
+                        JobState::Dispatching => record.not_sent(PendingReason::AwaitingTick)?,
+                        JobState::CancelRequested => {
+                            record.change(JobState::Cancelled, AttemptState::NotSent)?
+                        }
+                        _ => continue,
+                    }
                     db.save(&record, (self.clock)(), record.job.pending)?;
                 }
             }
@@ -717,13 +723,15 @@ impl Orchestrator {
             // Block the remainder of a node's batch even if the owner
             // resolves uncertainty before this loop reaches the next send.
             let send = self.store.tx(|db| {
-                db.take_delivery(attempt)?;
                 let Some(mut record) = db.batch_record(id)? else {
                     return Ok(false);
                 };
                 if !dispatching(&record, attempt) {
                     return Ok(false);
                 }
+                // Cancellation may already have consumed the marker and
+                // retired this dispatch. Never send without claiming it.
+                anyhow::ensure!(db.take_delivery(attempt)?, "missing delivery reservation");
                 if blocked.contains(&node.worker_id)
                     || schedule::blocked_by_attempt(&node.worker_id, &db.records()?)
                 {
@@ -1407,19 +1415,28 @@ impl JobsApi for Orchestrator {
             if db.resolving(id)?.is_some() {
                 return Err(ApiError::invalid("loss resolution pending").into());
             }
+            let pending = record.job.state == JobState::CancelRequested;
             match record.job.state {
                 JobState::Queued => {
                     record.job.state = job_transition(record.job.state, JobState::Cancelled)?;
                     record.job.pending = None;
                 }
-                state if terminal(state) || state == JobState::CancelRequested => {
-                    return Ok((record, false));
-                }
+                state if terminal(state) => return Ok((record, false)),
+                JobState::CancelRequested => (),
                 JobState::Uncertain => {
                     record.job.state =
                         job_transition(JobState::Uncertain, JobState::CancelRequested)?;
                 }
                 _ => record.change(JobState::CancelRequested, AttemptState::CancelRequested)?,
+            }
+            // The sender claims this exact marker under the same writer
+            // lock. Once claimed, only an acknowledged stop can cancel.
+            if let Some(a) = record.active()
+                && db.take_delivery(a.id)?
+            {
+                record.change(JobState::Cancelled, AttemptState::NotSent)?;
+            } else if pending {
+                return Ok((record, false));
             }
             db.save(&record, now, None)?;
             Ok((record, true))

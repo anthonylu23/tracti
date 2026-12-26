@@ -309,15 +309,11 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub fn take_delivery(&self, id: AttemptId) -> Result<()> {
-        ensure!(
-            self.0.execute(
-                "DELETE FROM unsent WHERE job=? AND number=?",
-                params![i64::try_from(id.job.0)?, id.number]
-            )? == 1,
-            "missing delivery reservation"
-        );
-        Ok(())
+    pub fn take_delivery(&self, id: AttemptId) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM unsent WHERE job=? AND number=?",
+            params![i64::try_from(id.job.0)?, id.number],
+        )? == 1)
     }
 
     pub fn unsent(&self) -> Result<Vec<AttemptId>> {

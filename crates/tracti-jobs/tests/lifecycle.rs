@@ -830,3 +830,67 @@ fn maintenance_discards_stop_after_enrollment_changes() {
     q.tick().unwrap();
     assert_eq!(q.get(id).unwrap().job.state, JobState::Cancelled);
 }
+
+#[test]
+fn cancellation_consumes_an_unsent_reservation_before_batch_delivery() {
+    let (_dir, w, f, q) = setup();
+    let q = q.serving();
+    let first = q.submit(&request("first")).unwrap().id;
+    let second = q.submit(&request("second")).unwrap().id;
+    let (rx, tx) = pause(&f, "launch");
+    std::thread::scope(|scope| {
+        let tick = scope.spawn(|| q.tick());
+        rx.recv().unwrap();
+        w.set_online(false);
+        let sent = q.cancel(first).unwrap();
+        let unsent = q.cancel(second).unwrap();
+        let reserved = q.nodes().unwrap()[0].reserved.clone().unwrap();
+        tx.send(()).unwrap();
+        tick.join().unwrap().unwrap();
+        assert_eq!(sent.state, JobState::CancelRequested);
+        assert_eq!(unsent.state, JobState::Cancelled);
+        assert_eq!(reserved.cpus, 1);
+    });
+    q.tick().unwrap();
+    assert_eq!(q.get(first).unwrap().job.state, JobState::CancelRequested);
+    assert_eq!(
+        q.get(second).unwrap().attempts[0].state,
+        AttemptState::NotSent
+    );
+    q.remove(second).unwrap();
+    assert!(q.get(second).is_err());
+    assert_eq!(w.starts(), 1);
+}
+
+#[test]
+fn restored_unsent_proof_completes_pending_cancellation_on_restart() {
+    let (dir, w, f, q) = setup();
+    let id = q.submit(&request("cancel")).unwrap().id;
+    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_requeue BEFORE UPDATE ON jobs WHEN NEW.state LIKE '%queued%' BEGIN SELECT RAISE(FAIL,'synthetic requeue error'); END;").unwrap();
+    f.spawn_failure.store(true, SeqCst);
+    assert!(q.tick().is_err());
+    assert_eq!(w.starts(), 0);
+    drop(q);
+    // A cancellation committed before a proven pre-write failure restored
+    // its marker, then the scheduler crashed before batch cleanup.
+    db.execute_batch(
+        r#"DROP TRIGGER fail_requeue;
+        UPDATE jobs SET state='"cancel_requested"';
+        UPDATE attempts SET state='"cancel_requested"';"#,
+    )
+    .unwrap();
+    w.set_online(false);
+    let q = Orchestrator::open(
+        dir.path(),
+        settings(),
+        [("node".into(), w as Arc<dyn Worker>)].into(),
+        clock(),
+    )
+    .unwrap();
+    q.tick().unwrap();
+    let d = q.get(id).unwrap();
+    assert_eq!(d.job.state, JobState::Cancelled);
+    assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
+}

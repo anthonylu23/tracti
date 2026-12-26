@@ -287,8 +287,9 @@ everything that could have written to the log, because it lets terminal
 control sequences through. Add `--follow` to keep polling until the job
 reaches a terminal state. Docker rotates logs, so offsets can shift.
 
-`cancel ID` cancels a queued job immediately. For a job that has been
-sent to a worker, it requests a fenced stop. A *fence* is a lasting
+`cancel ID` cancels a queued job immediately. It also releases an
+unsent reservation immediately if the queue still has proof that delivery
+has not begun. Once delivery begins, cancellation requests a fenced stop. A *fence* is a lasting
 record on the worker that an attempt must never start, so a launch
 request that arrives late cannot start it after the stop. A remote
 `cancel` returns once the queue has recorded the change. While the job is
