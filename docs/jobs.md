@@ -263,11 +263,14 @@ from one read of the queue. A new job shows `awaiting tick` until the
 scheduler evaluates it. While the next inspection is in progress, `list`
 and `show` keep the last recorded reason. Repeat `--state` to include
 several states.
+
 A job is `uncertain` when the queue cannot confirm what happened to it on
 the worker, for example because the reply to its launch was lost or its
-container is missing. The queue then keeps its reservation and places no
-new jobs on that node until the question is settled (see [Manage the
-node and resolve uncertainty](#manage-the-node-and-resolve-uncertainty)).
+container is missing. The queue keeps the job's full reservation. If the
+worker verifies the matching container but cannot confirm its state,
+other jobs can use the remaining capacity. Otherwise, uncertainty blocks
+new placements on that node. See [Manage the node and resolve
+uncertainty](#manage-the-node-and-resolve-uncertainty).
 
 `--finished-limit N` keeps only the N most recent completions among the
 matching jobs, counting failures and cancellations as completions. A job
