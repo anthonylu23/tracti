@@ -876,7 +876,7 @@ impl TractiApi for Fake {
                 estimated_requests: 0,
                 cache_hit_ratio: a.tokens.cache_hit_ratio(),
                 cache_savings_usd: a.saved,
-                subagent_cost_share: (total > 0.0).then(|| a.subagent / total),
+                subagent_cost_share: (total > 0.0).then_some(a.subagent / total),
                 output_ratio: Some(0.004),
                 models,
             }
