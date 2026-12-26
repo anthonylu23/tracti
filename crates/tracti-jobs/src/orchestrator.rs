@@ -831,11 +831,20 @@ impl Orchestrator {
 
     fn deliver(&self, launches: Vec<Delivery>, batch: &Batch<'_>) -> ApiResult<()> {
         let mut blocked = BTreeSet::new();
+        let mut missing = BTreeSet::new();
         for (node, attempt, worker, request, unconfirmed) in launches {
             if self.stopping() {
                 break;
             }
             let id = attempt.job;
+            let AgentCommand::Launch(launch) = &request.command else {
+                unreachable!()
+            };
+            let snapshot = launch
+                .resolved
+                .artifact
+                .as_ref()
+                .map(|a| (node.generation, a.sha256.clone()));
             // Block the remainder of a node's batch even if the owner
             // resolves uncertainty before this loop reaches the next send.
             let send = self.store.tx(|db| {
@@ -848,15 +857,19 @@ impl Orchestrator {
                 // Cancellation may already have consumed the marker and
                 // retired this dispatch. Never send without claiming it.
                 anyhow::ensure!(db.take_delivery(attempt)?, "missing delivery reservation");
-                if blocked.contains(&node.worker_id)
+                let reason = if blocked.contains(&node.worker_id)
                     || schedule::blocked_by_attempt(&node.worker_id, &db.records()?, &unconfirmed)
                 {
                     blocked.insert(node.worker_id.clone());
-                    record.not_sent(PendingReason::InventoryConflict)?;
-                    db.save(&record, (self.clock)(), record.job.pending)?;
-                    return Ok(false);
-                }
-                Ok(true)
+                    PendingReason::InventoryConflict
+                } else if snapshot.as_ref().is_some_and(|key| missing.contains(key)) {
+                    PendingReason::ArtifactMissing
+                } else {
+                    return Ok(true);
+                };
+                record.not_sent(reason)?;
+                db.save(&record, (self.clock)(), record.job.pending)?;
+                Ok(false)
             })?;
             if !send {
                 continue;
@@ -882,8 +895,6 @@ impl Orchestrator {
                 continue;
             }
             let reply = Self::response(request_id, raw);
-            #[cfg(target_os = "linux")]
-            let mut missing = None;
             self.store.tx(|db| {
                 if !db.current(&node)? {
                     return Ok(());
@@ -892,15 +903,6 @@ impl Orchestrator {
                 let Some(mut record) = db.batch_record(id)? else {
                     return Ok(());
                 };
-                #[cfg(target_os = "linux")]
-                if matches!(reply, Err(PendingReason::ArtifactMissing)) {
-                    missing = record
-                        .job
-                        .resolved
-                        .artifact
-                        .as_ref()
-                        .map(|a| (node.generation, a.sha256.clone()));
-                }
                 // Classify the delivery even when cancellation owns the
                 // state transition and its Stop has not yet returned.
                 let result = match &reply {
@@ -956,9 +958,12 @@ impl Orchestrator {
                 observe(&db, &mut record, result, receipt, at)
             })?;
             drop(_order);
-            #[cfg(target_os = "linux")]
-            if let Some((generation, hash)) = missing {
-                self.artifact_missing(generation, hash);
+            if matches!(reply, Err(PendingReason::ArtifactMissing))
+                && let Some(key) = snapshot
+            {
+                #[cfg(target_os = "linux")]
+                self.artifact_missing(key.0, key.1.clone());
+                missing.insert(key);
             }
         }
         Ok(())

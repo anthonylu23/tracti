@@ -484,8 +484,10 @@ get at least one minute of grace, even with `retention_secs = 0`. If the
 transfer fails on one worker, the scheduler can still use another that
 has the snapshot. A failed transfer does not hold up unrelated jobs. If a
 worker loses a staged snapshot (one already copied to it) before it
-creates the container, the scheduler stages it again. These retries count
-against `max_launch_refusals`, together with capacity refusals. There is
+creates the container, the scheduler stages it again. The worker's refusal
+counts against `max_launch_refusals`, together with capacity refusals.
+Later jobs in the same batch that need that snapshot on that worker
+wait for staging without using a refusal. There is
 no overall disk quota. The worker's journal of fences is kept
 permanently.
 

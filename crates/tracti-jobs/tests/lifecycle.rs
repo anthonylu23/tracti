@@ -736,6 +736,33 @@ fn spawn_failure_requeues_a_provably_unsent_launch() {
 }
 
 #[test]
+fn a_missing_snapshot_defers_only_the_remaining_launches_that_need_it() {
+    let (_dir, w, f, q) = setup();
+    let mut source = snapshot(&q, "first");
+    let first = q.submit(&source).unwrap().id;
+    source.idempotency_key = "second".into();
+    let second = q.submit(&source).unwrap().id;
+    let image = q.submit(&request("image")).unwrap().id;
+    f.evictions.store(1, SeqCst);
+    q.tick().unwrap();
+
+    let missing = Some(PendingReason::ArtifactMissing);
+    assert_eq!(q.get(first).unwrap().attempts[0].refusal, missing);
+    let deferred = q.get(second).unwrap();
+    assert_eq!(deferred.job.state, JobState::Queued);
+    assert_eq!(deferred.job.pending, missing);
+    assert_eq!(deferred.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(deferred.attempts[0].refusal, None);
+    assert_eq!(q.get(image).unwrap().job.state, JobState::Running);
+    assert_eq!(w.starts(), 1);
+
+    q.tick().unwrap();
+    assert_eq!(f.uploads.load(SeqCst), 2);
+    assert_eq!(q.get(second).unwrap().job.state, JobState::Running);
+    assert_eq!(w.starts(), 3);
+}
+
+#[test]
 fn zero_retention_preserves_publication_and_retries_evicted_artifacts_to_the_bound() {
     for misses in [1, 2] {
         let (dir, w, f, q) = setup();

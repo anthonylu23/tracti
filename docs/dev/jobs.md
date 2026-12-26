@@ -766,7 +766,9 @@ digest per tick. For SSH, keep the last result for each queued digest on
 that enrollment while a background refresh runs. Wake the scheduler only
 when the snapshot becomes ready. A failed refresh replaces the old result.
 If Launch reports `ArtifactMissing`, clear readiness and discard any
-overlapping refresh result. Image-only jobs can use the current inventory. Include
+overlapping refresh result. Return later launches in the batch for that
+enrollment and digest to the queue as `not_sent`. They need staging and
+consume no refusal allowance. Image-only jobs can use the current inventory. Include
 workers where draining current reservations would let the job fit.
 Select only workers that staged the snapshot. A failed or interrupted
 transfer on one worker leaves other staged workers eligible.
