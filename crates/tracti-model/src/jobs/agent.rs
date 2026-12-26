@@ -341,7 +341,7 @@ pub enum AgentReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
         digest: String,
-        /// None confirms absence. Some confirms a stopped container.
+        /// A recorded exit survives removal. None means no known exit.
         exit: Option<ExitStatus>,
     },
     Logs(LogChunk),

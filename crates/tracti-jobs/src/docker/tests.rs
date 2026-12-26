@@ -1114,6 +1114,126 @@ fn permanent_event_loss_releases_capacity_and_reports_unknown_execution() {
 }
 
 #[test]
+fn unconfirmed_oom_without_an_exit_survives_removal() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container: c, .. } =
+        dispatch(&w, launch(1, common::request("oom"))).unwrap()
+    else {
+        panic!()
+    };
+    edit_state(&w, c.attempt, |s| {
+        s["Status"] = "dead".into();
+        s["OOMKilled"] = true.into();
+    });
+    dispatch(&w, AgentCommand::Inspect).unwrap();
+    w.vanish(c.attempt);
+    fs::write(w.dir.path().join("fault"), "no-events").unwrap();
+    let reply = dispatch(
+        &w,
+        AgentCommand::Stop {
+            attempt: c.attempt,
+            digest: c.digest,
+            grace_period: 0,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reply,
+            AgentReply::Stopped {
+                execution: Execution::Started,
+                oom_evidence: OomEvidence::Inspect,
+                exit: None,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn unconfirmed_exit_does_not_release_capacity_on_a_missing_listing() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let mut req = common::request("full");
+    req.spec.resources.cpus = 4;
+    let AgentReply::Launched { container: c, .. } = dispatch(&w, launch(1, req)).unwrap() else {
+        panic!()
+    };
+    w.finish(c.attempt, 9);
+    edit_state(&w, c.attempt, |s| s["Status"] = "dead".into());
+    dispatch(&w, AgentCommand::Inspect).unwrap();
+    w.vanish(c.attempt);
+    let reply = dispatch(&w, launch(2, common::request("queued"))).unwrap();
+    assert!(matches!(reply, AgentReply::Refused(_)), "{reply:?}");
+    assert!(matches!(
+        dispatch(
+            &w,
+            AgentCommand::Fence {
+                attempt: c.attempt,
+                digest: c.digest,
+                grace_period: 0,
+            }
+        ),
+        Ok(AgentReply::Fenced {
+            exit: Some(ExitStatus { code: 9, .. }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        dispatch(&w, launch(3, common::request("admit"))),
+        Ok(AgentReply::Launched { .. })
+    ));
+}
+
+#[test]
+fn verified_exit_survives_a_later_conflict_in_the_batch() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let run = |n| {
+        let AgentReply::Launched { container, .. } =
+            dispatch(&w, launch(n, common::request("job"))).unwrap()
+        else {
+            panic!()
+        };
+        container
+    };
+    let a = run(1);
+    let b = run(2);
+    w.finish(a.attempt, 11);
+    let path = w.container(b.attempt);
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data[2]["tracti.digest"] = "bad".into();
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert_eq!(
+        dispatch(&w, AgentCommand::Inspect),
+        Err(TransportError::Lost)
+    );
+    w.vanish(a.attempt);
+    fs::write(w.dir.path().join("fault"), "no-events").unwrap();
+    let reply = dispatch(
+        &w,
+        AgentCommand::Stop {
+            attempt: a.attempt,
+            digest: a.digest,
+            grace_period: 0,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reply,
+            AgentReply::Stopped {
+                exit: Some(ExitStatus { code: 11, .. }),
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}
+
+#[test]
 fn dead_container_retains_positive_evidence_through_output_cleanup_failure() {
     let w = common::worker();
     dispatch(&w, AgentCommand::Enroll).unwrap();

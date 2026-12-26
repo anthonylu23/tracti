@@ -183,6 +183,7 @@ pub(super) struct Create {
 pub(super) struct Owned {
     pub id: String,
     mounts: Vec<Mount>,
+    pub oom_killed: bool,
     pub container: Container,
     pub pid: Option<u32>,
 }
@@ -560,6 +561,7 @@ impl Cli<'_> {
         for (key, value) in self.labels(attempt, digest) {
             ensure!(label(key)? == &value);
         }
+        let oom_killed = state.get("OOMKilled").and_then(|v| v.as_bool()) == Some(true);
         let (Ok(state), Ok(mut mounts)) = (
             serde_json::from_value::<State>(state),
             serde_json::from_value::<Vec<Mount>>(mounts),
@@ -571,6 +573,7 @@ impl Cli<'_> {
             };
             return Ok(Some(Owned {
                 id,
+                oom_killed,
                 pid: None,
                 mounts: vec![],
                 container: Container {
@@ -642,6 +645,7 @@ impl Cli<'_> {
         Ok(Some(Owned {
             pid,
             id,
+            oom_killed,
             mounts,
             container: Container {
                 attempt,
@@ -656,8 +660,11 @@ impl Cli<'_> {
         }))
     }
 
-    pub fn inventory(&self, target: Option<AttemptId>) -> Result<BTreeMap<AttemptId, Owned>> {
-        let mut all = BTreeMap::new();
+    pub fn inventory(
+        &self,
+        target: Option<AttemptId>,
+        all: &mut BTreeMap<AttemptId, Owned>,
+    ) -> Result<()> {
         let mut insert = |item: Owned| -> Result<()> {
             ensure!(target.is_none_or(|attempt| attempt == item.container.attempt));
             ensure!(all.insert(item.container.attempt, item).is_none());
@@ -694,22 +701,17 @@ impl Cli<'_> {
                 }
             }
         }
-        Ok(all)
+        Ok(())
     }
 
-    pub fn stop(&self, owned: &Owned, grace: u32) -> Result<Container> {
+    pub fn stop(&self, owned: &Owned, grace: u32) -> Result<Owned> {
         run(
             self.command("stop")?
                 .arg(format!("--timeout={grace}"))
                 .arg(&owned.id),
             MUTATE + Duration::from_secs(grace.into()),
         )?;
-        let c = self.inspect(&owned.id)?.container;
-        ensure!(
-            c.exit.is_some() && c.unconfirmed_status.is_none(),
-            "stop not confirmed"
-        );
-        Ok(c)
+        self.inspect(&owned.id)
     }
 
     // Positive evidence from the exact ID remains useful even after

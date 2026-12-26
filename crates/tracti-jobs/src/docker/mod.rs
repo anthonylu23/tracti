@@ -285,23 +285,22 @@ impl Session<'_> {
         // is unavailable, never evidence for an admission decision.
         for _ in 0..4 {
             self.unlock();
-            let result = self.cli().inventory(target).map(|mut all| {
-                // A host probe failure invalidates the admission sample,
-                // but verified Docker observations still belong in the journal.
-                let sample = probe(self, &mut all);
-                (all, sample)
-            });
+            let mut all = Containers::new();
+            // A later row or host probe can invalidate the whole sample.
+            // Save verified observations even then, only for known IDs.
+            let sample = self
+                .cli()
+                .inventory(target, &mut all)
+                .and_then(|()| probe(self, &mut all));
             let stable = self.relock()?;
-            let (mut all, sample) = match result {
-                Err(_) if !stable => continue,
-                other => other?,
-            };
             let mut changed = false;
             for owned in all.values_mut() {
                 let c = &mut owned.container;
                 // Even a superseded sample may have seen the only exit before
                 // removal. Merge only the same attempt and immutable full ID.
-                if !stable && self.journal.container_ids.get(&c.name) != Some(&owned.id) {
+                if (!stable || sample.is_err())
+                    && self.journal.container_ids.get(&c.name) != Some(&owned.id)
+                {
                     continue;
                 }
                 if !self.journal.container_ids.contains_key(&c.name) {
@@ -310,7 +309,7 @@ impl Session<'_> {
                         .insert(c.name.clone(), owned.id.clone());
                     changed = true;
                 }
-                changed |= self.journal.observe(c);
+                changed |= self.journal.observe(owned);
             }
             if changed {
                 self.journal.save(&self.root)?;
@@ -746,12 +745,12 @@ impl Session<'_> {
             .expect("start intent")
             .execution = Execution::Started;
         self.journal.save(&self.root)?;
-        let mut container = self.cli().inspect(&id)?.container;
-        if self.journal.observe(&mut container) {
+        let mut owned = self.cli().inspect(&id)?;
+        if self.journal.observe(&mut owned) {
             self.journal.save(&self.root)?;
         }
         Ok(AgentReply::Launched {
-            container,
+            container: owned.container,
             evidence: status.evidence,
         })
     }
@@ -886,12 +885,18 @@ impl Session<'_> {
                 self.relock()?;
             } else {
                 let mut observed = if owned.container.exit.is_some() {
-                    owned.container
+                    owned
                 } else {
                     self.cli().stop(&owned, grace)?
                 };
                 self.relock()?;
                 self.journal.observe(&mut observed);
+                if observed.container.exit.is_none()
+                    || observed.container.unconfirmed_status.is_some()
+                {
+                    self.journal.save(&self.root)?;
+                    anyhow::bail!("stop not confirmed");
+                }
                 if let Some(Record::Accepted { stopping, .. }) =
                     self.journal.attempts.get_mut(&name)
                 {
@@ -937,6 +942,7 @@ impl Session<'_> {
             started_at,
             exit,
             oom_evidence,
+            ..
         } = self.journal.runs.get(&name).cloned().unwrap_or(Run {
             execution: Execution::NeverStarted,
             ..Run::default()

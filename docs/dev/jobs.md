@@ -1403,8 +1403,10 @@ pre-integration test journals. Use matching builds for protocol 1.
   identity conflict still prevents acknowledgement.
 
   Record a successful start before inspecting its timestamps. Keep each
-  confirmed endpoint and positive OOM evidence, even when host sampling
-  fails or the observer loses its reply. A delayed start can run and exit between
+  confirmed endpoint and positive OOM evidence, even without an exit
+  timestamp or when a later row, host probe or reply fails. An exit time
+  from an unconfirmed row cannot release capacity if the next listing
+  omits the container. A delayed start can run and exit between
   inspection and removal. Look for events for that full ID after removal.
   Matching start and die events can supply missing times independently.
   Only a complete create through destroy history without execution evidence
@@ -1452,8 +1454,8 @@ the exchange process group so scheduler shutdown also reaches them.
 Standalone, persistent and remote agents give each helper its own group.
 On success, failure or timeout the group owner kills remaining members
 before reaping can release the leader PID. Reaping can finish separately.
-A timeout cannot establish
-the outcome of an operation already submitted to Docker.
+A timeout cannot establish the outcome of an operation already submitted
+to Docker.
 
 `docker ps` always filters by both `tracti.worker` and `tracti.controller`.
 The worker verifies those labels again in the listing before using a

@@ -72,6 +72,8 @@ pub(super) struct Run {
     pub execution: Execution,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub exit: Option<ExitStatus>,
+    // A dead or removing row can supply times without proving quiescence.
+    pub confirmed_exit: bool,
     pub oom_evidence: OomEvidence,
 }
 
@@ -81,6 +83,7 @@ impl Run {
     pub fn merge(&mut self, other: Self) {
         self.started_at = self.started_at.or(other.started_at);
         self.exit = self.exit.take().or(other.exit);
+        self.confirmed_exit |= other.confirmed_exit;
         if self.oom_evidence == OomEvidence::Unknown {
             self.oom_evidence = other.oom_evidence;
         }
@@ -196,11 +199,12 @@ impl Journal {
     }
 
     pub fn exited(&self, name: &str) -> bool {
-        self.runs.get(name).is_some_and(|r| r.exit.is_some())
+        self.runs.get(name).is_some_and(|r| r.confirmed_exit)
     }
 
-    pub fn observe(&mut self, c: &mut Container) -> bool {
-        if c.started_at.is_none() && c.exit.is_none() {
+    pub fn observe(&mut self, owned: &mut super::cli::Owned) -> bool {
+        let c = &mut owned.container;
+        if c.started_at.is_none() && c.exit.is_none() && !owned.oom_killed {
             return false;
         }
         let run = self.runs.entry(c.name.clone()).or_default();
@@ -213,12 +217,14 @@ impl Journal {
         run.merge(Run {
             started_at: c.started_at,
             exit: c.exit.clone(),
-            oom_evidence: c
-                .exit
-                .as_ref()
-                .filter(|_| same_exit)
-                .map(|e| e.oom_evidence)
-                .unwrap_or_default(),
+            confirmed_exit: c.exit.is_some() && c.unconfirmed_status.is_none(),
+            oom_evidence: if !same_exit {
+                OomEvidence::Unknown
+            } else if owned.oom_killed {
+                OomEvidence::Inspect
+            } else {
+                c.exit.as_ref().map(|e| e.oom_evidence).unwrap_or_default()
+            },
             execution: Execution::Started,
         });
         if let Some(exit) = &mut c.exit
