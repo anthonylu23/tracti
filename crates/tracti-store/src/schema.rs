@@ -1,7 +1,7 @@
 //! Schema migrations, applied in order and tracked with `PRAGMA user_version`.
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
@@ -315,27 +315,40 @@ pub fn latest_version() -> i64 {
     MIGRATIONS.len() as i64
 }
 
-pub fn migrate(conn: &Connection) -> Result<()> {
-    migrate_to(conn, latest_version())
-}
-
-pub(crate) fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    anyhow::ensure!(
-        current <= target,
-        "database schema v{current} is newer than this build of tracti (v{target}); upgrade tracti"
-    );
-    for (i, sql) in MIGRATIONS[..target as usize]
-        .iter()
-        .enumerate()
-        .skip(current as usize)
-    {
-        conn.execute_batch(&format!(
-            "BEGIN; {sql}; PRAGMA user_version = {}; COMMIT;",
-            i + 1
-        ))?;
+/// Bring the database to `target` in one transaction. `before` runs under its
+/// write lock with the old version, unless the database is new; an error from
+/// it leaves the database alone. Returns the old version after an upgrade.
+pub(crate) fn migrate_to(
+    conn: &Connection,
+    target: i64,
+    before: impl FnOnce(i64) -> Result<()>,
+) -> Result<Option<i64>> {
+    let version = || -> Result<i64> {
+        let current = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            current <= target,
+            "database schema v{current} is newer than this build of tracti (v{target}); upgrade tracti"
+        );
+        Ok(current)
+    };
+    if version()? == target {
+        return Ok(None);
     }
-    Ok(())
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Another process may have upgraded it while this one waited.
+    let current = version()?;
+    if current == target {
+        return Ok(None);
+    }
+    if current > 0 {
+        before(current)?;
+    }
+    for sql in &MIGRATIONS[current as usize..target as usize] {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", target)?;
+    tx.commit()?;
+    Ok((current > 0).then_some(current))
 }
 
 #[cfg(test)]
@@ -352,11 +365,14 @@ mod tests {
           INSERT INTO meter_readings(provider,account_id,window_minutes,used_percent,observed_at,plan,source,machine) VALUES
           ('codex','x',300,98,1,'plus','codex_log','a'),
           ('codex','x',10080,1,2,'prolite','codex_api','b');").unwrap();
-        let db = crate::Store::init(conn).unwrap();
+        let (db, _) = crate::Store::init(conn, |_| Ok(())).unwrap();
         assert_eq!(db.accounts().unwrap()[0].plan_history.len(), 2);
         assert_eq!(db.meters().unwrap().len(), 1);
         assert_eq!(db.meter_series(&Default::default()).unwrap().len(), 2);
-        migrate(db.conn()).unwrap();
+        assert_eq!(
+            migrate_to(db.conn(), latest_version(), |_| panic!()).unwrap(),
+            None
+        );
         assert_eq!(db.accounts().unwrap()[0].plan.as_deref(), Some("Pro Lite"));
     }
 }

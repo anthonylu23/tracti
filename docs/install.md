@@ -153,14 +153,17 @@ An older version cannot open a database that a newer one has migrated. It
 reports that the schema is newer than the build. Before each migration
 tracti copies the database to `tracti.db.vN.bak` in the same directory
 (`~/.local/share/tracti` by default), where N is the schema version it had,
-and keeps the three newest copies.
+and keeps three copies. If `tracti.db` is a symbolic link, the copies are
+beside the file it points to. Versions before 0.1.9 migrate without a copy.
 
 To go back, quit every running tracti and the desktop app, move
 `tracti.db`, `tracti.db-wal` and `tracti.db-shm` elsewhere, copy the backup
-to `tracti.db` and install the older version. The next scan and sync read
-usage recorded since the copy from the logs and peers that still have it.
-Allocation changes and local meter or resource samples made since then are
-not restored.
+to `tracti.db` and install the older version. For a symbolic link, replace
+the file it points to and leave the link. The next scan reads this machine's
+usage since the copy from the logs it still has, and the next sync pulls the
+other machines' usage again. Peers do not send this machine's own usage back.
+Usage whose logs are gone, allocation changes and local meter or resource
+samples made since the copy are not restored, so keep the files you moved.
 
 ## Uninstall
 

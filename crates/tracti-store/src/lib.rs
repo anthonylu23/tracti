@@ -99,9 +99,13 @@ impl Store {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        backup::before_upgrade(&conn, path)?;
-        Self::init(conn)
+        // Copies go beside the file itself, where SQLite keeps the WAL.
+        let path = path.canonicalize()?;
+        let (store, upgraded) = Self::init(conn, |version| backup::create(&path, version))?;
+        if let Some(version) = upgraded {
+            backup::prune(&path, version);
+        }
+        Ok(store)
     }
 
     /// Open an existing database for reading only: no migrations, no
@@ -129,19 +133,26 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        Ok(Self::init(Connection::open_in_memory()?, |_| Ok(()))?.0)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    /// `backup` runs before an upgrade, with the version it is from.
+    fn init(
+        conn: Connection,
+        backup: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<(Store, Option<i64>)> {
+        // Another process may be copying and upgrading a large database.
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        schema::migrate(&conn)?;
-        Ok(Store {
+        let upgraded = schema::migrate_to(&conn, schema::latest_version(), backup)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Store {
             conn,
             plan_cache: Default::default(),
-        })
+        };
+        Ok((store, upgraded))
     }
 
     pub fn conn(&self) -> &Connection {
