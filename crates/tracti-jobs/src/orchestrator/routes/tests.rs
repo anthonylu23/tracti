@@ -397,14 +397,13 @@ fn an_offline_worker_costs_one_connection_per_retry_window() {
         let jobs = f.running();
         f.mark("down");
         let before = f.count("opened");
-        // Separate the lost exchange on the previously healthy link from
-        // the three route retry windows that follow it.
         f.until(|| f.state(jobs[0]) == JobState::Uncertain);
-        assert_eq!(f.count("connections"), 1);
         for id in jobs {
             f.client.cancel(id).unwrap();
         }
         f.until(|| f.count("connections") >= 4);
+        // The first route check can start before we observe Uncertain.
+        // Skip the lost exchange when checking the three retry windows.
         f.assert_three_windows("connections", 1);
         assert_eq!(f.count("opened") - before, 4);
         assert!(
