@@ -104,7 +104,16 @@ during startup, the server reports this once and retries in the
 background. The jobs port opens only after the scheduler is running or
 ready to take over. If a foreground run (`run --local`, below) owns
 the queue, the server keeps trying to
-take over and does so after that run exits. Local queue commands work
+take over and does so after that run exits.
+
+If the scheduler exits or two ticks in a row fail, the jobs listener
+refuses new submissions with `Unavailable`. You can still inspect,
+cancel and fetch existing jobs. Retrying an accepted submission with
+the same key and inputs still returns its job. The server checks for
+takeover every half second. New submissions resume when a scheduler
+takes over or the next tick succeeds.
+
+Local queue commands work
 without the server. Jobs stay queued until a scheduler runs, and a
 foreground `run --local` can drive the queue itself.
 

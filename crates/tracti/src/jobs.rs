@@ -274,11 +274,18 @@ fn companion(
                 .map(|t| *t.as_bytes())
         })
     });
-    while !host.owns_queue() && retry() {
-        host.poll()?;
-    }
-    if host.owns_queue() {
-        let _ = wake.recv();
+    // Keep the listener available for existing jobs even if restarting
+    // the owner takes several attempts.
+    let mut warned = false;
+    while retry() {
+        match host.poll() {
+            Ok(()) => warned = false,
+            Err(_) if !warned => {
+                eprintln!("tracti jobs: scheduler takeover failed, retrying");
+                warned = true;
+            }
+            Err(_) => {}
+        }
     }
     Ok(())
 }

@@ -1330,8 +1330,14 @@ impl JobsApi for Orchestrator {
             return Err(ApiError::invalid("idempotency_key required"));
         }
         let resolved = self.resolve_request(request)?;
-        self.store
-            .read(|db| db.preflight(request, &resolved, self.settings.max_queued_per_submitter))
+        let job = self
+            .store
+            .read(|db| db.preflight(request, &resolved, self.settings.max_queued_per_submitter))?;
+        #[cfg(target_os = "linux")]
+        if job.is_none() && self.serving && self.local.is_some() {
+            crate::host::check_scheduler(&self.directory)?;
+        }
+        Ok(job)
     }
 
     fn put_artifact(&self, chunk: &ArtifactChunk) -> ApiResult<()> {
@@ -1378,6 +1384,16 @@ impl JobsApi for Orchestrator {
         let resolved = self.resolve_request(request)?;
         let now = (self.clock)();
         self.changed(self.store.tx(|db| {
+            // Recheck after archive screening and any wait for the writer.
+            #[cfg(target_os = "linux")]
+            if self.serving
+                && self.local.is_some()
+                && let Err(error) = crate::host::check_scheduler(&self.directory)
+            {
+                return db
+                    .preflight(request, &resolved, self.settings.max_queued_per_submitter)?
+                    .ok_or_else(|| error.into());
+            }
             if self.local.is_some()
                 && let Some(artifact) = &resolved.artifact
                 && !self

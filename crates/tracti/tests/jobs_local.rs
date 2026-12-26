@@ -1468,3 +1468,51 @@ fn private_tls_pair_survives_concurrent_registration_and_rotates_together() {
     f.call(&["token", "--rotate-tls"], 0);
     assert!(read().starts_with("tj1."));
 }
+
+#[test]
+fn stalled_scheduler_pauses_only_fresh_remote_submissions() {
+    shutdown_fixture("tick-failure");
+}
+
+#[test]
+fn scheduler_exit_closes_admission_until_a_standby_takes_over() {
+    let f = Fixture::new(false);
+    let local = LocalJobs::load(f.path("state"), &f.path("jobs.toml")).unwrap();
+    let api = local.open().unwrap().serving();
+    let owner = local.foreground().unwrap();
+    let mut standby = local.foreground().unwrap();
+    assert!(!standby.owns_queue());
+    let mut request = SubmitJob {
+        spec: tracti_jobs::decode_yaml(IMAGE).unwrap(),
+        artifact: None,
+        idempotency_key: "accepted".into(),
+        context: SubmissionContext {
+            transport: Some(SubmissionTransport::Loopback),
+            submitter: OWNER.into(),
+            machine: "fixture".into(),
+            project: "fixture".into(),
+            tags: vec![],
+            session: None,
+            rex_pane: None,
+        },
+    };
+    let first = api.submit(&request).unwrap();
+    owner.request_stop();
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while owner.owns_queue() {
+        assert!(
+            std::time::Instant::now() < until,
+            "dead thread still reported as owner"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(api.submit(&request).unwrap().id, first.id);
+    request.idempotency_key = "fresh".into();
+    let error = api.submit(&request).unwrap_err();
+    assert_eq!(error.kind, tracti_model::ApiErrorKind::Unavailable);
+    assert!(error.message.contains("scheduler"));
+    assert_eq!(api.list().unwrap().len(), 1);
+    standby.poll().unwrap();
+    assert!(standby.owns_queue());
+    assert_ne!(api.submit(&request).unwrap().id, first.id);
+}
