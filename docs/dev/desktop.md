@@ -158,7 +158,9 @@ that reads `0s ago`, as in the CLI's `inventory_age`). It has the
 Inventory column, or a line under the node when the window is too narrow
 for one. The probe's diagnostic (escaped) and the Tailscale SSH notice
 follow under the node's row. The board reloads every 5 s while the view
-is shown. The open job's log is read every 2 s while it runs, even on
+is shown. While following a log on another view, refresh just the
+selected detail every 5 seconds until the job finishes. The open job's
+log is read every 2 s while it runs, even on
 another view, from the last offset, and kept to 256 KiB. When the detail
 first reports completion, read from that offset through EOF even if a
 poll while the job was running had already reached EOF. Keep the cursor

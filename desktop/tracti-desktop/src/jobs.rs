@@ -114,6 +114,7 @@ pub struct Jobs {
     /// Frame time now, and of the last board and log requests.
     now: f64,
     board_at: Option<f64>,
+    detail_at: f64,
     log_at: f64,
     /// For the message line: text, and whether it is an error.
     pub messages: Vec<(String, bool)>,
@@ -292,6 +293,9 @@ impl Jobs {
     }
 
     fn request(&mut self, req: Request) {
+        if req.slot() == Slot::Detail {
+            self.detail_at = self.now;
+        }
         self.generation += 1;
         let g = self.generation;
         self.pending.insert(req.slot(), g);
@@ -472,6 +476,17 @@ impl Jobs {
                 .is_none_or(|at| t - at >= jv::BOARD_EVERY.as_secs_f64())
         {
             self.refresh();
+            changed = true;
+        } else if !visible
+            && self.log.is_some()
+            && matches!(self.log_problem, None | Some(Problem::Unavailable(_)))
+            && !self.is_pending(Slot::Detail)
+            && t - self.detail_at >= jv::BOARD_EVERY.as_secs_f64()
+            && let Some(job) = self.selected_job()
+            && !jv::is_terminal(job.state)
+        {
+            // Without a fresh detail a live EOF would be polled forever.
+            self.request(Request::Detail(job.id));
             changed = true;
         }
         if self.log_due() {
@@ -710,4 +725,31 @@ fn completion_after_rotation_discards_the_previous_utf8_carry() {
     assert!(tail.eof);
     assert_eq!(tail.text, "new\n");
     assert_eq!(tail.offset, 4);
+}
+
+#[test]
+fn hidden_job_rechecks_detail_and_stops_after_final_eof() {
+    let (mut jobs, sample, id) = running_tail();
+    let (tx, requests) = mpsc::channel();
+    jobs.tx = Some(tx);
+    jobs.poll(6.0, false);
+    let queued = requests.try_iter().collect::<Vec<_>>();
+    let (generation, _) = queued
+        .iter()
+        .find(|(_, r)| *r == Request::Detail(id))
+        .expect("refresh the open job even while hidden");
+    assert!(queued.iter().all(|(_, r)| *r != Request::Board));
+    jobs.tx = None;
+    sample.append_log(id, b"finished\n");
+    let mut done = jobs.detail.clone().unwrap();
+    done.job.state = JobState::Succeeded;
+    jobs.apply(Reply {
+        generation: *generation,
+        slot: Slot::Detail,
+        result: Ok(Payload::Detail(Box::new(done))),
+    });
+    assert_eq!(jobs.log.as_ref().unwrap().text, "running\nfinished\n");
+    let count = jobs.generation;
+    jobs.poll(20.0, false);
+    assert_eq!(jobs.generation, count);
 }

@@ -189,8 +189,9 @@ The board refreshes on opening the view, every 5 seconds while it is
 shown, and with Refresh: one listing of the active jobs and the latest
 finished ones, plus the nodes. Only an older orchestrator, whose listing
 lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
-board stays, marked stale, under the error. Nothing is asked while
-another view is shown, except the log of an open running job.
+board stays, marked stale, under the error. While another view is
+shown, the app still checks the open job's state and log until it
+finishes and the last lines have been read.
 
 ## Keys
 

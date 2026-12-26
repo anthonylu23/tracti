@@ -1076,12 +1076,14 @@ fn the_board_reloads_only_while_visible_but_an_open_log_follows() {
     assert!(sample.gets() > gets, "the board and detail reloaded");
     // Another view: the board waits, the open job's log still follows.
     click(&mut rt, "nav-overview");
+    let lists = sample.lists();
     let gets = sample.gets();
     sample.append_log(running, b"epoch 25/60\n");
     rt.update(|s, _| {
         s.poll(200.0);
     });
-    assert_eq!(sample.gets(), gets, "no board while hidden");
+    assert_eq!(sample.lists(), lists, "no board while hidden");
+    assert_eq!(sample.gets(), gets + 1, "only the open job");
     assert!(
         rt.state
             .jobs
