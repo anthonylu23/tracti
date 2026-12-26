@@ -19,6 +19,10 @@ impl Drop for Fixture {
 }
 
 fn run(test: impl FnOnce(&Fixture)) {
+    run_with(|q| q, test)
+}
+
+fn run_with(configure: impl FnOnce(Orchestrator) -> Orchestrator, test: impl FnOnce(&Fixture)) {
     let dir = tempfile::tempdir().unwrap();
     let Some(path) = std::env::var_os("TRACTI_SCHEDULER_FIXTURE") else {
         let script = dir.path().join("peer");
@@ -59,7 +63,7 @@ fn run(test: impl FnOnce(&Fixture)) {
         )
         .unwrap()
     };
-    let mut scheduler = open();
+    let mut scheduler = configure(open());
     scheduler.set_local("/bin/false".into(), Arc::default());
     // Seed the enrollment directly. No DNS, key generation or diagnostics.
     scheduler
@@ -313,7 +317,7 @@ fn collect_not_found_backs_off_and_leaves_cleanup_unconfirmed() {
 fn other_stops_complete_across_repeated_stop_failures() {
     run(|f| {
         let [bad, peers @ ..] = f.running();
-        f.mark("refuse");
+        f.mark(&format!("refuse-{}", bad.0));
         f.client.cancel(bad).unwrap();
         for (window, peer) in peers.into_iter().enumerate() {
             f.client.cancel(peer).unwrap();
@@ -346,16 +350,104 @@ fn image_only_jobs_launch_across_repeated_upload_failures() {
 }
 
 #[test]
-fn a_stalled_stop_does_not_hold_up_another_stop() {
+fn a_fence_waits_only_for_a_stop_on_the_same_attempt() {
     run(|f| {
-        let [bad, good, ..] = f.running();
-        f.mark("stall");
-        f.client.cancel(bad).unwrap();
-        f.until(|| f.count("failed") == 1);
+        let mut work = Maintenance::default();
+        let node = &f.scheduler.nodes().unwrap()[0];
+        let a = AttemptId {
+            job: JobId(1),
+            number: 1,
+        };
+        let b = AttemptId {
+            job: JobId(2),
+            number: 1,
+        };
+        let (release, held) = std::sync::mpsc::channel();
+        work.pending.add(Action::Stop(a), move |_, _| {
+            let _ = held.recv();
+            Ok(())
+        });
+        work.start(&f.scheduler, node).unwrap();
+        for id in [a, b] {
+            work.pending.add(Action::Fence(id), |_, _| Ok(()));
+        }
+        work.start(&f.scheduler, node).unwrap();
+        assert!(work.active.contains_key(&Action::Fence(b)));
+        assert!(!work.active.contains_key(&Action::Fence(a)));
+        release.send(()).unwrap();
+    });
+}
+
+#[test]
+fn four_stalled_stops_do_not_hold_up_a_fifth() {
+    run(|f| {
+        let jobs = ["a", "b", "c", "d", "e", "f"].map(|key| f.submit(key, false));
+        f.until(|| jobs.iter().all(|&id| f.state(id) == JobState::Running));
+        let [a, b, c, d, good, live] = jobs;
+        for id in [a, b, c, d] {
+            f.mark(&format!("hold-stop-{}", id.0));
+            f.client.cancel(id).unwrap();
+        }
+        f.until(|| f.count("held-stops") >= 4);
         f.client.cancel(good).unwrap();
         f.until(|| f.state(good) == JobState::Cancelled);
-        assert_eq!(f.count("failed"), 1);
+        assert_eq!(f.count("held-stops"), 4);
+        assert_eq!(f.state(live), JobState::Running);
+        f.mark("release-stops");
+        f.until(|| {
+            [a, b, c, d]
+                .iter()
+                .all(|&id| f.state(id) == JobState::Cancelled)
+        });
     });
+}
+
+#[test]
+fn two_held_uploads_leave_cancellation_free_and_the_rest_wait() {
+    run(|f| {
+        let job = f.submit("running", false);
+        f.until(|| f.state(job) == JobState::Running);
+        f.mark("hold-uploads");
+        let archives = ["a", "b", "c", "d"].map(|key| f.submit(key, true));
+        f.until(|| f.count("held-uploads") >= 2);
+        f.client.cancel(job).unwrap();
+        f.until(|| f.state(job) == JobState::Cancelled || f.count("held-uploads") > 2);
+        assert_eq!(f.count("held-uploads"), 2);
+        assert_eq!(f.state(job), JobState::Cancelled);
+        f.mark("release-uploads");
+        f.until(|| archives.iter().all(|&id| f.state(id) == JobState::Running));
+    });
+}
+
+#[test]
+fn two_held_collections_leave_staging_and_cancellation_free() {
+    run_with(
+        |q| q.with_retention(0),
+        |f| {
+            let [a, b, c, live] = f.running();
+            f.mark("hold-collects");
+            for id in [a, b, c] {
+                f.client.cancel(id).unwrap();
+            }
+            f.until(|| {
+                f.count("held-collects") >= 2
+                    && [a, b, c]
+                        .iter()
+                        .all(|&id| f.state(id) == JobState::Cancelled)
+            });
+            let snapshot = f.submit("snapshot", true);
+            f.until(|| f.state(snapshot) == JobState::Running);
+            f.client.cancel(live).unwrap();
+            f.until(|| f.state(live) == JobState::Cancelled);
+            assert_eq!(f.count("collects"), 2);
+            f.mark("release-collects");
+            f.until(|| {
+                [a, b, c, live]
+                    .iter()
+                    .all(|&id| f.scheduler.get(id).unwrap().collection == Collection::Collected)
+            });
+        },
+    );
 }
 
 #[test]

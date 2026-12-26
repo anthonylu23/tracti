@@ -67,7 +67,8 @@ struct Maintenance {
     route_lost: bool,
     active: BTreeMap<Action, Active>,
     pending: Pending,
-    last: Option<Action>,
+    last_collect: Option<Action>,
+    last_stage: Option<Action>,
 }
 
 #[cfg(target_os = "linux")]
@@ -126,31 +127,54 @@ impl Maintenance {
         &mut self.pending
     }
 
-    fn start(&mut self, owner: &Orchestrator, node: &JobNode) -> ApiResult<()> {
-        // Rotate even if earlier requests fail immediately on every pass.
-        const LIMIT: usize = 4;
-        let mut actions = std::mem::take(&mut self.pending.actions);
-        let mut first = BTreeMap::new();
-        if let Some(last) = &self.last {
-            first = actions.split_off(last);
-            if let Some(old) = first.remove(last) {
-                actions.insert(last.clone(), old);
-            }
-        }
-        let running = self
-            .active
-            .values()
-            .filter(|t| !t.handle.is_finished())
-            .count();
-        let mut slots = LIMIT - running;
-        for (key, task) in first.into_iter().chain(actions) {
-            if slots == 0 || owner.stopping() {
-                break;
-            }
+    fn ready(&mut self) -> Vec<(Action, Task)> {
+        let mut ready = Vec::new();
+        let mut collects = Vec::new();
+        let mut stages = Vec::new();
+        for (key, task) in std::mem::take(&mut self.pending.actions) {
             if self.active.contains_key(&key) {
                 continue;
             }
-            slots -= 1;
+            match key {
+                Action::Stop(_) | Action::Fence(_) => &mut ready,
+                Action::Collect(_) => &mut collects,
+                Action::Stage(_) => &mut stages,
+            }
+            .push((key, task));
+        }
+        // A stage refresh every pass must not reset the collection cursor.
+        let mut fill =
+            |mut group: Vec<(Action, Task)>, last: &Option<Action>, kind: fn(&Action) -> bool| {
+                let running = self
+                    .active
+                    .iter()
+                    .filter(|(key, task)| kind(key) && !task.handle.is_finished())
+                    .count();
+                if let Some(cursor) = last {
+                    let start = group.partition_point(|(key, _)| key <= cursor);
+                    group.rotate_left(start);
+                }
+                ready.extend(group.into_iter().take(2 - running));
+            };
+        fill(collects, &self.last_collect, |k| {
+            matches!(k, Action::Collect(_))
+        });
+        fill(stages, &self.last_stage, |k| matches!(k, Action::Stage(_)));
+        ready
+    }
+
+    fn start(&mut self, owner: &Orchestrator, node: &JobNode) -> ApiResult<()> {
+        for (key, task) in self.ready() {
+            if owner.stopping() {
+                break;
+            }
+            // Resolution can supersede cancellation while Stop is in flight.
+            if let Action::Stop(id) | Action::Fence(id) = key
+                && (self.active.contains_key(&Action::Stop(id))
+                    || self.active.contains_key(&Action::Fence(id)))
+            {
+                continue;
+            }
             let queue = Orchestrator(owner.0.clone());
             let route = node.clone();
             let wake_on_success = matches!(&key, Action::Stage(hash)
@@ -165,7 +189,11 @@ impl Maintenance {
                     result
                 })
                 .map_err(ApiError::internal)?;
-            self.last = Some(key.clone());
+            match &key {
+                Action::Collect(_) => self.last_collect = Some(key.clone()),
+                Action::Stage(_) => self.last_stage = Some(key.clone()),
+                _ => (),
+            }
             self.active.insert(
                 key,
                 Active {

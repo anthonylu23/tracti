@@ -623,9 +623,11 @@ with one fleet-wide grace of at most 40 ms for new work. Keep one
 inspection in flight with its original event sequence and worker attempt IDs.
 After the initial inventory, a slow inspection can span passes while
 stops, requested fences and collections proceed. On each SSH worker
-run up to four background operations for these actions, forced fence
-recovery and staging. Rotate among pending operations and skip those
-already running. Rebuild the pending list from the queue on each pass.
+start all pending stops and fences, including forced fence recovery.
+Allow only one stop or fence at a time per attempt. Separately, run up
+to two collections and two snapshot transfers at a time. Each group
+rotates from its own last start and skips work already running.
+Rebuild the pending list from the queue on each pass.
 After a forced fence, require a fresh inspection before placement.
 After committing reservations, deliver in order per worker concurrently
 across workers. Only join finished batches. Exclude unfinished batches

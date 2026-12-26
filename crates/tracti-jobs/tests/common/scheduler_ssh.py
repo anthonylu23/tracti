@@ -14,6 +14,13 @@ def record(name):
         print(time.monotonic(), file=out)
 
 
+def hold(kind, marker=None):
+    if (root / (marker or f'hold-{kind}')).exists():
+        record(f'held-{kind}')
+        while not (root / f'release-{kind}').exists():
+            time.sleep(.01)
+
+
 def fail(name):
     record(name)
     if (root / 'stall').exists():
@@ -71,8 +78,9 @@ for line in sys.stdin:
     elif 'stop' in cmd:
         attempt = cmd['stop']['attempt']
         job = attempt['job']
-        if job == 1 and ((root / 'refuse').exists() or (root / 'stall').exists()):
-            if (root / 'refuse').exists() and (root / 'failed').exists():
+        hold('stops', f'hold-stop-{job}')
+        if (root / f'refuse-{job}').exists():
+            if (root / 'failed').exists():
                 record('failed')
                 print(json.dumps(dict(protocol=1, request_id=req['request_id'],
                                       reply=dict(refused='unreachable'))), flush=True)
@@ -82,6 +90,7 @@ for line in sys.stdin:
         reply = dict(stopped=dict(attempt=attempt, execution='started', oom_evidence='unknown'))
     elif 'collect' in cmd:
         record('collects')
+        hold('collects')
         reply = 'not_found' if (root / 'collect-not-found').exists() else 'collected'
     elif 'has_artifact' in cmd:
         present = (root / cmd['has_artifact']['sha256']).exists()
@@ -97,6 +106,7 @@ for line in sys.stdin:
         else:
             reply = dict(artifact=dict(present=present))
     elif 'put_artifact' in cmd:
+        hold('uploads')
         if cmd['put_artifact']['sha256'] == hashlib.sha256(b'broken').hexdigest():
             fail('uploads')
         (root / cmd['put_artifact']['sha256']).touch()
