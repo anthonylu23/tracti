@@ -683,6 +683,13 @@ fn show(detail: &JobDetail) {
             a.state
         );
         println!("  Dispatched  {}", time(a.dispatched_at));
+        if matches!(
+            a.state,
+            AttemptState::Cancelled | AttemptState::ManuallyLost | AttemptState::ForcedLost
+        ) && a.execution() == Execution::Unknown
+        {
+            println!("  Execution unknown");
+        }
         if let Some(t) = a.started_at {
             println!("  Started     {}", time(t));
         }

@@ -446,6 +446,43 @@ fn follow_restarts_at_zero_and_warns_on_stderr_when_the_log_shrinks() {
 }
 
 #[test]
+fn show_marks_unknown_execution_only_after_cancellation_or_loss() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let _host = f.host();
+    let submit = ["submit", "-f", "image.yaml"];
+    let unknown = |id| {
+        let out = f.call(&["show", id], 0);
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Execution unknown")
+    };
+    for (number, id) in [(1, "1"), (2, "2")] {
+        f.write("fault", "start-error");
+        f.json(&submit);
+        f.until(number, JobState::Uncertain);
+        assert!(!unknown(id));
+        f.write("fault", "no-events");
+        if number == 2 {
+            f.call(&["resolve-lost", "2.1", "--yes"], 0);
+        } else {
+            f.call(&["cancel", id], 0);
+        }
+        assert_eq!(f.json(&["show", id])["attempts"][0]["execution"], "unknown");
+        assert!(unknown(id), "missing execution status for job {id}");
+    }
+    f.write("fault", "");
+    f.json(&submit);
+    f.until(3, JobState::Running);
+    f.call(&["cancel", "3"], 0);
+    assert_eq!(
+        f.json(&["show", "3"])["attempts"][0]["execution"],
+        "started"
+    );
+    assert!(!unknown("3"));
+}
+
+#[test]
 fn cli_cancel_follow_restart_resolution_and_foreground() {
     let f = Fixture::new(false);
     f.enroll();
