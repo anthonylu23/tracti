@@ -55,6 +55,22 @@ fn time(ms: i64) -> Result<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms).ok_or_else(|| anyhow::anyhow!("invalid queue timestamp"))
 }
 
+// Opening a handle also takes a writer transaction for its generation.
+// Preserve lock contention across the API boundary at either step.
+pub(crate) fn queue_error(err: impl Into<anyhow::Error>) -> ApiError {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let err = err.into();
+    match err
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+    {
+        Some(DatabaseBusy | DatabaseLocked) => ApiError::unavailable("queue busy"),
+        _ => err
+            .downcast::<ApiError>()
+            .unwrap_or_else(ApiError::internal),
+    }
+}
+
 impl Store {
     pub fn open(directory: &Path, controller: &str) -> Result<Self> {
         let path = directory.join("jobs.db");
@@ -116,14 +132,9 @@ impl Store {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
             }
         };
-        let tx = conn
-            .transaction_with_behavior(mode)
-            .map_err(ApiError::internal)?;
-        let result = f(Db(&tx, self.1)).map_err(|err| {
-            err.downcast::<ApiError>()
-                .unwrap_or_else(ApiError::internal)
-        })?;
-        tx.commit().map_err(ApiError::internal)?;
+        let tx = conn.transaction_with_behavior(mode).map_err(queue_error)?;
+        let result = f(Db(&tx, self.1)).map_err(queue_error)?;
+        tx.commit().map_err(queue_error)?;
         Ok(result)
     }
 }

@@ -139,9 +139,13 @@ pub(super) fn provision(
             RenameFlags::NOREPLACE
         };
         renameat_with(parent, stage.as_str(), parent, DIR, flags)?;
-        sync_published()?;
         Ok(pin)
     })();
+    if result.is_ok() {
+        // If the exchange isn't durable yet, a crash could restore the
+        // old directory under its original name. Keep both files intact.
+        sync_published()?;
+    }
     // After exchange the exact staging path holds our previous pair.
     // Do not traverse or remove unrelated files from an invalid identity.
     for name in [KEY, CERT] {

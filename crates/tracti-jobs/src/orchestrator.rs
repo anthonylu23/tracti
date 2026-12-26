@@ -120,7 +120,8 @@ impl Orchestrator {
         if settings.controller_id.len() > 1024 {
             return Err(ApiError::invalid("controller_id exceeds 1024 bytes"));
         }
-        let store = Store::open(directory, &settings.controller_id).map_err(ApiError::internal)?;
+        let store =
+            Store::open(directory, &settings.controller_id).map_err(crate::store::queue_error)?;
         // Keep an independent descriptor for the lifetime of the handle.
         // Never take a file lock on SQLite's own database or WAL files.
         let scheduler = File::options()

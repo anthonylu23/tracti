@@ -32,10 +32,17 @@ for job commands.
 
 On Linux the CLI gives `serve_with_jobs` a startup callback.
 After the usage listeners bind, a companion thread loads the settings
-and opens the queue independently of HTTP startup. Missing, unreadable
-or invalid settings produce one diagnostic. Valid disabled settings
-create no queue. If the scheduler lock is held, log once and retry every
-500 ms until takeover or shutdown. Job requests use a separate handle.
+and opens the queue independently of HTTP startup. Missing or disabled
+settings create no queue and produce no jobs diagnostic. Unreadable or
+invalid settings produce one diagnostic. Job requests use a separate
+handle. Open both handles before publishing the listener. If SQLite
+reports a busy or locked database, return `Unavailable`. During startup,
+log this once and retry after 500 ms until success or shutdown.
+
+If another scheduler holds the lock, the companion can publish with a
+standby handle. Log once and poll every 500 ms until takeover or shutdown.
+The companion holds the publication guard. On exit, dropping it stops
+the jobs listeners even if usage keeps running.
 
 The owner ticks immediately, then every `tick_ms` (default two seconds)
 or on a local queue change. Clients send nonblocking empty Unix datagrams
@@ -263,7 +270,10 @@ one second expires even if the next read stalls. Compare all 64 bytes
 in memory in constant time before admission and again after identity and
 body collection. Rotation does not revoke a call already dispatched.
 
-Only a matching credential can acquire a permit. Reserve 32 for queue
+Only a matching credential can start an owner check. Allow up to 48
+concurrent checks on dedicated threads. Each check keeps its slot
+through disconnect until it returns. Loopback needs no lookup slot.
+Only a verified owner can take a request permit. Reserve 32 for queue
 operations and a separate 16 for plan, node enrollment and probe, logs,
 manifests, output reads and both forced-loss checks. Limit these worker
 exchanges to two per destination on the HTTP handle. Fleet reads take
@@ -271,8 +281,7 @@ a slot for each destination while querying it. A busy destination alone
 appears as `unreachable` in plan exclusions and probe results. Other
 workers can still answer. Refuse excess individual calls and exhausted
 request pools with 503. The scheduler uses independent per-worker paths.
-Non-loopback owner checks run on dedicated threads bounded by the permits. No request
-reaches the blocking pool used for usage until authentication succeeds.
+No request reaches the blocking pool used for usage until authentication succeeds.
 Limit the body to ten seconds and 1 MiB. Run decoding, synchronous
 dispatch and encoding on the blocking pool.
 
@@ -317,7 +326,9 @@ require a singly linked regular file owned by the effective user with mode
 private state, orchestrator and TLS directories. Set 0600 on the open
 staged token file before writing. Sync it before any TLS exchange. Sync
 the parent after publishing TLS and before removing the previous pair.
-Then rename the staged bearer and sync the parent again. On failure
+If that sync fails, leave the exchanged directory intact under its
+private staging name. Later commands ignore it.
+After a successful sync, rename the staged bearer and sync the parent again. On failure
 before bearer publication, unlink only that staging name. Report any
 completed change and how to recover, including uncertain durability on
 a directory sync error. A plain token retry syncs
@@ -1210,6 +1221,8 @@ also refer to the original bytes.
   The orchestrator and client reject a nonempty chunk ending past its
   total. An empty EOF past the total is valid after rotation. The same
   offset can refer to different bytes even if the length stays the same.
+  On a shorter total the CLI follower warns on stderr, drops any partial
+  character and reads again from zero. Without a total it keeps the offset.
   `LogQuery::length(attempt)` uses an empty EOF read at `u64::MAX`
   with limit 1. No log bytes can be returned at that offset. For a tail,
   subtract N from the optional total with saturation at zero and read

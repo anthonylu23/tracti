@@ -97,9 +97,13 @@ running. The scheduler reconciles them after it restarts, matching its
 records against what the worker reports. Check the job's state before
 you retry an interrupted operation.
 
-If the jobs configuration is missing, unreadable or invalid, the server
-prints one jobs diagnostic and usage stays available. If a foreground
-run (`run --local`, below) owns the queue, the server keeps trying to
+Without `jobs.toml`, the server prints nothing about jobs.
+If the file is unreadable or invalid, the server prints one jobs
+diagnostic and usage stays available. If the queue database is busy
+during startup, the server reports this once and retries in the
+background. The jobs port opens only after the scheduler is running or
+ready to take over. If a foreground run (`run --local`, below) owns
+the queue, the server keeps trying to
 take over and does so after that run exits. Local queue commands work
 without the server. Jobs stay queued until a scheduler runs, and a
 foreground `run --local` can drive the queue itself.
@@ -286,6 +290,10 @@ writes the original bytes. Use `logs ID --raw` only if you trust
 everything that could have written to the log, because it lets terminal
 control sequences through. Add `--follow` to keep polling until the job
 reaches a terminal state. Docker rotates logs, so offsets can shift.
+If the worker reports a log shorter than the last offset, `logs --follow`
+and `run --local` warn on stderr and replay the retained log from the
+start. You may see repeated lines or miss output. A rotation can go
+undetected if the log has grown back or the worker omits its length.
 
 `cancel ID` cancels a queued job immediately. It also releases an
 unsent reservation immediately if the queue still has proof that delivery
@@ -583,6 +591,11 @@ five seconds to finish. Each request has ten seconds for headers,
 including idle time since the previous response, and another ten seconds
 for the body. A denial closes the connection.
 
+The server can check up to 48 remote identities at once. Those checks
+share a three-second deadline per request for Tailscale status and
+WhoIs. They leave queue and worker request slots free for verified
+clients. Loopback requests need the bearer and skip the identity lookup.
+
 To replace a disclosed bearer, run `tracti jobs token --rotate` and
 register the new line on each trusted client. The pin stays the same.
 The server rereads the bearer about every 100 ms and stops accepting a
@@ -606,7 +619,9 @@ new bearer before it changes the TLS identity. It publishes them
 separately. If the command fails after the identity changes, keep
 `serve` stopped and fix the reported error.
 A directory sync failure means that changes visible now may be lost
-in a crash. Follow the recovery command in the error message.
+in a crash. If the sync after a TLS exchange fails, the previous pair
+stays in a private `.tls-…` directory beside `tls/`. Keep it private.
+Follow the recovery command in the error message.
 
 - If the old bearer is still in place after a combined rotation, run
   `tracti jobs token --rotate` to replace it. The new pin stays in place.
@@ -787,8 +802,9 @@ not contact the orchestrator, Tailscale or DNS.
 For each node, the Jobs view shows the age of the stored inventory (or
 "clock skew" if its time is more than 5 seconds ahead of this machine's
 clock), any diagnostic and the Tailscale SSH notice, as `tracti jobs
-nodes` does. If a worker withholds a log, the view shows that reason in
-place of the missing text.
+nodes` does. When the open job finishes, the view reads the last log
+lines before it stops following. If a worker withholds a log, the view
+shows that reason in place of the missing text.
 
 An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
 under `[client]` lets the client use ordinary DNS and skips the client's

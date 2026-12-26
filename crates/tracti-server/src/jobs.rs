@@ -27,6 +27,7 @@ use tracti_model::{ApiError, api::ApiResult, jobs::*};
 const REFRESH: Duration = Duration::from_millis(100);
 const DNS_RETRY: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(1);
+const QUEUE: usize = 32;
 const WORKERS: usize = 16;
 const DELAYS: usize = 32;
 const CONNECTIONS: usize = 256;
@@ -50,6 +51,7 @@ struct Inner {
     local: String,
     identify_owner: Option<Identify>,
     callers: Mutex<HashMap<IpAddr, Attempts>>,
+    identities: Arc<Semaphore>,
     permits: Arc<Semaphore>,
     workers: Arc<Semaphore>,
     delayed: Semaphore,
@@ -72,7 +74,8 @@ impl JobRoutes {
             local,
             identify_owner,
             callers: Mutex::default(),
-            permits: Arc::new(Semaphore::new(32)),
+            identities: Arc::new(Semaphore::new(QUEUE + WORKERS)),
+            permits: Arc::new(Semaphore::new(QUEUE)),
             workers: Arc::new(Semaphore::new(WORKERS)),
             delayed: Semaphore::new(DELAYS),
         }))
@@ -413,31 +416,34 @@ async fn authorize_and_dispatch(
     {
         return Ok(denial(&inner, ip).await);
     }
-    let pool = if worker_call(route.as_str(), &method) {
-        &inner.workers
-    } else {
-        &inner.permits
+    let acquire = |pool: &Arc<Semaphore>| {
+        pool.clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::unavailable("job service busy"))
     };
-    let permit = pool
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::unavailable("job service busy"))?;
-    let (caller, permit) = if ip.is_loopback() {
-        (inner.check(ip, write).ok_or_else(forbidden)?, permit)
+    let caller = if ip.is_loopback() {
+        inner.check(ip, write)
     } else {
-        // Even a valid bearer with an ineligible owner never uses the
-        // blocking pool shared with usage. Keep the permit through disconnect.
+        // Bound identity threads even through disconnects. Only verified
+        // owners can take a queue or worker permit.
+        let permit = acquire(&inner.identities)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let check = inner.clone();
         std::thread::Builder::new()
             .name("jobs-identity".into())
             .spawn(move || {
-                let _ = tx.send((check.check(ip, write), permit));
+                let _permit = permit;
+                let _ = tx.send(check.check(ip, write));
             })
             .map_err(|_| forbidden())?;
-        let (caller, permit) = rx.await.map_err(|_| forbidden())?;
-        (caller.ok_or_else(forbidden)?, permit)
-    };
+        rx.await.map_err(|_| forbidden())?
+    }
+    .ok_or_else(forbidden)?;
+    let permit = acquire(if worker_call(route.as_str(), &method) {
+        &inner.workers
+    } else {
+        &inner.permits
+    })?;
     if matches!(method, Method::PUT | Method::POST)
         && !req
             .headers()

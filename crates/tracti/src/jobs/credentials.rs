@@ -245,13 +245,20 @@ mod tests {
             message.contains(&format!("injected {step} failure")),
             "{message}"
         );
-        assert!(
-            dir.read_dir().unwrap().all(|e| !e
-                .unwrap()
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b"."))
-        );
+        let mut staged = dir
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().as_encoded_bytes().starts_with(b"."));
+        if step == "tls_sync" && !first {
+            let old = staged
+                .next()
+                .expect("keep the old TLS pair until parent sync succeeds");
+            assert!(fs::read(old.join("key.der")).ok() == key);
+            assert!(fs::read(old.join("cert.der")).ok() == cert);
+            super::super::tls::load(dir).unwrap();
+        }
+        assert!(staged.next().is_none());
         let changed = matches!(
             step,
             "tls_sync" | "rename" | "parent_sync" | "read" | "output"
@@ -313,10 +320,16 @@ mod tests {
         write,
         file_sync,
         tls,
-        tls_sync,
         rename,
         parent_sync,
         read,
         output
     );
+
+    #[test]
+    fn failed_tls_sync_preserves_the_previous_pair_and_allows_recovery() {
+        for first in [false, true] {
+            publication_failure("tls_sync", first);
+        }
+    }
 }

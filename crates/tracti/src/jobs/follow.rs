@@ -77,19 +77,23 @@ impl Cursor {
             if interrupt.is_some_and(|i| i.load(Ordering::Acquire)) {
                 return Ok(());
             }
-            let chunk = api.logs(
-                a.id.job,
-                &LogQuery {
-                    attempt: self.attempt,
-                    offset: self.offset,
-                    limit: MAX_CHUNK_BYTES,
-                },
-            )?;
-            ensure!(
-                chunk.bytes.len() <= MAX_CHUNK_BYTES as usize
-                    && self.offset.checked_add(chunk.bytes.len() as u64) == Some(chunk.next_offset),
-                "invalid log chunk"
-            );
+            let query = LogQuery {
+                attempt: self.attempt,
+                offset: self.offset,
+                limit: MAX_CHUNK_BYTES,
+            };
+            let chunk = api.logs(a.id.job, &query)?;
+            ensure!(chunk.valid_for(&query), "invalid log chunk");
+            // Past EOF the worker preserves the requested offset. Only
+            // a reported length can distinguish rotation from a quiet log.
+            if chunk.total.is_some_and(|total| total < self.offset) {
+                eprintln!(
+                    "tracti jobs: log rotated, output may have been skipped. Replaying the retained log"
+                );
+                self.offset = 0;
+                self.carry.clear();
+                continue;
+            }
             if !chunk.bytes.is_empty() || !self.emitted {
                 if json {
                     writeln!(writer, "{}", serde_json::to_string(&chunk)?)?;
@@ -106,7 +110,6 @@ impl Cursor {
             if chunk.eof {
                 return Ok(());
             }
-            ensure!(!chunk.bytes.is_empty(), "log read made no progress");
         }
     }
 }

@@ -3,6 +3,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 from remote import jobs_tls
 import json
 import os
@@ -35,24 +36,29 @@ def until(condition, timeout=15):
         time.sleep(.01)
 
 
+def wait_for_jobs(proc):
+    def ready():
+        assert proc.poll() is None, (root / 'server.log').read_text()
+        match = re.search(r'jobs: listening on 127.0.0.1:(\d+)', (root / 'server.log').read_text())
+        if match:
+            addr = ('127.0.0.1', int(match[1]))
+            with contextlib.closing(jobs_tls.Connection(*addr, timeout=3)) as conn:
+                conn.request('GET', '/v1/jobs', headers=headers)
+                if conn.getresponse().status == 200:
+                    proc.addr = addr
+                    return True
+    until(ready)
+
+
 @contextlib.contextmanager
-def server(**env):
+def server(wait=True, **env):
     with tempfile.TemporaryDirectory(dir=root) as home, (root / 'server.log').open('w') as log:
         proc = subprocess.Popen([cli, 'serve', '--listen', '127.0.0.1:0',
                                  '--no-scan', '--no-pull', '--no-poll'],
                                 env=dict(os.environ, HOME=home, **env), stderr=log)
         try:
-            def ready():
-                assert proc.poll() is None, (root / 'server.log').read_text()
-                match = re.search(r'jobs: listening on 127.0.0.1:(\d+)', (root / 'server.log').read_text())
-                if match:
-                    addr = ('127.0.0.1', int(match[1]))
-                    with contextlib.closing(jobs_tls.Connection(*addr, timeout=3)) as conn:
-                        conn.request('GET', '/v1/jobs', headers=headers)
-                        if conn.getresponse().status == 200:
-                            proc.addr = addr
-                            return True
-            until(ready)
+            if wait:
+                wait_for_jobs(proc)
             yield proc
         finally:
             if proc.poll() is None:
@@ -76,6 +82,55 @@ def alive(pid):
         return Path(f'/proc/{pid}/stat').read_text().split(') ')[1][0] not in 'ZX'
     except FileNotFoundError:
         return False
+
+
+def queue_startup(case):
+    subprocess.check_call([cli, 'jobs', 'list'], timeout=10, stdout=subprocess.DEVNULL)
+    log = (root / 'server.log').read_text
+
+    def check_usage():
+        until(lambda: 'usage.db on ' in log())
+        port = int(re.search(r'usage.db on 127.0.0.1:(\d+)', log())[1])
+        with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=3)) as conn:
+            conn.request('GET', '/v1/status')
+            assert conn.getresponse().status == 200
+        assert 'jobs: listening on' not in log()
+
+    with contextlib.closing(sqlite3.connect(queue / 'jobs.db')) as db:
+        if case == 'second-open':
+            # Each handle allocates one request generation. Fail only the second.
+            generation, = db.execute('SELECT generation FROM queue').fetchone()
+            db.execute(f"""CREATE TRIGGER fail_open BEFORE UPDATE OF generation ON queue
+                           WHEN NEW.generation = {generation + 2}
+                           BEGIN SELECT RAISE(ABORT, 'second open failed'); END""")
+            with server(wait=False):
+                until(lambda: 'second open failed' in log())
+                check_usage()
+            assert 'jobs: listening on' not in log()
+            assert log().count('scheduler disabled') == 1
+            return
+
+        db.execute('BEGIN IMMEDIATE')
+
+        def blocked():
+            until(lambda: 'tracti jobs:' in log())
+            check_usage()
+            assert 'retrying' in log(), log()
+
+        # Shutdown while the writer is still holding the queue.
+        with server(wait=False):
+            blocked()
+            started = time.monotonic()
+        assert time.monotonic() - started < 3.2
+        assert db.in_transaction and 'jobs: listening on' not in log()
+
+        with server(wait=False) as proc:
+            blocked()
+            db.rollback()
+            wait_for_jobs(proc)
+            until((queue / 'wake.sock').exists)
+            assert 'scheduler disabled' not in log()
+            assert log().count('retrying') == 1
 
 
 def late_magicdns(stall):
@@ -140,7 +195,10 @@ echo '{"BackendState":"Running","Self":{"DNSName":"queue.ours.ts.net."}}'
 
 
 if len(sys.argv) > 2:
-    late_magicdns(sys.argv[2] == 'stall')
+    if sys.argv[2] in ('second-open', 'busy-start'):
+        queue_startup(sys.argv[2])
+    else:
+        late_magicdns(sys.argv[2] == 'stall')
     sys.exit(0)
 
 

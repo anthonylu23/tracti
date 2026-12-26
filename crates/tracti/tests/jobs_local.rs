@@ -89,7 +89,10 @@ impl Fixture {
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
+            // The Tailscale lookup checks absolute paths before PATH.
+            .env("TRACTI_TAILSCALE", "/usr/bin/false")
             .env("TRACTI_SSH", "/usr/bin/false")
+            .env("TRACTI_TEST_SSH_TCP", "127.0.0.1:0")
             .env("GIT_CEILING_DIRECTORIES", self.dir.path())
             .env(
                 "PATH",
@@ -406,6 +409,43 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
 }
 
 #[test]
+fn follow_restarts_at_zero_and_warns_on_stderr_when_the_log_shrinks() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let _host = f.host();
+    let log = format!("{:056x}{:08x}.log", 1, 1);
+    f.write(&log, "first line\n");
+    f.json(&["submit", "-f", "image.yaml"]);
+    f.until(1, JobState::Running);
+    let mut reader = f
+        .cmd(&["logs", "1", "--follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0; 11];
+    reader
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
+    assert_eq!(&first, b"first line\n");
+    f.write("new.log", "last\n");
+    fs::rename(f.path("new.log"), f.path(&log)).unwrap();
+    f.call(&["cancel", "1"], 0);
+    let result = reader.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"last\n");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr)
+            .matches("skipped")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn cli_cancel_follow_restart_resolution_and_foreground() {
     let f = Fixture::new(false);
     f.enroll();
@@ -601,13 +641,14 @@ fn serve_keeps_usage_available_when_jobs_malformed() {
 #[test]
 fn serve_keeps_usage_available_when_jobs_unreadable() {
     serve_case("unreadable");
+    serve_case("dangling");
 }
 #[test]
 fn serve_keeps_usage_available_when_jobs_invalid() {
     serve_case("invalid");
 }
 #[test]
-fn serve_keeps_usage_available_when_jobs_missing() {
+fn serve_keeps_usage_available_and_jobs_silent_when_config_is_missing() {
     serve_case("missing");
 }
 #[test]
@@ -685,7 +726,6 @@ fn plain_serve(f: &Fixture, delay_ms: u64, hold_scan: Option<fs::File>) {
 fn plain_starts(case: &str) {
     for delay_ms in [300, 3000] {
         let f = Fixture::new(false);
-        symlink("/usr/bin/false", f.path("tailscale")).unwrap();
         fs::remove_file(f.path("usage.db")).unwrap();
         fs::create_dir_all(f.path(".claude/projects/fixture")).unwrap();
         f.write(".claude/projects/fixture/test.jsonl", "{}\n");
@@ -745,7 +785,6 @@ fn shutdown_during_scan(enabled: bool) {
     if !enabled {
         fs::remove_file(f.path("jobs.toml")).unwrap();
     }
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
     // Block account discovery under the engine lock without populating
     // the server's temporary HOME. Only the synthetic config has a pipe.
@@ -861,7 +900,6 @@ fn snapshot_uses_configured_git_executable() {
 fn serve_case(case: &str) {
     use rustix::process::{Pid, Signal, kill_process};
     let f = Fixture::new(false);
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     fs::remove_file(f.path("usage.db")).unwrap();
     let config = f.path("jobs.toml");
     let owner = match case {
@@ -892,6 +930,10 @@ fn serve_case(case: &str) {
         "unreadable" => {
             fs::remove_file(&config).unwrap();
             fs::create_dir(config).unwrap();
+        }
+        "dangling" => {
+            fs::remove_file(&config).unwrap();
+            symlink(f.path("gone"), &config).unwrap();
         }
         "disabled" => f.write("jobs.toml", "[orchestrator]\nenabled=false"),
         _ => (),
@@ -1031,7 +1073,7 @@ fn serve_case(case: &str) {
     if case != "stalled" {
         assert_eq!(
             log.matches("tracti jobs:").count(),
-            usize::from(case != "disabled"),
+            usize::from(!matches!(case, "disabled" | "missing")),
             "{case} {log}"
         );
     }
@@ -1270,16 +1312,26 @@ fn token_creation_and_rotation_explain_refresh_on_stderr() {
 }
 
 #[test]
+fn serve_never_publishes_jobs_if_the_second_queue_handle_fails() {
+    shutdown_fixture("second-open");
+}
+
+#[test]
+fn serve_retries_a_busy_queue_without_delaying_usage_or_shutdown() {
+    shutdown_fixture("busy-start");
+}
+
+#[test]
 fn serve_learns_magicdns_after_publication() {
-    late_magicdns("learn");
+    shutdown_fixture("learn");
 }
 
 #[test]
 fn serve_stops_a_stalled_magicdns_retry() {
-    late_magicdns("stall");
+    shutdown_fixture("stall");
 }
 
-fn late_magicdns(case: &str) {
+fn shutdown_fixture(case: &str) {
     let f = Fixture::new(false);
     fs::remove_file(f.path("usage.db")).unwrap();
     let status = f
@@ -1337,7 +1389,6 @@ fn shutdown_during_launch(ssh: bool) {
     };
     f.json(&["submit", "-f", "image.yaml"]);
     fs::remove_file(f.path("usage.db")).unwrap();
-    symlink("/usr/bin/false", f.path("tailscale")).unwrap();
     let status = f
         .env(Command::new("/usr/bin/python3"))
         .env("FIXTURE_TLS", std::env::current_exe().unwrap())

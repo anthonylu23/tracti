@@ -201,53 +201,84 @@ fn companion(
     wake: std::sync::mpsc::Receiver<()>,
     routes: tracti_server::JobPublisher,
 ) -> Result<()> {
-    let (root, config) = (state_path()?, config_path()?);
-    if !config.try_exists()? {
-        anyhow::bail!("missing jobs.toml");
+    let config = config_path()?;
+    if config
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
     }
     ensure!(config.is_file(), "cannot read jobs.toml as a regular file");
-    let local = LocalJobs::load(root, &config)?;
+    let local = LocalJobs::load(state_path()?, &config)?;
     if !local.enabled() {
         return Ok(());
     }
     let dir = local.private_directory()?;
     let addresses = routes.addresses(local.listen(), local.allow_unspecified_listen());
-    if !addresses.is_empty() && !stop.is_stopped() {
-        match tls::load(&dir) {
-            Ok(identity) => {
-                let token = dir.join(credentials::TOKEN);
-                let api = Arc::new(local.open_with_shutdown(stop.clone())?.serving());
-                routes.publish(addresses, identity, api, move || {
-                    tracti_client::JobToken::read(&token)
-                        .ok()
-                        .map(|t| *t.as_bytes())
-                });
-            }
-            Err(_) => eprintln!(
+    let identity = if addresses.is_empty() || stop.is_stopped() {
+        None
+    } else {
+        tls::load(&dir).inspect_err(|_| {
+            eprintln!(
                 "tracti jobs: missing or invalid TLS identity. Check private state and run tracti jobs token, then restart serve"
-            ),
+            );
+        }).ok()
+    };
+    // A queued shutdown message interrupts either retry loop.
+    let retry = || {
+        matches!(
+            wake.recv_timeout(std::time::Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) && !stop.is_stopped()
+    };
+    // Keep the serving handle private until a scheduler owns the queue
+    // or has a standby connection ready to take over.
+    let open = || -> tracti_model::api::ApiResult<_> {
+        let api = identity
+            .as_ref()
+            .map(|_| local.open_with_shutdown(stop.clone()))
+            .transpose()?;
+        let host = local.foreground_with_shutdown(stop.clone())?;
+        Ok((api, host))
+    };
+    let mut warned = false;
+    let (api, mut host) = loop {
+        if stop.is_stopped() {
+            return Ok(());
         }
+        match open() {
+            Ok(handles) => break handles,
+            Err(err) if err.kind == tracti_model::ApiErrorKind::Unavailable => {
+                if !warned {
+                    eprintln!("tracti jobs: queue busy, retrying startup in background");
+                    warned = true;
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        if !retry() {
+            return Ok(());
+        }
+    };
+    if stop.is_stopped() {
+        return Ok(());
     }
-    let mut host = local.foreground_with_shutdown(stop.clone())?;
     if !host.owns_queue() {
         eprintln!("tracti jobs: another scheduler owns this jobs.db, retrying in background");
     }
-    // The stop message stays queued even if shutdown races startup
-    // or the companion is still acquiring the scheduler lock.
-    while !stop.is_stopped() {
-        if host.owns_queue() {
-            let _ = wake.recv();
-            break;
-        }
-        if !matches!(
-            wake.recv_timeout(std::time::Duration::from_millis(500)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
-        }
-        if !stop.is_stopped() {
-            host.poll()?;
-        }
+    let _published = identity.zip(api).map(|(identity, api)| {
+        let token = dir.join(credentials::TOKEN);
+        routes.publish(addresses, identity, Arc::new(api.serving()), move || {
+            tracti_client::JobToken::read(&token)
+                .ok()
+                .map(|t| *t.as_bytes())
+        })
+    });
+    while !host.owns_queue() && retry() {
+        host.poll()?;
+    }
+    if host.owns_queue() {
+        let _ = wake.recv();
     }
     Ok(())
 }
