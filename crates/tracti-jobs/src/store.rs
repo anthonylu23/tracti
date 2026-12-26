@@ -675,6 +675,24 @@ impl Db<'_> {
             .last_mut()
             .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
         let finished = exit.as_ref().map(|e| e.finished_at.timestamp_millis());
+        // The stored endpoint is normalized. Compare the original worker
+        // reading and exit code before enriching its cause, even when timing
+        // is redundant or the allowance for additional readings is spent.
+        if let (Some(old), Some(new)) = (&mut a.exit, &exit)
+            && old.oom_evidence == OomEvidence::Unknown
+            && new.oom && new.oom_evidence != OomEvidence::Unknown
+            && new.code == old.code
+            && self.0.execute(
+                "UPDATE attempts SET oom=1,oom_evidence=?1 WHERE job=?2 AND number=?3
+                 AND ?4=(SELECT w.worker_finished FROM job_accounting h JOIN worker_times w USING(seq)
+                         WHERE h.job=?2 AND h.number=?3 AND w.worker_finished IS NOT NULL
+                         ORDER BY h.seq LIMIT 1)",
+                params![json(&new.oom_evidence)?, i64::try_from(a.id.job.0)?, a.id.number, finished],
+            )? == 1
+        {
+            old.oom = true;
+            old.oom_evidence = new.oom_evidence;
+        }
         if !self.keep_reading(a.id, started_at.map(|t| t.timestamp_millis()), finished)? {
             // Dropping redundant evidence must never drop a state transition.
             return match transition {

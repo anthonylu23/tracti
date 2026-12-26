@@ -1172,3 +1172,33 @@ fn slow_oom_queries_share_one_inventory_budget() {
         "optional probes took {elapsed:?}"
     );
 }
+#[test]
+fn positive_oom_upgrades_only_the_original_exit_without_retiming() {
+    for same_exit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = common::worker();
+        let q = queue_at(&dir, &w);
+        enroll(&q);
+        w.next_launch(LaunchFault::FastExit(137));
+        let job = q.submit(&common::request("memory")).unwrap().id;
+        q.tick().unwrap();
+        let before = q.get(job).unwrap();
+        let stats = q.stats(&JobStatsQuery::default()).unwrap();
+        let mut expected = before.clone();
+        let a = &mut expected.attempts[0];
+        let exit = a.exit.as_mut().unwrap();
+        assert_eq!(exit.oom_evidence, OomEvidence::Unknown);
+        if same_exit {
+            exit.oom = true;
+            exit.oom_evidence = OomEvidence::Event;
+        } else {
+            w.finish(a.id, 137); // same code, different raw finish time
+        }
+        fs::write(w.dir.path().join("oom"), "event").unwrap();
+        q.tick().unwrap();
+        drop(q);
+        let q = queue_at(&dir, &w);
+        assert_eq!(q.get(job).unwrap(), expected);
+        assert_eq!(q.stats(&JobStatsQuery::default()).unwrap(), stats);
+    }
+}

@@ -205,13 +205,24 @@ impl Journal {
         }
         let run = self.runs.entry(c.name.clone()).or_default();
         let before = run.clone();
+        let same_exit = run
+            .exit
+            .as_ref()
+            .zip(c.exit.as_ref())
+            .is_none_or(|(a, b)| a.code == b.code && a.finished_at == b.finished_at);
         run.merge(Run {
             started_at: c.started_at,
             exit: c.exit.clone(),
-            oom_evidence: c.exit.as_ref().map(|e| e.oom_evidence).unwrap_or_default(),
+            oom_evidence: c
+                .exit
+                .as_ref()
+                .filter(|_| same_exit)
+                .map(|e| e.oom_evidence)
+                .unwrap_or_default(),
             execution: Execution::Started,
         });
         if let Some(exit) = &mut c.exit
+            && same_exit
             && run.oom_evidence != OomEvidence::Unknown
         {
             exit.oom = true;

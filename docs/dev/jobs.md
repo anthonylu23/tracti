@@ -842,6 +842,9 @@ while its dispatch is current.
   unless positive evidence is already available. Events can age out and a signal alone is ambiguous. The legacy `oom`
   bool remains a positive indicator. Additive `oom_evidence` reports
   `inspect` or `event`, defaulting to `unknown` for absent evidence.
+  A later positive finding for the same exit code and original worker
+  finish time upgrades the cause without changing the outcome, timing
+  or charges. An identical timing sample needs no new event.
 - A worker refusal under the launch lock fences that attempt against later
   delivery. A capacity refusal (pressure, CPU or memory pool, free memory,
   GPU busy or GPU evidence) or a missing artifact before create fails
