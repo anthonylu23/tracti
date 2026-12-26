@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import sqlite3
 import subprocess
 import sys
@@ -133,6 +134,113 @@ def queue_startup(case):
             assert log().count('retrying') == 1
 
 
+def register(proc):
+    url = f'https://127.0.0.1:{proc.addr[1]}'
+    registration = subprocess.check_output([cli, 'jobs', 'token'], timeout=5)
+    subprocess.run([cli, 'jobs', 'remote', 'add', url], input=registration, check=True, timeout=5)
+    return [cli, 'jobs', '--remote', url]
+
+
+def scheduler_failure():
+    log = (root / 'server.log').read_text
+    with server() as proc, contextlib.closing(sqlite3.connect(queue / 'jobs.db')) as db:
+        def request(method, suffix, body=None, expected=200):
+            with contextlib.closing(jobs_tls.Connection(*proc.addr, timeout=3)) as conn:
+                conn.request(method, '/v1/jobs' + suffix, json.dumps(body), headers)
+                reply = conn.getresponse()
+                result = json.load(reply)
+                assert reply.status == expected, (suffix, reply.status, expected)
+                return result
+
+        # Retain a completed job with outputs, then queue one on a drained node.
+        remote = register(proc)
+        (root / 'fault').write_text('exit:0')
+        subprocess.check_call(remote + ['nodes', 'add', 'local'], timeout=5)
+        subprocess.check_call(remote + ['submit', '-f', 'image.yaml'], timeout=5)
+        until(lambda: request('GET', '/1')['job']['state'] == 'succeeded')
+        (root / 'state/outputs/1/result').write_text('finished')
+        subprocess.check_call(remote + ['drain', 'local'], timeout=5)
+
+        job = json.loads(subprocess.check_output(
+            [cli, 'jobs', 'submit', '-f', 'image.yaml', '--key', 'first', '--json']))
+        key = '/' + str(job['id'])
+        until(lambda: request('GET', key)['job']['pending'] != 'awaiting_tick')
+        replay = dict(spec=job['resolved']['spec'], context=job['context'], idempotency_key='first')
+        fresh = dict(replay, idempotency_key='second')
+
+        # Only scheduling reads the project cursors. Queue reads and writes
+        # must still work while the scheduler repeatedly backs off.
+        with db:
+            db.execute("UPDATE queue SET cursors='null'")
+        until(lambda: log().count('scheduler tick failed') >= 2)
+        for suffix in ('', '/preflight'):
+            error = request('POST', suffix, fresh, 503)
+            assert error['kind'] == 'unavailable' and 'scheduler' in error['message']
+            assert request('POST', suffix, replay)['id'] == job['id']
+        assert len(request('GET', '')) == 2
+        subprocess.check_call(remote + ['fetch', '1', '--to', 'retained'], timeout=5)
+        assert Path('retained/result').read_text() == 'finished'
+        assert request('POST', key + '/cancel')['state'] == 'cancelled'
+        assert request('GET', key)['job']['state'] == 'cancelled'
+        port = int(re.search(r'usage.db on 127.0.0.1:(\d+)', log())[1])
+        with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=3)) as conn:
+            conn.request('GET', '/v1/status')
+            assert conn.getresponse().status == 200
+        with db:
+            db.execute("UPDATE queue SET cursors='{}'")
+        def recovered():
+            with contextlib.closing(jobs_tls.Connection(*proc.addr, timeout=3)) as conn:
+                conn.request('POST', '/v1/jobs/preflight', json.dumps(fresh), headers)
+                return conn.getresponse().status == 200
+        until(recovered)
+        assert request('POST', '', fresh)['id'] != job['id']
+
+
+def monitor(timeout):
+    with contextlib.ExitStack() as children:
+        def watch(*args):
+            proc = subprocess.Popen(remote + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            children.enter_context(proc)
+            children.callback(proc.kill)
+            return proc
+
+        with server() as proc:
+            remote = register(proc)
+            if not timeout:
+                subprocess.check_output(remote + ['nodes', 'add', 'local'], timeout=5)
+                subprocess.check_output(remote + ['submit', '-f', 'image.yaml'], timeout=5)
+                until(lambda: (root / 'starts').exists() and (root / 'starts').read_text())
+                path = root / ((root / 'starts').read_text().strip() + '.log')
+                path.write_bytes(b'first line\n')
+                wait = watch('wait', '1', '--json')
+                logs = watch('logs', '1', '--follow')
+                assert select.select([logs.stdout], [], [], 8)[0]
+                assert logs.stdout.readline() == b'first line\n'
+                time.sleep(.35)
+                assert wait.poll() is None
+        if timeout:
+            wait = watch('wait', '1', '--json')
+            logs = watch('logs', '1', '--follow')
+            for child in (wait, logs):
+                out, err = child.communicate(timeout=15)
+                assert child.returncode == 75, (child.returncode, err)
+                assert not out and b'monitoring ended' in err and b'job may still be running' in err
+            return
+
+        # Stay down long enough to lose both immediate HTTP attempts.
+        time.sleep(.7)
+        assert wait.poll() is None and logs.poll() is None, (wait.poll(), logs.poll())
+        path.write_bytes(b'first line\nlast line\n')
+        config = root / 'jobs.toml'
+        config.write_text(config.read_text().replace('127.0.0.1:0', '%s:%d' % proc.addr))
+        with server():
+            subprocess.check_output(remote + ['cancel', '1'], timeout=5)
+            result, err = wait.communicate(timeout=12)
+            assert wait.returncode == 130 and json.loads(result)['job']['state'] == 'cancelled', err
+            rest, err = logs.communicate(timeout=12)
+            assert logs.returncode == 0 and rest == b'last line\n', (rest, err)
+
+
 def late_magicdns(stall):
     fake = root / 'tailscale'
     fake.write_text("""#!/bin/sh
@@ -195,7 +303,11 @@ echo '{"BackendState":"Running","Self":{"DNSName":"queue.ours.ts.net."}}'
 
 
 if len(sys.argv) > 2:
-    if sys.argv[2] in ('second-open', 'busy-start'):
+    if sys.argv[2] in ('monitor', 'monitor-timeout'):
+        monitor(sys.argv[2] == 'monitor-timeout')
+    elif sys.argv[2] == 'tick-failure':
+        scheduler_failure()
+    elif sys.argv[2] in ('second-open', 'busy-start'):
         queue_startup(sys.argv[2])
     else:
         late_magicdns(sys.argv[2] == 'stall')

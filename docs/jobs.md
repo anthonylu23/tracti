@@ -104,7 +104,16 @@ during startup, the server reports this once and retries in the
 background. The jobs port opens only after the scheduler is running or
 ready to take over. If a foreground run (`run --local`, below) owns
 the queue, the server keeps trying to
-take over and does so after that run exits. Local queue commands work
+take over and does so after that run exits.
+
+If the scheduler exits or two ticks in a row fail, the jobs listener
+refuses new submissions with `Unavailable`. You can still inspect,
+cancel and fetch existing jobs. Retrying an accepted submission with
+the same key and inputs still returns its job. The server checks for
+takeover every half second. New submissions resume when a scheduler
+takes over or the next tick succeeds.
+
+Local queue commands work
 without the server. Jobs stay queued until a scheduler runs, and a
 foreground `run --local` can drive the queue itself.
 
@@ -319,6 +328,17 @@ lack of memory and Docker confirms it, Tracti marks the job Failed and
 `wait` returns 137 even if the shell exits 0. A container can exit with
 one of these numbers itself, so check the job's state to tell the cases
 apart.
+
+If a poll returns `Unavailable`, `wait` and `logs --follow` retry up to
+six times. The delay starts at 250 ms and doubles up to 2 seconds.
+A successful poll resets the retry count. Log reads resume at the last
+confirmed offset. Each HTTP operation still has its own timeout.
+
+If all retries fail, the command exits 75 and reports on stderr that
+monitoring ended. The job may still be running. Check `jobs show ID` or
+resume with `jobs wait ID`. A container can also exit 75. In scripts,
+use `wait --json` and check for the final job detail on stdout. Only
+a completed wait prints it.
 
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker

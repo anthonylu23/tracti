@@ -159,8 +159,10 @@ counts, then:
   ahead of this machine's clock reads `0s ago`; further ahead reads `clock
   skew`. In a narrow window the age moves to a line under the node. Any
   diagnostic and the Tailscale SSH notice appear there too.
-- **Queue**: running jobs, then queued ones in the order the orchestrator
-  will try them, then the 20 most recently finished. Each row shows the
+- **Queue**: running jobs, then queued jobs in submission order,
+  then the 20 most recently finished. The scheduler considers priority
+  and rotates between projects, so jobs can start in a different order.
+  Each row shows the
   state, number, name, project, priority, node, requested resources, run
   time (or time waiting) and result. A queued job says what it waits for
   (`waits: cpu pool`).
@@ -169,7 +171,12 @@ counts, then:
   log, attempts (node, times, exit code and out-of-memory evidence) and
   events. A long log opens at its end (its last 256 KiB, when the
   orchestrator reports its length; an older one is read from the start),
-  then follows a running job every 2 seconds, keeping the last 256 KiB. Control characters and invisible format characters in job
+  then follows a running job every 2 seconds, keeping the last 256 KiB.
+  If the log is temporarily unavailable, the app tries again every
+  2 seconds or when you refresh, even after the job finishes.
+  If the worker reports a shorter log, the app reloads the retained
+  log and warns that output may be missing.
+  Control characters and invisible format characters in job
   output (text-direction overrides, zero-width characters, the byte order
   mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never
   interpreted. The same goes for names and errors from the orchestrator.
@@ -182,8 +189,9 @@ The board refreshes on opening the view, every 5 seconds while it is
 shown, and with Refresh: one listing of the active jobs and the latest
 finished ones, plus the nodes. Only an older orchestrator, whose listing
 lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
-board stays, marked stale, under the error. Nothing is asked while
-another view is shown, except the log of an open running job.
+board stays, marked stale, under the error. While another view is
+shown, the app still checks the open job's state and log until it
+finishes and the last lines have been read.
 
 ## Keys
 

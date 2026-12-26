@@ -48,7 +48,7 @@ impl Settings {
 }
 
 // Keep host policy and defaults separate from the scheduler contract.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct HostSettings {
     enabled: bool,
@@ -127,6 +127,7 @@ pub(crate) fn create_private_dirs(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct LocalJobs {
     root: PathBuf,
     settings: HostSettings,
@@ -248,9 +249,10 @@ impl LocalJobs {
             return Err(ApiError::invalid("set orchestrator.enabled in jobs.toml"));
         }
         let mut host = ForegroundHost {
-            standby: Some(self.open_with_shutdown(shutdown)?),
+            local: self.clone(),
+            shutdown,
+            standby: None,
             running: None,
-            interval: Duration::from_millis(self.settings.tick_ms.into()),
         };
         host.poll()?;
         Ok(host)
@@ -268,9 +270,10 @@ impl LocalJobs {
 }
 
 pub struct ForegroundHost {
+    local: LocalJobs,
+    shutdown: Arc<JobShutdown>,
     standby: Option<Orchestrator>,
     running: Option<SchedulerHost>,
-    interval: Duration,
 }
 
 impl ForegroundHost {
@@ -281,13 +284,28 @@ impl ForegroundHost {
     }
 
     pub fn owns_queue(&self) -> bool {
-        self.running.is_some()
+        self.running
+            .as_ref()
+            .and_then(|host| host.handle.as_ref())
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     pub fn poll(&mut self) -> ApiResult<()> {
-        let Some(queue) = &self.standby else {
+        if self.owns_queue() || self.shutdown.is_stopped() {
             return Ok(());
-        };
+        }
+        if let Some(mut host) = self.running.take() {
+            // Reap without signalling the shared shutdown. Never reuse
+            // a queue whose scheduler panicked during a tick.
+            if let Some(thread) = host.handle.take() {
+                let _ = thread.join();
+            }
+            eprintln!("tracti jobs: scheduler exited, retrying takeover");
+        }
+        if self.standby.is_none() {
+            self.standby = Some(self.local.open_with_shutdown(self.shutdown.clone())?);
+        }
+        let queue = self.standby.as_ref().unwrap();
         match queue.acquire() {
             Err(e) if e.kind == tracti_model::ApiErrorKind::Unavailable => return Ok(()),
             Err(e) => return Err(e),
@@ -295,7 +313,7 @@ impl ForegroundHost {
         }
         self.running = Some(SchedulerHost::start(
             self.standby.take().unwrap(),
-            self.interval,
+            Duration::from_millis(self.local.settings.tick_ms.into()),
         )?);
         Ok(())
     }
@@ -364,6 +382,65 @@ fn wait(socket: &UnixDatagram) -> io::Result<()> {
     socket.set_nonblocking(false)
 }
 
+// The listener and owner may be in different processes. Only the
+// scheduler thread holds this exclusive lock. Background exchanges can
+// outlive it and keep the separate queue ownership lock during takeover.
+// Checking with a shared lock keeps concurrent checks from fooling each
+// other, and a stale file after a process exit means nothing.
+const READY: &str = "scheduler.ready";
+
+pub(crate) fn check_scheduler(directory: &Path) -> ApiResult<()> {
+    if let Ok(file) = fs::File::open(directory.join(READY))
+        && matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+    {
+        return Ok(());
+    }
+    Err(ApiError::unavailable(
+        "scheduler stopped or ticks repeatedly failed, retry submission after recovery",
+    ))
+}
+
+struct Readiness {
+    file: fs::File,
+    failures: u8,
+}
+
+impl Readiness {
+    fn start(directory: &Path) -> io::Result<Self> {
+        let file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(READY))?;
+        file.lock()?;
+        Ok(Self { file, failures: 0 })
+    }
+
+    fn record(&mut self, success: bool) -> io::Result<()> {
+        // No wall-clock cutoff: a slow worker or a single failed tick
+        // must not close admission.
+        if success {
+            if self.failures >= 2 {
+                self.file.lock()?;
+            }
+            self.failures = 0;
+        } else if self.failures < 2 {
+            self.failures += 1;
+            if self.failures == 2 {
+                self.file.unlock()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Readiness {
+    fn drop(&mut self) {
+        // A forked child might still share this file description.
+        let _ = self.file.unlock();
+    }
+}
+
 pub struct SchedulerHost {
     directory: PathBuf,
     stop: Arc<JobShutdown>,
@@ -377,15 +454,20 @@ impl SchedulerHost {
         }
         drop(queue.acquire()?);
         let directory = queue.directory.clone();
+        let ready = Readiness::start(&directory).map_err(ApiError::internal)?;
         let socket = listen(&directory, interval).ok();
         let stop = queue.shutdown.clone();
         let shutdown = stop.clone();
         let handle = thread::Builder::new()
             .name("jobs-scheduler".into())
             .spawn(move || {
+                let mut ready = ready;
                 run_loop(&shutdown.stopped, socket.as_ref(), interval, || {
-                    queue.tick()
+                    let result = queue.tick();
+                    ready.record(result.is_ok()).map_err(ApiError::internal)?;
+                    result
                 });
+                drop(ready);
                 if socket.is_some() {
                     let _ = fs::remove_file(queue.directory.join("wake.sock"));
                 }
@@ -500,4 +582,62 @@ fn stale_wakeup_is_replaced_even_with_a_long_state_path() {
     wake(&path);
     socket.set_nonblocking(true).unwrap();
     assert_eq!(socket.recv(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn admission_ignores_a_single_failure_and_reopens_on_the_first_good_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ready = Readiness::start(dir.path()).unwrap();
+    for success in [true, false, true, false] {
+        ready.record(success).unwrap();
+        check_scheduler(dir.path()).unwrap();
+    }
+    for _ in 0..3 {
+        ready.record(false).unwrap();
+        assert!(check_scheduler(dir.path()).is_err());
+    }
+    ready.record(true).unwrap();
+    check_scheduler(dir.path()).unwrap();
+    drop(ready);
+    assert!(check_scheduler(dir.path()).is_err());
+}
+
+#[test]
+fn a_panicked_scheduler_is_reaped_without_stopping_the_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.toml");
+    fs::write(&path, "[orchestrator]\ncontroller_id='test'\nenabled=true").unwrap();
+    let local = LocalJobs::load(dir.path().join("state"), &path).unwrap();
+    let directory = local.private_directory().unwrap();
+    let queue = Orchestrator::open(
+        &directory,
+        OrchestratorSettings {
+            controller_id: "test".into(),
+            max_queued_per_submitter: 1,
+            max_running_per_submitter: 1,
+            bypass_limit: 1,
+            max_launch_refusals: 1,
+        },
+        Default::default(),
+        Arc::new(|| panic!("interrupted tick")),
+    )
+    .unwrap();
+    let shutdown = queue.shutdown.clone();
+    let mut host = ForegroundHost {
+        local,
+        shutdown: shutdown.clone(),
+        standby: Some(queue),
+        running: None,
+    };
+    host.poll().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while host.owns_queue() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(check_scheduler(&directory).is_err());
+    host.poll().unwrap();
+    assert!(host.owns_queue());
+    assert!(!shutdown.is_stopped());
+    check_scheduler(&directory).unwrap();
 }

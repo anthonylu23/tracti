@@ -36,7 +36,7 @@ pub struct Cli {
     /// Machine name to record usage under (default: config, else the Tailscale name, else hostname).
     #[arg(long, global = true)]
     pub machine: Option<String>,
-    /// Read from another machine's `tracti serve`, e.g. http://box2:7878.
+    /// Use a remote server for usage (http://box2:7878) or a registered HTTPS endpoint for jobs (https://box2:7879).
     #[arg(long, global = true, value_name = "URL")]
     pub remote: Option<String>,
     #[command(subcommand)]
@@ -1140,4 +1140,14 @@ fn run_tui(cli: &Cli) -> Result<()> {
             ..Default::default()
         },
     )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jobs_help_distinguishes_the_https_listener_from_usage() {
+    let help = Cli::try_parse_from(["tracti", "jobs", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(help.contains("http://box2:7878"));
+    assert!(help.contains("https://box2:7879"), "{help}");
 }

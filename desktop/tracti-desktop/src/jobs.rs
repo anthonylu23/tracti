@@ -106,7 +106,7 @@ pub struct Jobs {
     pub detail: Option<JobDetail>,
     pub detail_problem: Option<String>,
     pub log: Option<LogTail>,
-    pub log_problem: Option<String>,
+    pub log_problem: Option<Problem>,
     /// The job a Cancel waits to be confirmed for.
     pub confirm: Option<JobId>,
     /// A cancellation in flight.
@@ -114,6 +114,7 @@ pub struct Jobs {
     /// Frame time now, and of the last board and log requests.
     now: f64,
     board_at: Option<f64>,
+    detail_at: f64,
     log_at: f64,
     /// For the message line: text, and whether it is an error.
     pub messages: Vec<(String, bool)>,
@@ -181,7 +182,9 @@ impl Jobs {
     pub fn start(&mut self, wake: Waker) {
         match crate::backend::default_jobs_url() {
             Ok(url) => self.set_shared(url),
-            Err(jv::Problem::Failed(message)) => self.messages.push((message, true)),
+            Err(Problem::Failed(message) | Problem::Unavailable(message)) => {
+                self.messages.push((message, true))
+            }
             Err(_) => {}
         }
         let access = crate::backend::jobs_access(self.url.clone());
@@ -290,6 +293,9 @@ impl Jobs {
     }
 
     fn request(&mut self, req: Request) {
+        if req.slot() == Slot::Detail {
+            self.detail_at = self.now;
+        }
         self.generation += 1;
         let g = self.generation;
         self.pending.insert(req.slot(), g);
@@ -319,6 +325,9 @@ impl Jobs {
     /// its timer, on Refresh).
     pub fn refresh(&mut self) {
         self.board_at = Some(self.now);
+        if matches!(self.log_problem, Some(Problem::Unavailable(_))) {
+            self.log_at = self.now - jv::LOG_EVERY.as_secs_f64();
+        }
         if !self.is_pending(Slot::Board) {
             self.request(Request::Board);
         }
@@ -415,8 +424,14 @@ impl Jobs {
     /// Whether the open job's log should be read again now.
     fn log_due(&self) -> bool {
         let Some(log) = &self.log else { return false };
-        if self.is_pending(Slot::Log) || self.log_problem.is_some() {
+        if self.is_pending(Slot::Log) {
             return false;
+        }
+        let elapsed = self.now - self.log_at >= jv::LOG_EVERY.as_secs_f64();
+        if let Some(problem) = &self.log_problem {
+            // Retry from the saved offset, even after a live EOF and
+            // completion. A refusal or malformed reply stops the tail.
+            return matches!(problem, Problem::Unavailable(_)) && elapsed;
         }
         if !log.read || !log.eof {
             return true;
@@ -424,7 +439,7 @@ impl Jobs {
         let active = self
             .selected_job()
             .is_some_and(|j| !jv::is_terminal(j.state));
-        active && self.now - self.log_at >= jv::LOG_EVERY.as_secs_f64()
+        active && elapsed
     }
 
     fn read_log(&mut self) {
@@ -462,6 +477,17 @@ impl Jobs {
         {
             self.refresh();
             changed = true;
+        } else if !visible
+            && self.log.is_some()
+            && matches!(self.log_problem, None | Some(Problem::Unavailable(_)))
+            && !self.is_pending(Slot::Detail)
+            && t - self.detail_at >= jv::BOARD_EVERY.as_secs_f64()
+            && let Some(job) = self.selected_job()
+            && !jv::is_terminal(job.state)
+        {
+            // Without a fresh detail a live EOF would be polled forever.
+            self.request(Request::Detail(job.id));
+            changed = true;
         }
         if self.log_due() {
             self.read_log();
@@ -492,7 +518,7 @@ impl Jobs {
                     Ok(_) => Credential::Saved,
                     Err(Problem::NoCredential { .. }) => Credential::Missing,
                     Err(Problem::NotConfigured) => Credential::Unknown,
-                    Err(Problem::Failed(m)) => Credential::Problem(m),
+                    Err(Problem::Failed(m) | Problem::Unavailable(m)) => Credential::Problem(m),
                 };
                 // A board that failed for want of a credential may work now.
                 if self.credential_state == Credential::Saved
@@ -529,7 +555,10 @@ impl Jobs {
                     }
                 }
             }
-            (Slot::Log, Err(p)) => self.log_problem = Some(problem_text(&p)),
+            (Slot::Log, Err(p)) => {
+                self.log_at = self.now;
+                self.log_problem = Some(p);
+            }
             (Slot::Cancel, Ok(Payload::Cancelled(j))) => {
                 self.cancelling = None;
                 let text = match j.state {
@@ -576,7 +605,14 @@ impl Jobs {
         self.detail = Some(d);
         // A live EOF can predate the last lines. Supersede even an
         // in-flight poll so only a post-completion read can finish the tail.
-        if (finishing && self.log_problem.is_none()) || self.log_due() {
+        if finishing && matches!(self.log_problem, None | Some(Problem::Unavailable(_))) {
+            self.pending.remove(&Slot::Log);
+            if let Some(log) = &mut self.log {
+                log.eof = false;
+            }
+            self.log_problem = None;
+        }
+        if self.log_due() {
             self.read_log();
         }
     }
@@ -587,7 +623,7 @@ pub fn problem_text(p: &Problem) -> String {
     match p {
         Problem::NotConfigured => "no orchestrator chosen".into(),
         Problem::NoCredential { url } => format!("no credential saved for {url}"),
-        Problem::Failed(m) => m.clone(),
+        Problem::Failed(m) | Problem::Unavailable(m) => m.clone(),
     }
 }
 
@@ -617,4 +653,103 @@ fn finishing_a_job_reads_past_live_eof_once_even_with_a_poll_pending() {
         jobs.poll(20.0, false);
         assert_eq!(jobs.generation, requests, "stopped at final EOF");
     }
+}
+
+#[cfg(test)]
+fn running_tail() -> (Jobs, jv::sample::SampleJobs, JobId) {
+    let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+    let id = sample.running_job();
+    sample.set_log(id, b"running\n".to_vec());
+    let mut jobs = Jobs::default();
+    jobs.use_link(Link::new(sample.access()));
+    jobs.select(id);
+    (jobs, sample, id)
+}
+
+#[test]
+fn unavailable_logs_retry_on_refresh_and_after_completion_until_final_eof() {
+    for manual in [false, true] {
+        let (mut jobs, sample, id) = running_tail();
+        sample.fail_logs(Some(tracti_model::ApiError::unavailable("restarting")));
+        jobs.poll(3.0, false);
+        assert_eq!(
+            jobs.log_problem.as_ref().map(problem_text).as_deref(),
+            Some("restarting")
+        );
+        if !manual {
+            let mut done = jobs.detail.clone().unwrap();
+            done.job.state = JobState::Succeeded;
+            jobs.set_detail(done);
+        }
+        let requests = jobs.generation;
+        jobs.poll(3.1, false);
+        assert_eq!(jobs.generation, requests, "no retries on every frame");
+        sample.fail_logs(None);
+        sample.append_log(id, b"last line\n");
+        if manual {
+            jobs.refresh();
+        } else {
+            jobs.poll(6.0, false);
+        }
+        assert_eq!(jobs.log.as_ref().unwrap().text, "running\nlast line\n");
+        assert!(jobs.log_problem.is_none());
+    }
+}
+
+#[test]
+fn withheld_logs_stay_stopped_through_refresh_and_completion() {
+    let (mut jobs, sample, id) = running_tail();
+    sample.fail_logs(Some(tracti_model::ApiError::forbidden("withheld")));
+    jobs.poll(3.0, false);
+    sample.fail_logs(None);
+    sample.append_log(id, b"later");
+    jobs.refresh();
+    let mut done = jobs.detail.clone().unwrap();
+    done.job.state = JobState::Succeeded;
+    jobs.set_detail(done);
+    jobs.poll(9.0, false);
+    assert_eq!(jobs.log.as_ref().unwrap().text, "running\n");
+    assert!(matches!(jobs.log_problem, Some(Problem::Failed(_))));
+}
+
+#[test]
+fn completion_after_rotation_discards_the_previous_utf8_carry() {
+    let (mut jobs, sample, id) = running_tail();
+    sample.append_log(id, b"\xe2");
+    jobs.poll(2.0, false);
+    sample.set_log(id, b"new\n".to_vec());
+    let mut done = jobs.detail.clone().unwrap();
+    done.job.state = JobState::Succeeded;
+    jobs.set_detail(done);
+    let tail = jobs.log.as_ref().unwrap();
+    assert!(tail.eof);
+    assert_eq!(tail.text, "new\n");
+    assert_eq!(tail.offset, 4);
+}
+
+#[test]
+fn hidden_job_rechecks_detail_and_stops_after_final_eof() {
+    let (mut jobs, sample, id) = running_tail();
+    let (tx, requests) = mpsc::channel();
+    jobs.tx = Some(tx);
+    jobs.poll(6.0, false);
+    let queued = requests.try_iter().collect::<Vec<_>>();
+    let (generation, _) = queued
+        .iter()
+        .find(|(_, r)| *r == Request::Detail(id))
+        .expect("refresh the open job even while hidden");
+    assert!(queued.iter().all(|(_, r)| *r != Request::Board));
+    jobs.tx = None;
+    sample.append_log(id, b"finished\n");
+    let mut done = jobs.detail.clone().unwrap();
+    done.job.state = JobState::Succeeded;
+    jobs.apply(Reply {
+        generation: *generation,
+        slot: Slot::Detail,
+        result: Ok(Payload::Detail(Box::new(done))),
+    });
+    assert_eq!(jobs.log.as_ref().unwrap().text, "running\nfinished\n");
+    let count = jobs.generation;
+    jobs.poll(20.0, false);
+    assert_eq!(jobs.generation, count);
 }

@@ -341,6 +341,14 @@ fn scene_jobs_detail(s: &mut State) {
     scene_jobs_with(s, sample);
     s.select_job(running);
 }
+fn scene_jobs_rotated(s: &mut State) {
+    let sample = tracti_view::jobs::sample::SampleJobs::new(chrono::Utc::now());
+    let running = sample.running_job();
+    scene_jobs_with(s, sample.clone());
+    s.select_job(running);
+    sample.set_log(running, b"epoch 25/60\n".to_vec());
+    s.jobs.poll(3.0, true);
+}
 fn scene_jobs_cancel(s: &mut State) {
     scene_jobs_detail(s);
     s.jobs.ask_cancel();
@@ -505,6 +513,7 @@ const SCENES: &[Scene] = &[
     ("compute", scene_compute),
     ("jobs", scene_jobs),
     ("jobs-detail", scene_jobs_detail),
+    ("jobs-rotated", scene_jobs_rotated),
     ("jobs-cancel", scene_jobs_cancel),
     ("jobs-withheld", scene_jobs_withheld),
     ("jobs-empty", scene_jobs_empty),
