@@ -253,6 +253,37 @@ pub struct Attempt {
     pub exit: Option<ExitStatus>,
 }
 
+impl Attempt {
+    /// The queue can prove non-execution on a refusal or non-delivery.
+    /// A cancellation or loss on its own says nothing about execution.
+    pub fn execution(&self) -> Execution {
+        if self.started_at.is_some() || self.exit.is_some() {
+            Execution::Started
+        } else if self.state == AttemptState::NotSent || self.refusal.is_some() {
+            Execution::NeverStarted
+        } else {
+            Execution::Unknown
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AttemptDetail<'a> {
+    #[serde(flatten)]
+    attempt: &'a Attempt,
+    execution: Execution,
+}
+
+fn attempt_details<S: serde::Serializer>(
+    attempts: &[Attempt],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(attempts.iter().map(|attempt| AttemptDetail {
+        attempt,
+        execution: attempt.execution(),
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LossEvidence {
@@ -278,6 +309,8 @@ pub struct JobEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobDetail {
     pub job: Job,
+    #[serde(serialize_with = "attempt_details")]
+    #[schemars(with = "Vec<AttemptDetail>")]
     pub attempts: Vec<Attempt>,
     pub events: Vec<JobEvent>,
     #[serde(default)]

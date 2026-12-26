@@ -26,6 +26,8 @@ pub(super) struct Journal {
     pub container_ids: BTreeMap<String, String>,
     // Accepted create with no known ID when fenced. Keep through collection.
     pub late_creates: BTreeSet<String>,
+    // Independent of removal and collection. Insert Unknown with start intent.
+    pub runs: BTreeMap<String, Run>,
     // Retire the container without erasing the protection of files it left behind.
     retired: BTreeMap<String, Protection>,
 }
@@ -38,12 +40,9 @@ pub(super) struct Protection {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Record {
-    Fenced {
-        accepted: Option<String>,
-    },
+    Fenced,
     Removed {
         digest: String,
-        run: Option<(chrono::DateTime<chrono::Utc>, ExitStatus)>,
     },
     Accepted {
         digest: String,
@@ -53,10 +52,7 @@ pub(super) enum Record {
         // None is a legacy record with unknown mounts. Empty means image only.
         #[serde(default)]
         snapshot: Option<String>,
-        stopped: bool,
         stopping: bool,
-        removing_created: bool,
-        start_requested: bool,
     },
     Collecting {
         digest: String,
@@ -71,10 +67,45 @@ pub(super) enum Record {
     },
 }
 
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Run {
+    pub execution: Execution,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub exit: Option<ExitStatus>,
+    pub oom_evidence: OomEvidence,
+}
+
+impl Run {
+    // Never replace first endpoints with approximate event times. Positive
+    // evidence always wins over a missing or expired event stream.
+    pub fn merge(&mut self, other: Self) {
+        self.started_at = self.started_at.or(other.started_at);
+        self.exit = self.exit.take().or(other.exit);
+        if self.oom_evidence == OomEvidence::Unknown {
+            self.oom_evidence = other.oom_evidence;
+        }
+        if let Some(exit) = &mut self.exit
+            && self.oom_evidence != OomEvidence::Unknown
+        {
+            exit.oom_evidence = self.oom_evidence;
+            exit.oom = true;
+        }
+        if self.started_at.is_some()
+            || self.exit.is_some()
+            || self.oom_evidence != OomEvidence::Unknown
+            || other.execution == Execution::Started
+        {
+            self.execution = Execution::Started;
+        } else if self.execution == Execution::Unknown {
+            self.execution = other.execution;
+        }
+    }
+}
+
 impl Record {
     pub fn digest(&self) -> Option<&str> {
         match self {
-            Self::Fenced { accepted } => accepted.as_deref(),
+            Self::Fenced => None,
             Self::Removed { digest, .. }
             | Self::Accepted { digest, .. }
             | Self::Collecting { digest, .. }
@@ -154,6 +185,7 @@ impl Journal {
                     attempts: BTreeMap::new(),
                     container_ids: BTreeMap::new(),
                     late_creates: BTreeSet::new(),
+                    runs: BTreeMap::new(),
                     retired: BTreeMap::new(),
                 };
                 state.save(root)?;
@@ -161,6 +193,31 @@ impl Journal {
             }
         };
         Ok((lock, state))
+    }
+
+    pub fn exited(&self, name: &str) -> bool {
+        self.runs.get(name).is_some_and(|r| r.exit.is_some())
+    }
+
+    pub fn observe(&mut self, c: &mut Container) -> bool {
+        if c.started_at.is_none() && c.exit.is_none() {
+            return false;
+        }
+        let run = self.runs.entry(c.name.clone()).or_default();
+        let before = run.clone();
+        run.merge(Run {
+            started_at: c.started_at,
+            exit: c.exit.clone(),
+            oom_evidence: c.exit.as_ref().map(|e| e.oom_evidence).unwrap_or_default(),
+            execution: Execution::Started,
+        });
+        if let Some(exit) = &mut c.exit
+            && run.oom_evidence != OomEvidence::Unknown
+        {
+            exit.oom = true;
+            exit.oom_evidence = run.oom_evidence;
+        }
+        before != *run
     }
 
     pub fn replace(&mut self, attempt: AttemptId, record: Record) {

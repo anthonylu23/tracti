@@ -293,6 +293,16 @@ pub struct AgentResponse {
     pub reply: AgentReply,
 }
 
+/// Evidence of execution is independent of a confirmed stop or fence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Execution {
+    NeverStarted,
+    #[default]
+    Unknown,
+    Started,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentReply {
@@ -318,12 +328,16 @@ pub enum AgentReply {
     Observed(Container),
     Stopped {
         attempt: AttemptId,
+        execution: Execution,
+        oom_evidence: OomEvidence,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
         exit: Option<ExitStatus>,
     },
     Fenced {
         attempt: AttemptId,
+        execution: Execution,
+        oom_evidence: OomEvidence,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
         digest: String,

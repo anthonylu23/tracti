@@ -78,6 +78,7 @@ struct Local {
     // Survives disappearance/collection of a container. Never recreate an
     // accepted attempt. Stop also fences launches that have not arrived yet.
     accepted: BTreeMap<AttemptId, String>,
+    retired: BTreeMap<AttemptId, Container>,
     starts: usize,
     unresolved: BTreeMap<AttemptId, Reservation>,
     fenced: BTreeSet<AttemptId>,
@@ -122,6 +123,7 @@ impl FakeWorker {
                 delayed: VecDeque::new(),
                 containers: BTreeMap::new(),
                 accepted: BTreeMap::new(),
+                retired: BTreeMap::new(),
                 starts: 0,
                 unresolved: BTreeMap::new(),
                 fenced: BTreeSet::new(),
@@ -192,7 +194,10 @@ impl FakeWorker {
     }
 
     pub fn vanish(&self, id: AttemptId) {
-        self.state.lock().unwrap().containers.remove(&id);
+        let mut state = self.state.lock().unwrap();
+        if let Some(c) = state.containers.remove(&id) {
+            state.retired.insert(id, c);
+        }
     }
 
     pub fn set_logs(&self, id: AttemptId, data: Vec<u8>) {
@@ -467,7 +472,9 @@ impl Local {
                 {
                     return Ok(AgentReply::Invalid);
                 }
-                self.containers.remove(&attempt);
+                if let Some(c) = self.containers.remove(&attempt) {
+                    self.retired.insert(attempt, c);
+                }
                 self.logs.remove(&attempt);
                 self.unresolved.remove(&attempt);
                 if !self
@@ -491,11 +498,9 @@ impl Local {
         now: DateTime<Utc>,
         resolve: bool,
     ) -> Result<AgentReply, TransportError> {
-        let exit = match self.containers.get_mut(&attempt) {
+        match self.containers.get_mut(&attempt) {
             Some(c) if c.digest == digest && c.started_at.is_none() => {
                 self.containers.remove(&attempt);
-                self.accepted.remove(&attempt);
-                None
             }
             Some(c) if c.digest == digest => {
                 c.exit.get_or_insert(ExitStatus {
@@ -504,16 +509,12 @@ impl Local {
                     oom_evidence: OomEvidence::Unknown,
                     finished_at: now,
                 });
-                c.exit.clone()
             }
             None if valid_digest(&digest)
                 && self
                     .accepted
                     .get(&attempt)
-                    .is_none_or(|known| resolve && known == &digest) =>
-            {
-                None
-            }
+                    .is_none_or(|known| known == &digest) => {}
             _ => return Ok(AgentReply::Refused(PendingReason::InventoryConflict)),
         };
         self.unresolved.remove(&attempt);
@@ -521,9 +522,22 @@ impl Local {
         if std::mem::take(&mut self.lose_stop) {
             return Err(TransportError::Lost);
         }
-        let started_at = self.containers.get(&attempt).and_then(|c| c.started_at);
+        let c = self
+            .containers
+            .get(&attempt)
+            .or_else(|| self.retired.get(&attempt));
+        let started_at = c.and_then(|c| c.started_at);
+        let exit = c.and_then(|c| c.exit.clone());
+        let execution = if started_at.is_some() || exit.is_some() {
+            Execution::Started
+        } else {
+            Execution::NeverStarted
+        };
+        let oom_evidence = exit.as_ref().map(|e| e.oom_evidence).unwrap_or_default();
         if resolve {
             Ok(AgentReply::Fenced {
+                execution,
+                oom_evidence,
                 started_at,
                 attempt,
                 digest,
@@ -531,6 +545,8 @@ impl Local {
             })
         } else {
             Ok(AgentReply::Stopped {
+                execution,
+                oom_evidence,
                 attempt,
                 started_at,
                 exit,

@@ -869,8 +869,7 @@ while its dispatch is current.
   if still missing, completes cancellation and releases capacity.
   Launch and Inspect can supply either time during cancellation. A delayed launch cannot undo the worker's stop fence.
   An unconfirmed stop leaves the job cancel requested
-  and its attempt uncertain. An accepted container that vanished without
-  exit evidence remains unresolved. Active reservations prevent removal.
+  and its attempt uncertain. A missing container stays unresolved until the worker confirms absence and fences it. Active reservations prevent removal.
   After forced loss, an SSH route can be retired with its fence pending.
   Local and injected routes require the fence acknowledgement first.
 - Planning and scheduling read the latest event sequence immediately
@@ -1202,11 +1201,14 @@ also refer to the original bytes.
   Check identities and missing containers as for a single frame.
 - Wait accepts at most 5 seconds.
   Stop and Fence accept at most 300 seconds of grace. Both serialize with
-  launch and prevent late starts. Stop refuses to infer an outcome for a
-  vanished, previously started container. Fence can confirm its absence
-  for explicit loss resolution. `Fenced` echoes attempt id and digest, with
+  launch and prevent late starts. Both can confirm absence without inferring an exit or a runtime. `Fenced` echoes attempt id and digest, with
   an exit status for a stopped container. Both `Stopped` and `Fenced`
-  include an optional confirmed `started_at`. Old v1 agents omit it.
+  include a confirmed `started_at` when available, `execution` (never_started,
+  started or unknown) and independent `oom_evidence` for partial history.
+  In the owner's `show --json` attempt list, either endpoint proves execution.
+  A refusal or proven non-delivery establishes non-execution. The queue
+  labels other attempts without endpoints `unknown` even when the worker
+  could rule out a start locally.
   Keep a previously confirmed start if the reply lacks one. The fake
   keeps fence records in memory across orchestrator reopens. The Linux
   worker journals them across processes.
@@ -1358,24 +1360,43 @@ pre-integration test journals. Use matching builds for protocol 1.
   remember that a create can still arrive. Keep that fact through collection.
   On discovery, verify the name, labels and never-started state, then
   remove that container by full ID and leave the fence in place.
-- Stop and Fence persist `stopping` before releasing the launch lock for
-  Docker removal or the grace wait. Replays are refused during this interval.
-  The worker reacquires the lock to confirm the result. Retry after an
-  interruption. Stop removes a created container or stops a live one and
-  confirms exit. Persist the intent to remove a verified created container
-  separately from a live stop. If removal loses its reply, Stop can finish
-  on replay after independent confirmation of absence. Otherwise a missing
-  accepted attempt needs Fence for loss resolution.
-  Record start intent before invoking Docker. If the container still looks
-  created after an ambiguous start, it can run and exit between inspection
-  and removal. After removal, require event history from create through
-  destroy for that full ID. Use the start and die event times and exit
-  code if it ran. Journal this result before replying, including when a
-  retry confirms removal. Incomplete history leaves the stop or fence
-  unresolved. Event times can differ from container state timestamps.
-  This recovery path has only been tested with the Docker stand-in.
-  Ambiguous CLI failures return no positive acknowledgement. Reconcile
-  with Inspect before making any terminal decision.
+- Stop and Fence use the same decision under the job lock. A confirmed
+  stop or removal permanently excludes another start. Execution evidence
+  is independent of this decision and survives every transition, including
+  collection. The table applies on first contact and on every replay.
+  S and F mean Stopped and Fenced with the best recorded evidence.
+  A missing reply means retry from the durable row. A missing listing
+  alone never proves absence for an accepted attempt.
+
+| Journal and observation | Execution | Stop | Fence | Collect | Launch | Inspect |
+| --- | --- | --- | --- | --- | --- | --- |
+| No entry, no owned container | Never started | Seal, S | Seal, F | Not found | Admit once or refuse and seal | Absent |
+| Fenced before acceptance | Never started | S | F | Clean outputs | Refuse | Absent |
+| Accepted before start intent | Never started | Remove or prove absence, S | Same, F | Refuse a created container, not found if missing | Observe only | Created or absent |
+| Accepted with start intent, including interrupted stopping | Unknown until evidence arrives | Stop live, remove created or indeterminate, or prove absence, S | Same, F | Only an exit or a collectible state permits removal | Observe only, refuse while stopping | Current state or absent |
+| Accepted with confirmed start or exit, including interrupted stopping | Started | Confirm exit, remove indeterminate or prove absence, S | Same, F | Collect an exit or collectible state | Observe only, refuse while stopping | Current state or absent |
+| Removed | Recorded result | S | F | Clean outputs | Refuse | Absent |
+| Collecting | Recorded result | Confirm exit or finish removal, S | Same, F | Resume removal and cleanup | Refuse | Retained state or absent |
+| Cleanup failed | Recorded result | S | F | Retry cleanup | Refuse | Absent |
+| Collected | Recorded result | S | F | Collected | Refuse | Absent |
+
+  Record start intent and the full ID before handing start to Docker.
+  Persist stopping before releasing the launch lock for a mutation.
+  Only a verified exit, successful non-forced removal by full ID or
+  independent confirmation of absence permits acknowledgement. Preserve
+  the late-create check through collection. An inconclusive probe or
+  identity conflict still prevents acknowledgement.
+
+  Keep each confirmed endpoint and positive OOM evidence, even when the
+  observer loses its reply. A delayed start can run and exit between
+  inspection and removal. Look for events for that full ID after removal.
+  Matching start and die events can supply missing times independently.
+  Only a complete create through destroy history without execution evidence
+  can rule out a requested start. If history expired or the lookup failed,
+  report unknown execution unless a run is already known. Never hold
+  capacity for missing history after a confirmed removal. Event timestamps
+  can differ from Inspect times.
+
 - Collect accepts a matching exited, dead or removing container. It records
   `Collecting` before `docker rm --volumes` and completion after output
   cleanup. A retry can finish cleanup even after the container vanished.
@@ -1425,8 +1446,9 @@ entry. A single-attempt lookup also filters by job and attempt. If
 inspection exits unsuccessfully, a fresh owner-filtered listing must
 confirm the id disappeared before the worker skips it. Unknown ownership,
 malformed replies and conflicting labels fail the exchange.
-Unrecognized Docker states appear in `unconfirmed_status` with no inferred
-start or exit and still count against capacity. Fence and Collect can
+Unrecognized Docker states appear in `unconfirmed_status` and still count
+against capacity. Keep explicit times on dead or removing containers for
+recovery. Their status alone establishes neither endpoint. Fence and Collect can
 target dead or removing containers by verified id for non-forced removal.
 The worker can still service other jobs. The scheduler treats an
 unconfirmed observation as uncertain even if it also contains timestamps.

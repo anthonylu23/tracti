@@ -940,6 +940,7 @@ impl Orchestrator {
                     attempt: stopped,
                     started_at,
                     exit,
+                    ..
                 },
                 receipt,
                 _order,
@@ -986,6 +987,7 @@ impl Orchestrator {
                     digest,
                     started_at,
                     exit,
+                    ..
                 },
                 receipt,
                 order,

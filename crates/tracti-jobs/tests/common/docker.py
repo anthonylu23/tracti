@@ -43,7 +43,7 @@ if (root / 'observe-lock').exists():
             held = True
         with (root / 'locks').open('a') as f:
             print(op, held, os.readlink('/proc/self/fd/0'), file=f)
-if mode == 'pause-' + op:
+if mode == 'pause-' + op or (op == 'rm' and mode == 'pause-lost-remove'):
     (root / 'waiting').touch()
     for _ in range(2400 if op == 'create' else 300):
         if (root / 'resume').exists():
@@ -92,7 +92,13 @@ elif op == 'events':
     if 'event=oom' not in options('filter'):
         assert '.TimeNano' in args[-1] and 'exitCode' in args[-1]
         assert not (root / (cid + '.container')).exists()
+        if mode == 'no-events':
+            sys.exit(1)
         end = time.time_ns() // 1000000 * 1000000
+        if mode == 'die-only':
+            print('oom', cid, end - 2000000000)
+            print('die', cid, end - 1000000000, 137)
+            sys.exit(0)
         if mode != 'expired-events':
             print('create', cid, end - 3000000000)
         if (root / 'pending-start').exists():
@@ -194,7 +200,7 @@ else:
             path.write_text(json.dumps(data))
         assert state['Status'] != 'running'
         path.unlink()
-        if mode != 'lost-remove':
+        if mode not in ('lost-remove', 'pause-lost-remove'):
             print(cid)
     else:
         assert op in ('start', 'stop')

@@ -526,7 +526,9 @@ fn stop_replays_after_losing_the_reply_to_created_container_removal() {
             AgentReply::Stopped {
                 attempt,
                 started_at: None,
-                exit: None
+                exit: None,
+                execution: Execution::NeverStarted,
+                oom_evidence: OomEvidence::Unknown,
             }
         );
     }
@@ -539,7 +541,7 @@ fn stop_replays_after_losing_the_reply_to_created_container_removal() {
 }
 
 #[test]
-fn stop_intent_for_a_live_container_is_not_proof_of_removal() {
+fn lost_live_stop_requires_independent_absence_and_preserves_start() {
     let w = common::worker();
     dispatch(&w, AgentCommand::Enroll).unwrap();
     let AgentReply::Launched { container, .. } =
@@ -555,9 +557,21 @@ fn stop_intent_for_a_live_container_is_not_proof_of_removal() {
     let fault = w.dir.path().join("fault");
     fs::write(&fault, "stop-error").unwrap();
     assert_eq!(dispatch(&w, stop.clone()), Err(TransportError::Lost));
-    fs::remove_file(fault).unwrap();
+    fs::remove_file(&fault).unwrap();
     w.vanish(container.attempt);
-    assert_eq!(dispatch(&w, stop).unwrap(), super::CONFLICT);
+    fs::write(&fault, "omit-error").unwrap();
+    assert_eq!(dispatch(&w, stop.clone()), Err(TransportError::Lost));
+    fs::write(&fault, "no-events").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            dispatch(&w, stop.clone()),
+            Ok(AgentReply::Stopped {
+                started_at: Some(_),
+                exit: None,
+                ..
+            })
+        ));
+    }
 }
 
 #[test]
@@ -603,7 +617,7 @@ fn a_start_and_fast_exit_during_removal_survive_fence_replay() {
 }
 
 #[test]
-fn ambiguous_start_needs_complete_history_and_charges_the_confirmed_run_once() {
+fn matching_start_and_die_without_create_charge_the_confirmed_run_once() {
     let dir = tempfile::tempdir().unwrap();
     let w = common::worker();
     let now = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -635,9 +649,7 @@ fn ambiguous_start_needs_complete_history_and_charges_the_confirmed_run_once() {
     // Include the synthetic Docker event times in the dispatch/receipt window.
     now.store(60_000, SeqCst);
     fs::write(&fault, "expired-events").unwrap();
-    assert!(q.resolve_lost(attempt).is_err());
-    assert_eq!(q.get(job).unwrap().job.state, JobState::Uncertain);
-    fs::remove_file(fault).unwrap();
+
     q.resolve_lost(attempt).unwrap();
     q.tick().unwrap();
     let d = q.get(job).unwrap();
@@ -737,4 +749,334 @@ fn large_owner_listing_pages_one_complete_snapshot_across_agent_calls() {
     let inv: Inventory = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(inv.containers.len() as u64, COUNT);
     assert_eq!(inv.containers.last().unwrap().attempt.job, JobId(COUNT));
+}
+
+fn edit_state(w: &TestWorker, attempt: AttemptId, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = w.container(attempt);
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut data[3]);
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+}
+
+#[test]
+fn removal_replays_every_journal_state_through_collection() {
+    // Every dispatch reopens the journal. Drop the first Stop or Fence
+    // reply, then repeat both commands before and after losing Collect.
+    for (state, expected, code) in [
+        ("absent", "never_started", None),
+        ("refused", "never_started", None),
+        ("lost-create", "never_started", None),
+        ("defer-create", "never_started", None),
+        ("start-error", "unknown", None),
+        ("no-run", "never_started", None),
+        ("die-only", "started", Some(137)),
+        ("running", "started", Some(143)),
+        ("exited", "started", Some(12)),
+        ("dead", "started", None),
+        ("removed-exit", "started", Some(12)),
+    ] {
+        for fence_first in [false, true] {
+            let w = common::worker();
+            dispatch(&w, AgentCommand::Enroll).unwrap();
+            let launch = launch(1, common::request(state));
+            let AgentCommand::Launch(l) = &launch else {
+                unreachable!()
+            };
+            let attempt = l.attempt;
+            let digest = l.resolved.digest.clone();
+            let fault = w.dir.path().join("fault");
+            let call = |cmd| dispatch(&w, cmd);
+            let stop = AgentCommand::Stop {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            };
+            let fence = AgentCommand::Fence {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            };
+            let collect = AgentCommand::Collect { attempt, digest };
+            match state {
+                "absent" => assert_eq!(call(collect.clone()).unwrap(), AgentReply::NotFound),
+                "refused" => {
+                    w.set_enabled(false);
+                    assert_eq!(
+                        call(launch.clone()).unwrap(),
+                        AgentReply::Refused(PendingReason::Disabled)
+                    );
+                    w.set_enabled(true);
+                }
+                "lost-create" | "defer-create" | "start-error" | "no-run" | "die-only" => {
+                    let mode = match state {
+                        "no-run" => "start-error",
+                        "die-only" => "defer-start",
+                        _ => state,
+                    };
+                    fs::write(&fault, mode).unwrap();
+                    assert_eq!(call(launch.clone()), Err(TransportError::Lost));
+                }
+                _ => {
+                    assert!(matches!(
+                        call(launch.clone()),
+                        Ok(AgentReply::Launched { .. })
+                    ));
+                    if state == "dead" {
+                        edit_state(&w, attempt, |s| s["Status"] = "dead".into());
+                    } else if state != "running" {
+                        w.finish(attempt, 12);
+                        assert!(matches!(
+                            call(AgentCommand::Inspect),
+                            Ok(AgentReply::Inventory(_))
+                        ));
+                        if state == "removed-exit" {
+                            w.vanish(attempt);
+                        }
+                    }
+                }
+            }
+            let first = if fence_first { &fence } else { &stop };
+            if matches!(state, "dead" | "start-error" | "lost-create" | "die-only") {
+                fs::write(&fault, "lost-remove").unwrap();
+                assert_eq!(call(first.clone()), Err(TransportError::Lost));
+                assert!(!w.container(attempt).exists());
+            }
+            fs::write(
+                &fault,
+                match state {
+                    "die-only" => "die-only",
+                    "no-run" => "",
+                    _ => "no-events",
+                },
+            )
+            .unwrap();
+            w.lose_next_stop_reply();
+            assert_eq!(call(first.clone()), Err(TransportError::Lost));
+            let mut replies = None;
+            for pass in 0..3 {
+                let s = call(stop.clone()).unwrap();
+                let f = call(fence.clone()).unwrap();
+                let AgentReply::Stopped {
+                    started_at, exit, ..
+                } = &s
+                else {
+                    panic!("{state}: {s:?}")
+                };
+                assert!(
+                    matches!(&f, AgentReply::Fenced {started_at: t, exit: e, ..} if t == started_at && e == exit)
+                );
+                assert_eq!(exit.as_ref().map(|e| e.code), code, "{state}");
+                if state == "die-only" {
+                    assert!(started_at.is_none());
+                    assert!(exit.as_ref().unwrap().oom);
+                }
+                if state == "dead" {
+                    assert!(started_at.is_some());
+                }
+                for (reply, key) in [(&s, "stopped"), (&f, "fenced")] {
+                    assert_eq!(
+                        serde_json::to_value(reply).unwrap()[key]["execution"],
+                        expected,
+                        "{state}"
+                    );
+                }
+                if let Some(pair) = replies.replace((s, f)) {
+                    assert_eq!(Some(pair), replies, "{state}");
+                }
+                if pass == 0 {
+                    fs::write(&fault, "no-events").unwrap();
+                    if w.container(attempt).exists() {
+                        fs::write(&fault, "lost-remove").unwrap();
+                        assert_eq!(call(collect.clone()), Err(TransportError::Lost));
+                        fs::write(&fault, "no-events").unwrap();
+                    }
+                } else {
+                    assert_eq!(call(collect.clone()).unwrap(), AgentReply::Collected);
+                }
+                assert_eq!(call(launch.clone()).unwrap(), super::CONFLICT);
+                assert!(
+                    matches!(call(AgentCommand::Inspect), Ok(AgentReply::Inventory(i)) if i.containers.is_empty())
+                );
+            }
+            assert!(w.starts() <= 1);
+        }
+    }
+}
+
+#[test]
+fn inspect_during_removal_preserves_exit_even_if_both_replies_and_events_are_lost() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let launch = launch(1, common::request("delayed"));
+    let AgentCommand::Launch(l) = &launch else {
+        unreachable!()
+    };
+    let attempt = l.attempt;
+    let fence = AgentCommand::Fence {
+        attempt,
+        digest: l.resolved.digest.clone(),
+        grace_period: 0,
+    };
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "defer-start").unwrap();
+    assert_eq!(dispatch(&w, launch), Err(TransportError::Lost));
+    fs::write(&fault, "pause-lost-remove").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| dispatch(&w, fence.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !w.dir.path().join("waiting").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        w.finish(attempt, 9);
+        edit_state(&w, attempt, |s| {
+            s["StartedAt"] = "2026-12-20T00:00:00Z".into();
+            s["OOMKilled"] = true.into();
+        });
+        let before = dispatch(&w, AgentCommand::Inspect);
+        fs::write(w.dir.path().join("resume"), "").unwrap();
+        assert!(
+            matches!(before, Ok(AgentReply::Inventory(i)) if i.containers[0].exit.as_ref().unwrap().oom)
+        );
+        assert_eq!(first.join().unwrap(), Err(TransportError::Lost));
+    });
+    fs::write(&fault, "no-events").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            dispatch(&w, fence.clone()),
+            Ok(AgentReply::Fenced {
+                started_at: Some(_),
+                exit: Some(ExitStatus {
+                    code: 9,
+                    oom_evidence: OomEvidence::Inspect,
+                    ..
+                }),
+                ..
+            })
+        ));
+    }
+    assert_eq!(w.starts(), 1);
+}
+
+fn queue_at(dir: &TempDir, w: &Arc<TestWorker>) -> crate::Orchestrator {
+    crate::Orchestrator::open(
+        dir.path(),
+        OrchestratorSettings {
+            controller_id: "owner".into(),
+            max_queued_per_submitter: 8,
+            max_running_per_submitter: 4,
+            bypass_limit: 1,
+            max_launch_refusals: 1,
+        },
+        [("node".into(), w.clone() as Arc<dyn Worker>)].into(),
+        common::clock(),
+    )
+    .unwrap()
+}
+
+fn enroll(q: &crate::Orchestrator) {
+    q.add_node(&JobNodeInput {
+        name: "node".into(),
+        ssh: "local".into(),
+        command: None,
+    })
+    .unwrap();
+}
+
+#[test]
+fn cancellation_reopens_after_lost_dead_removal_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = common::worker();
+    let q = queue_at(&dir, &w);
+    enroll(&q);
+    let job = q.submit(&common::request("gone")).unwrap().id;
+    q.tick().unwrap();
+    let attempt = q.get(job).unwrap().attempts[0].clone();
+    edit_state(&w, attempt.id, |s| s["Status"] = "dead".into());
+    w.lose_next_stop_reply();
+    assert_eq!(q.cancel(job).unwrap().state, JobState::CancelRequested);
+    assert!(!w.container(attempt.id).exists());
+    drop(q);
+    let q = queue_at(&dir, &w);
+    q.tick().unwrap();
+    let d = q.get(job).unwrap();
+    assert_eq!(d.job.state, JobState::Cancelled);
+    assert_eq!(d.attempts[0].started_at, attempt.started_at);
+    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
+}
+
+#[test]
+fn permanent_event_loss_releases_capacity_and_reports_unknown_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = common::worker();
+    let q = queue_at(&dir, &w);
+    enroll(&q);
+    let job = q.submit(&common::request("gone")).unwrap().id;
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "start-error").unwrap();
+    q.tick().unwrap();
+    fs::write(&fault, "no-events").unwrap();
+    let attempt = AttemptId { job, number: 1 };
+    w.lose_next_stop_reply();
+    assert!(q.resolve_lost(attempt).is_err());
+    assert!(!w.container(attempt).exists());
+    assert_eq!(
+        q.resolve_lost(attempt).unwrap().state,
+        JobState::ManuallyLost
+    );
+    drop(q);
+    let q = queue_at(&dir, &w);
+    let d = serde_json::to_value(q.get(job).unwrap()).unwrap();
+    assert_eq!(d["attempts"][0]["execution"], "unknown");
+    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
+    assert_eq!(w.starts(), 0);
+}
+
+#[test]
+fn dead_container_retains_positive_evidence_through_output_cleanup_failure() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(1, common::request("cleanup"))).unwrap()
+    else {
+        panic!()
+    };
+    let attempt = container.attempt;
+    w.finish(attempt, 137);
+    edit_state(&w, attempt, |s| {
+        s["Status"] = "dead".into();
+        s["OOMKilled"] = true.into();
+    });
+    let stop = AgentCommand::Stop {
+        attempt,
+        digest: container.digest.clone(),
+        grace_period: 0,
+    };
+    let collect = AgentCommand::Collect {
+        attempt,
+        digest: container.digest,
+    };
+    let reply = dispatch(&w, stop.clone()).unwrap();
+    assert!(matches!(
+        reply,
+        AgentReply::Stopped {
+            exit: Some(ExitStatus {
+                code: 137,
+                oom: true,
+                ..
+            }),
+            ..
+        }
+    ));
+    let output = w.worker.root.join("outputs/1");
+    fs::remove_dir(&output).unwrap();
+    fs::write(&output, []).unwrap();
+    assert!(matches!(
+        dispatch(&w, collect.clone()),
+        Ok(AgentReply::OutputCleanupFailed { .. })
+    ));
+    assert_eq!(dispatch(&w, stop.clone()).unwrap(), reply);
+    fs::remove_file(output).unwrap();
+    assert_eq!(dispatch(&w, collect).unwrap(), AgentReply::Collected);
+    assert_eq!(dispatch(&w, stop).unwrap(), reply);
 }

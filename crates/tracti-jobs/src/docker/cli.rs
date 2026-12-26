@@ -3,7 +3,7 @@
 use super::{
     evidence::Info,
     files::{self, Secrets},
-    journal::{Journal, Record},
+    journal::{Journal, Record, Run},
     process,
 };
 use crate::input::valid_digest;
@@ -332,6 +332,7 @@ impl Cli<'_> {
             owned.container.attempt == attempt
                 && owned.mounts == create.mounts
                 && owned.container.started_at.is_none()
+                && owned.container.exit.is_none()
                 && owned.container.unconfirmed_status.is_none()
         );
         Ok(owned.id)
@@ -570,7 +571,12 @@ impl Cli<'_> {
         let exit = match state.status.as_str() {
             "created" if started_at.is_none() => None,
             "running" | "paused" if started_at.is_some() => None,
-            "exited" if started_at.is_some() && state.finished_at.year() > 1 => {
+            "exited" | "dead" | "removing" if state.finished_at.year() > 1 => {
+                if state.status != "exited" {
+                    // Keep the reported timestamps, but do not establish
+                    // quiescence until the non-forced removal succeeds.
+                    unconfirmed_status = Some(state.status.clone());
+                }
                 let oom_evidence = self.oom_evidence(&id, &state);
                 Some(ExitStatus {
                     code: state.exit_code,
@@ -580,12 +586,18 @@ impl Cli<'_> {
                 })
             }
             _ => {
-                started_at = None;
+                if !matches!(state.status.as_str(), "dead" | "removing") {
+                    started_at = None;
+                }
                 unconfirmed_status = Some(state.status);
                 None
             }
         };
-        let pid = (state.pid != 0 && started_at.is_some() && exit.is_none()).then_some(state.pid);
+        let pid = (state.pid != 0
+            && started_at.is_some()
+            && exit.is_none()
+            && unconfirmed_status.is_none())
+        .then_some(state.pid);
         mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
         Ok(Some(Owned {
             pid,
@@ -645,23 +657,24 @@ impl Cli<'_> {
         Ok(all)
     }
 
-    pub fn stop(&self, owned: &Owned, grace: u32) -> Result<ExitStatus> {
+    pub fn stop(&self, owned: &Owned, grace: u32) -> Result<Container> {
         run(
             self.command("stop")?
                 .arg(format!("--timeout={grace}"))
                 .arg(&owned.id),
             MUTATE + Duration::from_secs(grace.into()),
         )?;
-        self.inspect(&owned.id)?
-            .container
-            .exit
-            .ok_or_else(|| anyhow::anyhow!("stop not confirmed"))
+        let c = self.inspect(&owned.id)?.container;
+        ensure!(
+            c.exit.is_some() && c.unconfirmed_status.is_none(),
+            "stop not confirmed"
+        );
+        Ok(c)
     }
 
-    // Only for a container observed created after an ambiguous start.
-    // Require both ends of its lifetime in the daemon's bounded history.
-    // An empty or expired history cannot establish non-execution.
-    pub fn removed_run(&self, id: &str) -> Result<Option<(DateTime<Utc>, ExitStatus)>> {
+    // Positive evidence from the exact ID remains useful even after
+    // eviction of the create event. Only a complete lifetime proves no run.
+    pub fn removed_run(&self, id: &str) -> Result<Run> {
         ensure!(valid_digest(id));
         let out = run(
             self.command("events")?.args([
@@ -676,9 +689,7 @@ impl Cli<'_> {
         )?;
         let mut created = false;
         let mut destroyed = false;
-        let mut start = None;
-        let mut exit = None;
-        let mut oom = false;
+        let mut run = Run::default();
         for line in std::str::from_utf8(&out)?.lines() {
             let mut fields = line.split_ascii_whitespace();
             let action = fields.next();
@@ -689,28 +700,33 @@ impl Cli<'_> {
                     ensure!(!created);
                     created = true;
                 }
-                _ if !created => anyhow::bail!("missing create event"),
-                Some("start") => ensure!(start.replace(at).is_none()),
-                Some("oom") => oom = true,
+                Some("start") => ensure!(run.started_at.replace(at).is_none()),
+                Some("oom") => run.oom_evidence = OomEvidence::Event,
                 Some("die") => {
-                    ensure!(exit.is_none() && start.is_some_and(|s| s <= at));
-                    exit = Some(ExitStatus {
-                        code: fields.next().unwrap_or_default().parse()?,
-                        oom,
-                        oom_evidence: if oom {
-                            OomEvidence::Event
-                        } else {
-                            OomEvidence::Unknown
-                        },
-                        finished_at: at,
-                    });
+                    ensure!(run.exit.is_none());
+                    run.execution = Execution::Started;
+                    if let Some(code) = fields.next().and_then(|s| s.parse().ok()) {
+                        run.exit = Some(ExitStatus {
+                            code,
+                            oom: false,
+                            oom_evidence: OomEvidence::Unknown,
+                            finished_at: at,
+                        });
+                    }
                 }
                 Some("destroy") => destroyed = true,
                 _ => (),
             }
         }
-        ensure!(destroyed && start.is_some() == exit.is_some());
-        Ok(start.zip(exit))
+        if created
+            && destroyed
+            && run.execution == Execution::Unknown
+            && run.started_at.is_none()
+            && run.oom_evidence == OomEvidence::Unknown
+        {
+            run.execution = Execution::NeverStarted;
+        }
+        Ok(run)
     }
 
     pub fn remove(&self, owned: &Owned) -> Result<()> {

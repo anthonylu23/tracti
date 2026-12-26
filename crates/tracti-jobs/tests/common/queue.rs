@@ -131,7 +131,7 @@ fn lost_after_effect_and_vanished_container_never_dispatch_elsewhere() {
     assert_eq!(w.starts(), 1);
     assert_eq!(other.starts(), 0);
     assert!(q.remove_node("a").is_err());
-    assert_eq!(q.cancel(id).unwrap().state, JobState::CancelRequested);
+    assert_eq!(q.cancel(id).unwrap().state, JobState::Cancelled);
 }
 
 #[test]
@@ -601,10 +601,13 @@ fn failed_cancel_of_vanished_container_blocks_plan_and_tick() {
     q.tick().unwrap();
     w.vanish(attempt(a));
     q.tick().unwrap();
+    w.set_online(false);
     assert_eq!(q.cancel(a).unwrap().state, JobState::CancelRequested);
     let b = q.submit(&request("b")).unwrap().id;
     let blocked = Some(PendingReason::InventoryConflict);
+    w.set_online(true);
     assert_eq!(q.plan(&request("b")).unwrap().pending, blocked);
+    w.lose_next_stop_reply();
     q.tick().unwrap();
     assert_eq!(q.get(b).unwrap().job.pending, blocked);
     assert_eq!(q.nodes().unwrap()[0].blocked, blocked);
@@ -801,6 +804,7 @@ fn only_owner_resolution_of_current_uncertainty_releases_a_missing_attempt() {
         w.vanish(attempt(id));
         q.tick().unwrap();
         if cancel {
+            w.lose_next_stop_reply();
             q.cancel(id).unwrap();
         }
         assert!(q.resolve_lost(AttemptId { job: id, number: 2 }).is_err());

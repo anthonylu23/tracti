@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use cli::Cli;
-use journal::{Journal, Protection, Record};
+use journal::{Journal, Protection, Record, Run};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -289,30 +289,32 @@ impl Session<'_> {
                 let sample = probe(self, &mut all)?;
                 Ok((all, sample))
             });
-            if !self.relock()? {
-                continue;
-            }
-            let (all, sample) = result?;
+            let stable = self.relock()?;
+            let (mut all, sample) = match result {
+                Err(_) if !stable => continue,
+                other => other?,
+            };
             let mut changed = false;
-            for owned in all.values() {
-                let c = &owned.container;
+            for owned in all.values_mut() {
+                let c = &mut owned.container;
+                // Even a superseded sample may have seen the only exit before
+                // removal. Merge only the same attempt and immutable full ID.
+                if !stable && self.journal.container_ids.get(&c.name) != Some(&owned.id) {
+                    continue;
+                }
                 if !self.journal.container_ids.contains_key(&c.name) {
                     self.journal
                         .container_ids
                         .insert(c.name.clone(), owned.id.clone());
                     changed = true;
                 }
-                if c.exit.is_some()
-                    && let Some(Record::Accepted { stopped, .. }) =
-                        self.journal.attempts.get_mut(&c.name)
-                    && !*stopped
-                {
-                    *stopped = true;
-                    changed = true;
-                }
+                changed |= self.journal.observe(c);
             }
             if changed {
                 self.journal.save(&self.root)?;
+            }
+            if !stable {
+                continue;
             }
             return Ok((all, sample));
         }
@@ -618,7 +620,7 @@ impl Session<'_> {
             return Ok(CONFLICT);
         }
         if previous.is_none() && !self.policy.enabled {
-            self.record(attempt, Record::Fenced { accepted: None })?;
+            self.record(attempt, Record::Fenced)?;
             return Ok(AgentReply::Refused(PendingReason::Disabled));
         }
         self.unlock();
@@ -635,7 +637,7 @@ impl Session<'_> {
             if self.journal.attempts.contains_key(&name) {
                 return Ok(CONFLICT);
             }
-            self.record(attempt, Record::Fenced { accepted: None })?;
+            self.record(attempt, Record::Fenced)?;
             return Ok(AgentReply::Invalid);
         }
         let (mut all, (status, prepared)) = self.snapshot(None, |session, all| {
@@ -663,7 +665,7 @@ impl Session<'_> {
             return Ok(CONFLICT);
         }
         // No refusal may escape before the fence has reached disk.
-        self.record(attempt, Record::Fenced { accepted: None })?;
+        self.record(attempt, Record::Fenced)?;
         if !self.policy.enabled {
             return Ok(AgentReply::Refused(PendingReason::Disabled));
         }
@@ -671,17 +673,17 @@ impl Session<'_> {
         if self.journal.attempts.iter().any(|(key, r)| {
             key.starts_with(&prefix)
                 && (r.digest().is_some_and(|d| d != resolved.digest)
+                    || (matches!(r, Record::Accepted { .. }) && !self.journal.exited(key))
                     || matches!(
                         r,
-                        Record::Accepted { stopped: false, .. }
-                            | Record::Accepted { stopping: true, .. }
+                        Record::Accepted { stopping: true, .. }
                             | Record::Collecting { .. }
                             | Record::CleanupFailed { .. }
                     ))
-        }) || all
-            .values()
-            .any(|o| o.container.attempt.job == attempt.job && o.container.exit.is_none())
-        {
+        }) || all.values().any(|o| {
+            o.container.attempt.job == attempt.job
+                && (o.container.exit.is_none() || o.container.unconfirmed_status.is_some())
+        }) {
             return Ok(CONFLICT);
         }
         if let Some(a) = &resolved.artifact {
@@ -727,27 +729,15 @@ impl Session<'_> {
                         .map(|a| a.sha256.clone())
                         .unwrap_or_default(),
                 ),
-                stopped: false,
                 stopping: false,
-                removing_created: false,
-                start_requested: false,
             },
         )?;
         let id = self.cli().create(create, attempt)?;
-        let Some(Record::Accepted {
-            start_requested, ..
-        }) = self.journal.attempts.get_mut(&name)
-        else {
-            anyhow::bail!("missing launch intent")
-        };
-        *start_requested = true;
-        self.journal.container_ids.insert(name.clone(), id.clone());
+        self.journal.runs.insert(name.clone(), Run::default());
+        self.journal.container_ids.insert(name, id.clone());
         self.journal.save(&self.root)?;
-        let container = self.cli().start(&id)?;
-        if container.exit.is_some()
-            && let Some(Record::Accepted { stopped, .. }) = self.journal.attempts.get_mut(&name)
-        {
-            *stopped = true;
+        let mut container = self.cli().start(&id)?;
+        if self.journal.observe(&mut container) {
             self.journal.save(&self.root)?;
         }
         Ok(AgentReply::Launched {
@@ -765,12 +755,8 @@ impl Session<'_> {
             .attempts
             .iter()
             .filter_map(|(name, record)| {
-                let (reservation, stopped) = match record {
-                    Record::Accepted {
-                        reservation,
-                        stopped,
-                        ..
-                    } => (reservation, *stopped),
+                let reservation = match record {
+                    Record::Accepted { reservation, .. } => reservation,
                     // Until removal is recorded even a missing id can be
                     // the result of an interrupted or concurrent rm.
                     Record::Collecting { reservation, .. } => {
@@ -783,7 +769,10 @@ impl Session<'_> {
                 };
                 let observed = by_name.get(name.as_str());
                 // Missing attempts without a confirmed exit still hold their limit.
-                if observed.map_or(stopped, |c| c.exit.is_some()) {
+                if observed.map_or_else(
+                    || self.journal.exited(name),
+                    |c| c.exit.is_some() && c.unconfirmed_status.is_none(),
+                ) {
                     return None;
                 }
                 Some(Held {
@@ -803,168 +792,152 @@ impl Session<'_> {
     ) -> Result<AgentReply> {
         let _operation = self.job_lock(attempt.job)?;
         let name = attempt.container_name();
-        if let Some(Record::Collected { digest: expected }) = self.journal.attempts.get(&name) {
-            self.retire_lock(attempt.job);
-            return Ok(if fence && *expected == digest {
-                AgentReply::Fenced {
-                    attempt,
-                    started_at: None,
-                    digest,
-                    exit: None,
-                }
-            } else {
-                CONFLICT
-            });
-        }
-        let owned = self.find_for_cleanup(attempt)?;
-        let known = self.journal.attempts.get(&name).and_then(Record::digest);
-        if !valid_digest(&digest) || known.is_some_and(|d| d != digest) {
+        if !valid_digest(&digest)
+            || self
+                .journal
+                .attempts
+                .get(&name)
+                .and_then(Record::digest)
+                .is_some_and(|d| d != digest)
+        {
             return Ok(CONFLICT);
         }
-        let (started_at, exit) =
-            if let Some(Record::Removed { run, .. }) = self.journal.attempts.get(&name) {
-                run.clone().unzip()
-            } else if let Some(owned) = owned {
-                let Some(Record::Accepted {
-                    stopping,
-                    removing_created,
-                    ..
-                }) = self.journal.attempts.get_mut(&name)
-                else {
-                    return Ok(CONFLICT);
-                };
-                *stopping = true;
-                let started_at = owned.container.started_at;
-                let created = started_at.is_none() && owned.container.unconfirmed_status.is_none();
-                *removing_created = created;
-                self.journal.save(&self.root)?;
-                self.unlock();
-                if started_at.is_none() {
-                    self.cli().remove(&owned)?;
-                    self.relock()?;
-                    if created {
-                        self.finish_created_removal(attempt, &digest)?
-                    } else {
-                        self.record(
-                            attempt,
-                            Record::Fenced {
-                                accepted: Some(digest.clone()),
-                            },
-                        )?;
-                        (None, None)
-                    }
-                } else {
-                    let exit = match owned.container.exit {
-                        Some(exit) => exit,
-                        None => self.cli().stop(&owned, grace)?,
-                    };
-                    self.relock()?;
-                    let Some(Record::Accepted {
-                        digest: current,
-                        stopped,
-                        stopping,
-                        ..
-                    }) = self.journal.attempts.get_mut(&name)
-                    else {
-                        anyhow::bail!("stop intent missing")
-                    };
-                    ensure!(*current == digest && *stopping);
-                    *stopped = true;
-                    *stopping = false;
-                    self.journal.save(&self.root)?;
-                    (started_at, Some(exit))
-                }
-            } else if matches!(
-                self.journal.attempts.get(&name),
-                Some(Record::Accepted {
-                    stopping: true,
-                    removing_created: true,
-                    stopped: false,
-                    ..
-                })
-            ) {
-                // The rm reply was lost. Both the ID and name are now absent.
-                self.finish_created_removal(attempt, &digest)?
+        let collected = matches!(
+            self.journal.attempts.get(&name),
+            Some(Record::Collected { .. })
+        );
+        let owned = if collected {
+            None
+        } else {
+            self.find_for_cleanup(attempt)?
+        };
+        // Launch can win the race while find_for_cleanup is sampling.
+        let record = self.journal.attempts.get_mut(&name);
+        if record
+            .as_deref()
+            .and_then(Record::digest)
+            .is_some_and(|d| d != digest)
+        {
+            return Ok(CONFLICT);
+        }
+        let removed = if let Some(owned) = owned {
+            match record {
+                Some(Record::Accepted { stopping, .. }) => *stopping = true,
+                Some(Record::Collecting { .. }) if owned.collectible() => (),
+                _ => return Ok(CONFLICT),
+            }
+            self.journal.save(&self.root)?;
+            self.unlock();
+            // Never try to force-remove a possible live writer. An unconfirmed
+            // state cannot stand in for an exit, even with cached evidence.
+            let remove = owned.container.unconfirmed_status.is_some()
+                || (owned.container.started_at.is_none() && owned.container.exit.is_none());
+            if remove {
+                self.cli().remove(&owned)?;
+                self.relock()?;
             } else {
-                if known.is_some() && !fence {
-                    return Ok(CONFLICT);
+                let mut observed = if owned.container.exit.is_some() {
+                    owned.container
+                } else {
+                    self.cli().stop(&owned, grace)?
+                };
+                self.relock()?;
+                self.journal.observe(&mut observed);
+                if let Some(Record::Accepted { stopping, .. }) =
+                    self.journal.attempts.get_mut(&name)
+                {
+                    *stopping = false;
                 }
-                if !matches!(
-                    self.journal.attempts.get(&name),
-                    Some(
-                        Record::Collecting { .. }
-                            | Record::Collected { .. }
-                            | Record::CleanupFailed { .. }
-                    )
-                ) {
-                    let accepted = known.map(str::to_owned);
-                    if matches!(
-                        self.journal.attempts.get(&name),
-                        Some(Record::Accepted { .. })
-                    ) && !self.journal.container_ids.contains_key(&name)
-                    {
-                        self.journal.late_creates.insert(name);
-                    }
-                    self.record(attempt, Record::Fenced { accepted })?;
-                }
-                (None, None)
-            };
+            }
+            remove
+        } else {
+            // Missing accepted attempts have passed both independent probes.
+            // A create without start intent may still publish a harmless ID.
+            if matches!(record, Some(Record::Accepted { .. }))
+                && !self.journal.container_ids.contains_key(&name)
+            {
+                self.journal.late_creates.insert(name.clone());
+            }
+            true
+        };
+        if removed {
+            self.recover_history(&name)?;
+            match self.journal.attempts.get(&name) {
+                Some(Record::Collected { .. } | Record::CleanupFailed { .. }) => (),
+                Some(Record::Collecting { .. }) => self.journal.replace(
+                    attempt,
+                    Record::CleanupFailed {
+                        digest: digest.clone(),
+                        errno: None,
+                    },
+                ),
+                _ => self.journal.replace(
+                    attempt,
+                    Record::Removed {
+                        digest: digest.clone(),
+                    },
+                ),
+            }
+        }
+        self.journal.save(&self.root)?;
+        if collected {
+            self.retire_lock(attempt.job);
+        }
+        let Run {
+            execution,
+            started_at,
+            exit,
+            oom_evidence,
+        } = self.journal.runs.get(&name).cloned().unwrap_or(Run {
+            execution: Execution::NeverStarted,
+            ..Run::default()
+        });
         Ok(if fence {
             AgentReply::Fenced {
                 attempt,
-                started_at,
                 digest,
+                execution,
+                started_at,
                 exit,
+                oom_evidence,
             }
         } else {
             AgentReply::Stopped {
                 attempt,
+                execution,
                 started_at,
                 exit,
+                oom_evidence,
             }
         })
     }
 
-    fn finish_created_removal(
-        &mut self,
-        attempt: AttemptId,
-        digest: &str,
-    ) -> Result<(Option<chrono::DateTime<chrono::Utc>>, Option<ExitStatus>)> {
-        let name = attempt.container_name();
-        let Some(Record::Accepted {
-            start_requested,
-            removing_created: true,
-            stopping: true,
-            digest: expected,
-            ..
-        }) = self.journal.attempts.get(&name)
-        else {
-            anyhow::bail!("missing removal intent")
-        };
-        ensure!(expected == digest);
-        let run = if *start_requested {
-            // A delayed start can run to completion between inspect and rm.
-            // The job lock still serializes any stop or collection replay.
+    // The job lock spans the optional event query. Never use the result as
+    // evidence of removal. A later replay may fill a missing endpoint.
+    fn recover_history(&mut self, name: &str) -> Result<()> {
+        if let Some(run) = self.journal.runs.get(name)
+            && run.execution != Execution::NeverStarted
+            && (run.started_at.is_none()
+                || run.exit.is_none()
+                || run.oom_evidence == OomEvidence::Unknown)
+        {
             self.unlock();
             let id = self
                 .journal
                 .container_ids
-                .get(&name)
-                .ok_or_else(|| anyhow::anyhow!("missing container id"))?;
-            let run = self.cli().removed_run(id)?;
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("missing container ID"))?;
+            let history = self.cli().removed_run(id);
             self.relock()?;
-            run
-        } else {
-            None
-        };
-        self.record(
-            attempt,
-            Record::Removed {
-                digest: digest.into(),
-                run: run.clone(),
-            },
-        )?;
-        Ok(run.unzip())
+            if let Ok(history) = history {
+                self.journal
+                    .runs
+                    .get_mut(name)
+                    .expect("start intent")
+                    .merge(history);
+            }
+        }
+        Ok(())
     }
 
     fn collect(&mut self, attempt: AttemptId, digest: String) -> Result<AgentReply> {
@@ -986,11 +959,10 @@ impl Session<'_> {
         let owned = self.find_for_cleanup(attempt)?;
         match self.journal.attempts.get(&name) {
             Some(Record::Accepted {
-                stopped: true,
                 digest: expected,
                 reservation,
                 ..
-            }) if owned.is_none() && *expected == digest => {
+            }) if owned.is_none() && *expected == digest && self.journal.exited(&name) => {
                 self.record(
                     attempt,
                     Record::Collecting {
@@ -999,7 +971,7 @@ impl Session<'_> {
                     },
                 )?;
             }
-            Some(Record::Fenced { .. } | Record::Removed { .. }) if owned.is_none() => {
+            Some(Record::Fenced | Record::Removed { .. }) if owned.is_none() => {
                 // A never-started container may already be gone. Persist
                 // the same retryable output-only intent used after removal.
                 self.record(
@@ -1056,6 +1028,7 @@ impl Session<'_> {
             Ok(())
         };
         self.relock()?;
+        self.recover_history(&name)?;
         ensure!(matches!(self.journal.attempts.get(&name),
             Some(Record::Collecting { digest: expected, .. } | Record::CleanupFailed { digest: expected, .. })
                 if *expected == digest));
@@ -1077,7 +1050,7 @@ impl Session<'_> {
             !k.starts_with(&prefix)
                 || matches!(
                     r,
-                    Record::Collected { .. } | Record::Fenced { .. } | Record::Removed { .. }
+                    Record::Collected { .. } | Record::Fenced | Record::Removed { .. }
                 )
         }) {
             let _ = fs::remove_file(self.root.join(format!("job-{}.lock", job.0)));
