@@ -1080,3 +1080,70 @@ fn dead_container_retains_positive_evidence_through_output_cleanup_failure() {
     assert_eq!(dispatch(&w, collect).unwrap(), AgentReply::Collected);
     assert_eq!(dispatch(&w, stop).unwrap(), reply);
 }
+
+#[test]
+fn undecodable_state_is_local_to_a_verified_attempt() {
+    for retained in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = common::worker();
+        let q = queue_at(&dir, &w);
+        enroll(&q);
+        let bad = q.submit(&common::request("bad")).unwrap().id;
+        let good = q.submit(&common::request("healthy")).unwrap().id;
+        if retained {
+            w.next_launch(LaunchFault::FastExit(0));
+        }
+        q.tick().unwrap();
+        let a = q.get(bad).unwrap().attempts[0].id;
+        let b = q.get(good).unwrap().attempts[0].id;
+        edit_state(&w, a, |s| s["FinishedAt"] = serde_json::Value::Null);
+        w.finish(b, 17);
+        let AgentReply::Inventory(inv) = dispatch(&w, AgentCommand::Inspect).unwrap() else {
+            panic!()
+        };
+        assert_eq!(inv.containers.len(), 2);
+        let c = &inv.containers[0];
+        assert_eq!(c.attempt, a);
+        assert!(
+            c.unconfirmed_status.is_some()
+                && c.exit.is_none()
+                && c.started_at.is_none()
+                && c.resident.is_none()
+        );
+        assert_eq!(inv.containers[1].exit.as_ref().unwrap().code, 17);
+        let next = q.submit(&common::request("next")).unwrap().id;
+        q.tick().unwrap();
+        assert_eq!(q.get(good).unwrap().job.state, JobState::Failed);
+        assert_eq!(
+            q.get(bad).unwrap().job.state,
+            if retained {
+                JobState::Succeeded
+            } else {
+                JobState::Uncertain
+            }
+        );
+        assert_eq!(
+            q.get(next).unwrap().job.pending,
+            Some(PendingReason::InventoryConflict)
+        );
+        assert_eq!(
+            q.plan(&common::request("plan")).unwrap().pending,
+            Some(PendingReason::InventoryConflict)
+        );
+        let mut big = common::request("full");
+        big.spec.resources.cpus = 4;
+        assert_eq!(
+            dispatch(&w, launch(5, big)).unwrap(),
+            AgentReply::Refused(PendingReason::CpuPool)
+        );
+        assert!(matches!(
+            dispatch(&w, launch(6, common::request("fits"))),
+            Ok(AgentReply::Launched { .. })
+        ));
+        fs::write(w.dir.path().join("fault"), "bad-inspect").unwrap();
+        assert_eq!(
+            dispatch(&w, AgentCommand::Inspect),
+            Err(TransportError::Lost)
+        );
+    }
+}

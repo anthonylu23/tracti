@@ -54,7 +54,7 @@ pub(crate) fn check_inventory(
             || !matches(a, c)
             // Only a matching stop acknowledged after the snapshot
             // boundary can explain an otherwise-live terminal container.
-            || (record.active().is_none() && (c.exit.is_none() || c.unconfirmed_status.is_some())
+            || (record.active().is_none() && c.exit.is_none() && c.unconfirmed_status.is_none()
                 && !stopped_since_inspection.contains(&c.attempt))
         {
             return Err(PendingReason::InventoryConflict);

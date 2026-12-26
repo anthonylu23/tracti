@@ -1445,7 +1445,11 @@ owner labels,
 entry. A single-attempt lookup also filters by job and attempt. If
 inspection exits unsuccessfully, a fresh owner-filtered listing must
 confirm the id disappeared before the worker skips it. Unknown ownership,
-malformed replies and conflicting labels fail the exchange.
+malformed identity fields and conflicting labels fail the exchange.
+After verifying identity, report an undecodable state or mount list as
+`unconfirmed_status: "undecodable"` with the recorded reservation and no
+resident credit. Reconcile the other rows even if the damaged row belongs
+to a finished job. Keep scheduler placement blocked until it clears.
 Unrecognized Docker states appear in `unconfirmed_status` and still count
 against capacity. Keep explicit times on dead or removing containers for
 recovery. Their status alone establishes neither endpoint. Fence and Collect can

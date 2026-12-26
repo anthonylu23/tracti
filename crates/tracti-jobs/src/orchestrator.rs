@@ -637,6 +637,15 @@ impl Orchestrator {
                     });
                     observe(&db, record, observation, None, now)?;
                 }
+                // A verified but unreadable row (even a retained exit)
+                // blocks placement, not reconciliation of its neighbors.
+                if sample.inventory.as_ref().is_ok_and(|inv| {
+                    inv.containers
+                        .iter()
+                        .any(|c| c.unconfirmed_status.is_some())
+                }) {
+                    sample.blocked = Some(PendingReason::InventoryConflict);
+                }
                 node.blocked = match sample.usable() {
                     Err(reason) => Some(reason),
                     Ok(i) if i.evidence.pressured => Some(PendingReason::Pressured),
@@ -1421,6 +1430,10 @@ impl JobsApi for Orchestrator {
                         })
                         .any(|a| !inv.containers.iter().any(|c| matches(a, c) && confirmed(c)));
                     if missing
+                        || inv
+                            .containers
+                            .iter()
+                            .any(|c| c.unconfirmed_status.is_some())
                         || schedule::blocked_by_attempt(&inv.capabilities.worker_id, &records)
                         || schedule::check_inventory(inv, &records, &stopped).is_err()
                     {

@@ -518,8 +518,16 @@ impl Cli<'_> {
     }
 
     fn verify_or_retire(&self, out: &[u8], target: &str) -> Result<Option<Owned>> {
-        type Inspection = (String, String, BTreeMap<String, String>, State, Vec<Mount>);
-        let (id, name, labels, state, mut mounts): Inspection = serde_json::from_slice(out)?;
+        // Decode the identity envelope independently. Only the payload of
+        // a verified journal entry may degrade to an unconfirmed observation.
+        type Inspection = (
+            String,
+            String,
+            BTreeMap<String, String>,
+            serde_json::Value,
+            serde_json::Value,
+        );
+        let (id, name, labels, state, mounts): Inspection = serde_json::from_slice(out)?;
         ensure!(valid_digest(&id));
         let label = |key: &str| {
             labels
@@ -545,6 +553,31 @@ impl Cli<'_> {
         for (key, value) in self.labels(attempt, digest) {
             ensure!(label(key)? == &value);
         }
+        let (Ok(state), Ok(mut mounts)) = (
+            serde_json::from_value::<State>(state),
+            serde_json::from_value::<Vec<Mount>>(mounts),
+        ) else {
+            let Some(Record::Accepted { reservation, .. } | Record::Collecting { reservation, .. }) =
+                record
+            else {
+                anyhow::bail!("unexpected container")
+            };
+            return Ok(Some(Owned {
+                id,
+                pid: None,
+                mounts: vec![],
+                container: Container {
+                    attempt,
+                    name,
+                    digest: digest.into(),
+                    reservation: reservation.clone(),
+                    resident: None,
+                    unconfirmed_status: Some("undecodable".into()),
+                    started_at: None,
+                    exit: None,
+                },
+            }));
+        };
         let mut started_at = (state.started_at.year() > 1).then_some(state.started_at);
         if self.journal.late_creates.contains(&name) {
             // Only the original launch could start it, and it never got
