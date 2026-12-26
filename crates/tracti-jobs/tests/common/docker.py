@@ -158,6 +158,8 @@ elif op == 'container':
             sys.exit(1)
         data = json.loads(path.read_text())
         state = data[3]
+        if mode == 'lose-start-inspection' and state['Status'] == 'running':
+            sys.exit(1)
         if '{{.State.OOMKilled}}' in args:
             print('true' if (root / 'oom').exists() and (root / 'oom').read_text()=='late' else 'false')
             sys.exit(0)

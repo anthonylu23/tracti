@@ -855,7 +855,13 @@ fn removal_replays_every_journal_state_through_collection() {
             let mut replies = None;
             for pass in 0..3 {
                 let s = call(stop.clone()).unwrap();
+                if pass == 2 {
+                    assert!(!w.dir.path().join("state/job-1.lock").exists());
+                }
                 let f = call(fence.clone()).unwrap();
+                if pass == 2 {
+                    assert!(!w.dir.path().join("state/job-1.lock").exists());
+                }
                 let AgentReply::Stopped {
                     started_at, exit, ..
                 } = &s
@@ -901,6 +907,81 @@ fn removal_replays_every_journal_state_through_collection() {
             assert!(w.starts() <= 1);
         }
     }
+}
+
+#[test]
+fn a_confirmed_start_survives_failed_post_start_inspection() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let launch = launch(1, common::request("start"));
+    let AgentCommand::Launch(l) = &launch else {
+        unreachable!()
+    };
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "lose-start-inspection").unwrap();
+    assert_eq!(dispatch(&w, launch.clone()), Err(TransportError::Lost));
+    w.vanish(l.attempt);
+    fs::write(fault, "no-events").unwrap();
+    let reply = dispatch(
+        &w,
+        AgentCommand::Fence {
+            attempt: l.attempt,
+            digest: l.resolved.digest.clone(),
+            grace_period: 0,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reply,
+            AgentReply::Fenced {
+                execution: Execution::Started,
+                started_at: None,
+                exit: None,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn a_verified_exit_survives_failed_host_sampling() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let launch = launch(1, common::request("sample"));
+    let AgentCommand::Launch(l) = &launch else {
+        unreachable!()
+    };
+    dispatch(&w, launch.clone()).unwrap();
+    w.finish(l.attempt, 9);
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "info-error").unwrap();
+    assert_eq!(
+        dispatch(&w, AgentCommand::Inspect),
+        Err(TransportError::Lost)
+    );
+    w.vanish(l.attempt);
+    fs::write(fault, "no-events").unwrap();
+    let reply = dispatch(
+        &w,
+        AgentCommand::Stop {
+            attempt: l.attempt,
+            digest: l.resolved.digest.clone(),
+            grace_period: 0,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reply,
+            AgentReply::Stopped {
+                exit: Some(ExitStatus { code: 9, .. }),
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
 }
 
 #[test]

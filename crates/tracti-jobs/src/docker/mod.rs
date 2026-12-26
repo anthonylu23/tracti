@@ -285,9 +285,11 @@ impl Session<'_> {
         // is unavailable, never evidence for an admission decision.
         for _ in 0..4 {
             self.unlock();
-            let result = self.cli().inventory(target).and_then(|mut all| {
-                let sample = probe(self, &mut all)?;
-                Ok((all, sample))
+            let result = self.cli().inventory(target).map(|mut all| {
+                // A host probe failure invalidates the admission sample,
+                // but verified Docker observations still belong in the journal.
+                let sample = probe(self, &mut all);
+                (all, sample)
             });
             let stable = self.relock()?;
             let (mut all, sample) = match result {
@@ -316,7 +318,7 @@ impl Session<'_> {
             if !stable {
                 continue;
             }
-            return Ok((all, sample));
+            return Ok((all, sample?));
         }
         anyhow::bail!("worker snapshot changed repeatedly")
     }
@@ -735,9 +737,16 @@ impl Session<'_> {
         )?;
         let id = self.cli().create(create, attempt)?;
         self.journal.runs.insert(name.clone(), Run::default());
-        self.journal.container_ids.insert(name, id.clone());
+        self.journal.container_ids.insert(name.clone(), id.clone());
         self.journal.save(&self.root)?;
-        let mut container = self.cli().start(&id)?;
+        self.cli().start(&id)?;
+        self.journal
+            .runs
+            .get_mut(&name)
+            .expect("start intent")
+            .execution = Execution::Started;
+        self.journal.save(&self.root)?;
+        let mut container = self.cli().inspect(&id)?.container;
         if self.journal.observe(&mut container) {
             self.journal.save(&self.root)?;
         }

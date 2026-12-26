@@ -1402,8 +1402,9 @@ pre-integration test journals. Use matching builds for protocol 1.
   the late-create check through collection. An inconclusive probe or
   identity conflict still prevents acknowledgement.
 
-  Keep each confirmed endpoint and positive OOM evidence, even when the
-  observer loses its reply. A delayed start can run and exit between
+  Record a successful start before inspecting its timestamps. Keep each
+  confirmed endpoint and positive OOM evidence, even when host sampling
+  fails or the observer loses its reply. A delayed start can run and exit between
   inspection and removal. Look for events for that full ID after removal.
   Matching start and die events can supply missing times independently.
   Only a complete create through destroy history without execution evidence

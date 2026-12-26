@@ -340,10 +340,10 @@ impl Cli<'_> {
         Ok(owned.id)
     }
 
-    pub fn start(&self, id: &str) -> Result<Container> {
+    pub fn start(&self, id: &str) -> Result<()> {
         let start = run(self.command("start")?.arg(id), MUTATE)?;
         ensure!(std::str::from_utf8(&start)?.trim() == id);
-        Ok(self.inspect(id)?.container)
+        Ok(())
     }
 
     fn ids(&self, target: Option<AttemptId>) -> Result<Vec<String>> {
@@ -396,7 +396,7 @@ impl Cli<'_> {
         Ok(ids)
     }
 
-    fn inspect(&self, id: &str) -> Result<Owned> {
+    pub fn inspect(&self, id: &str) -> Result<Owned> {
         self.inspect_if_present(id)?
             .ok_or_else(|| anyhow::anyhow!("container missing"))
     }
