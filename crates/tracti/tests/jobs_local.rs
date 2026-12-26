@@ -898,6 +898,81 @@ fn foreground_resumes_the_final_log_after_a_temporary_failure() {
 }
 
 #[test]
+fn ctrl_c_stops_a_stalled_final_log_read_and_keeps_the_result() {
+    interrupt_final_log(true);
+}
+
+#[test]
+fn ctrl_c_during_a_failed_final_log_read_warns_before_returning() {
+    interrupt_final_log(false);
+}
+
+fn interrupt_final_log(stall: bool) {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::time::Instant;
+
+    let f = Fixture::new(false);
+    f.enroll();
+    f.write("fault", "exit:23");
+    let prefix = "x".repeat(MAX_CHUNK_BYTES as usize);
+    f.write(
+        &format!("{:056x}{:08x}.log", 1, 1),
+        &format!("{prefix}last line\n"),
+    );
+    f.write(
+        "docker",
+        &FAKE.replace(
+            "if mode == 'logs-error':",
+            r#"if (root / 'calls').read_text().count('"logs"') == 2:
+            (root / 'reading').touch()
+            while not (root / 'resume').exists():
+                time.sleep(.01)"#,
+        ),
+    );
+    let mut run = f
+        .cmd(&["run", "--local", "-f", "image.yaml", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(f.path("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !f.path("reading").exists() {
+        assert!(run.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill_process(Pid::from_raw(run.id() as i32).unwrap(), Signal::INT).unwrap();
+    if !stall {
+        f.write("resume", "");
+    }
+    let sent = Instant::now();
+    while run.try_wait().unwrap().is_none() {
+        if sent.elapsed() > Duration::from_secs(2) {
+            f.write("resume", "");
+            run.wait().unwrap();
+            panic!("still waiting for the last log request after Ctrl-C");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(23));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        f.json(&["show", "1"])
+    );
+    let stderr = fs::read_to_string(f.path("stderr")).unwrap();
+    assert_eq!(stderr.matches(&prefix).count(), 1);
+    assert!(!stderr.contains("last line"));
+    assert!(stderr.contains("log incomplete"));
+    assert_eq!(
+        fs::read_to_string(f.path("calls"))
+            .unwrap()
+            .matches("\"logs\"")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn foreground_reports_an_incomplete_log_and_keeps_the_job_result() {
     let f = Fixture::new(false);
     f.enroll();

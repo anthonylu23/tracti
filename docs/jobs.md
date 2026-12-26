@@ -360,7 +360,8 @@ a completed wait prints it.
 
 Once the job finishes, `run --local` uses the same six retries if the
 last log read returns `Unavailable`. It resumes at the last confirmed
-offset. If the log is still incomplete, the command warns on stderr and
+offset. Ctrl-C stops this final read or its retry delay. If you interrupt
+it before the end or the retries run out, the command warns on stderr and
 keeps the job's exit status and JSON detail. Use `tracti jobs logs ID`
 on the local queue to read the retained log from the start.
 

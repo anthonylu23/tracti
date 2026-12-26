@@ -404,7 +404,7 @@ fn configured(
         }
         let shutdown = Arc::new(JobShutdown::default());
         let api = local.open_with_shutdown(shutdown.clone())?;
-        let result = client(Some(&local), &api, action, json, None);
+        let result = client(Some((&local, &shutdown)), &api, action, json, None);
         // A reusable SSH session may be idle on its own thread.
         shutdown.stop();
         return result;
@@ -889,7 +889,7 @@ fn confirm(api: &dyn JobsApi, a: AttemptId, force: bool) -> Result<Option<LossEv
 }
 
 fn client(
-    local: Option<&LocalJobs>,
+    local: Option<(&LocalJobs, &JobShutdown)>,
     api: &dyn JobsApi,
     action: &Action,
     json: bool,
@@ -924,12 +924,11 @@ fn client(
             let request = input.prepare(api, true, Some(&name), None)?;
             let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
-            let host = local
-                .context("foreground jobs require the local queue")?
-                .foreground()?;
+            let (local, shutdown) = local.context("foreground jobs require the local queue")?;
+            let host = local.foreground()?;
             let j = api.submit(&request)?;
             eprintln!("tracti jobs: following job {}", j.id.0);
-            return follow::run(api, j.id, json, &interrupted, host);
+            return follow::run(api, j.id, json, &interrupted, host, shutdown);
         }
         Action::Stats { since } => {
             let query = JobStatsQuery {

@@ -37,13 +37,15 @@ fn unavailable(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind == ApiErrorKind::Unavailable)
 }
 
-fn retry_unavailable<T>(enabled: bool, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+fn retry_unavailable<T>(
+    mut read: impl FnMut() -> Result<T>,
+    wait: impl Fn(Duration) -> bool,
+) -> Result<T> {
     let mut result = read();
     for ms in [250, 500, 1000, 2000, 2000, 2000] {
-        if !enabled || !result.as_ref().is_err_and(unavailable) {
+        if !result.as_ref().is_err_and(unavailable) || !wait(Duration::from_millis(ms)) {
             break;
         }
-        thread::sleep(Duration::from_millis(ms));
         result = read();
     }
     result
@@ -54,7 +56,12 @@ fn retry_unavailable<T>(enabled: bool, mut read: impl FnMut() -> Result<T>) -> R
 fn monitor(id: JobId, follow: bool, mut poll: impl FnMut() -> Result<Option<i32>>) -> Result<i32> {
     const TEMPORARY_FAILURE: i32 = 75;
     loop {
-        match retry_unavailable(follow, &mut poll) {
+        match retry_unavailable(&mut poll, |delay| {
+            if follow {
+                thread::sleep(delay);
+            }
+            follow
+        }) {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => thread::sleep(POLL),
             Err(error) if follow && unavailable(&error) => {
@@ -115,6 +122,7 @@ impl Cursor {
         }
         loop {
             if interrupt.is_some_and(|i| i.load(Ordering::Acquire)) {
+                ensure!(status(detail).is_none(), "final log read interrupted");
                 return Ok(());
             }
             let query = LogQuery {
@@ -180,12 +188,44 @@ pub(super) fn logs(
     })
 }
 
+// Only the final drain can retire the client transport. While the job
+// is live the foreground loop still needs that connection for cancellation.
+fn final_logs(
+    interrupt: &AtomicBool,
+    shutdown: &tracti_jobs::JobShutdown,
+    read: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    use std::sync::mpsc::{self, RecvTimeoutError::Timeout};
+    thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        let (wake, interrupted) = mpsc::channel();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            while !interrupt.load(Ordering::Acquire) {
+                if !matches!(
+                    finished.recv_timeout(Duration::from_millis(20)),
+                    Err(Timeout)
+                ) {
+                    return;
+                }
+            }
+            shutdown.stop();
+            let _ = wake.send(());
+        })?;
+        let result = retry_unavailable(read, |delay| {
+            matches!(interrupted.recv_timeout(delay), Err(Timeout))
+        });
+        drop(done);
+        result
+    })
+}
+
 pub(super) fn run(
     api: &dyn JobsApi,
     id: JobId,
     json: bool,
     interrupt: &AtomicBool,
     mut host: tracti_jobs::ForegroundHost,
+    shutdown: &tracti_jobs::JobShutdown,
 ) -> Result<i32> {
     let mut cursor = Cursor {
         raw: if json {
@@ -236,9 +276,13 @@ pub(super) fn run(
         } else {
             &mut io::stdout()
         };
-        if let Err(error) = retry_unavailable(terminal.is_some(), || {
-            cursor.drain(api, &detail, false, &mut *writer, Some(interrupt))
-        }) {
+        let mut read = || cursor.drain(api, &detail, false, &mut *writer, Some(interrupt));
+        let result = if terminal.is_some() {
+            final_logs(interrupt, shutdown, read)
+        } else {
+            read()
+        };
+        if let Err(error) = result {
             if let Some(e) = error.downcast_ref::<ApiError>()
                 && e.kind == ApiErrorKind::Forbidden
             {

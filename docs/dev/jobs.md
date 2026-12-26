@@ -96,7 +96,9 @@ for release as the client polls. This also handles two overlapping
 foreground runs. Ctrl-C sets a flag for the client to request cancellation.
 Keep the host while retrying transient cancellation errors. As soon as the
 followed job reaches a terminal state, request scheduler shutdown before
-draining the final logs on the separate client connection. `wait` and
+draining the final logs on the separate client connection. During that
+drain, Ctrl-C stops the client transport and wakes any retry delay. Warn
+if interrupted before EOF and keep the completed result. `wait` and
 `logs --follow` only poll.
 
 `ProcessWorker` spawns the current executable as `jobs agent` for each
