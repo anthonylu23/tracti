@@ -1442,8 +1442,9 @@ are equal. Shared memory uses the resolved request. CPUs use a quota, or
 1024 shares per requested CPU (capped at 262144) without quota for burst.
 The image and argv follow an explicit end of options. Docker stop has
 the requested grace period plus 30 seconds to return. Removal and log
-retrieval each have 30 seconds. On timeout the worker sends
-SIGKILL and schedules reaping separately. A timeout cannot establish
+retrieval each have 30 seconds. The worker gives each helper a process
+group. On success, failure or timeout it kills remaining group members
+before reaping can release the leader PID. Reaping can finish separately. A timeout cannot establish
 the outcome of an operation already submitted to Docker.
 
 `docker ps` always filters by both `tracti.worker` and `tracti.controller`.

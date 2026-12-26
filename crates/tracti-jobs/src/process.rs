@@ -63,17 +63,25 @@ impl JobShutdown {
     }
 }
 
-struct Child {
+pub(crate) struct Child {
     leader: ManagedChild,
     group: Option<Pid>,
     owner: Arc<JobShutdown>,
     stdin: Option<std::process::ChildStdin>,
-    stdout: Option<std::process::ChildStdout>,
+    pub(crate) stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
 }
 
 impl Child {
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+    /// A worker helper has a single owner and no external shutdown handle.
+    /// Use the same group lifetime and reaper as the agent transport.
+    pub(crate) fn helper(command: &mut Command) -> io::Result<Self> {
+        Arc::new(JobShutdown::default())
+            .spawn(command)
+            .map_err(|_| io::Error::other("worker subprocess unavailable"))
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         // Pin the leader's PID until no shutdown path can signal the
         // group. A successful leader may also leave descendants behind.
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;

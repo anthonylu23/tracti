@@ -1,5 +1,6 @@
 //! Drain without waiting indefinitely on the CLI, its descendants or
 //! a child stuck in kernel I/O. Never copy command diagnostics into errors.
+use crate::process::Child;
 use anyhow::{Result, ensure};
 use rustix::fs::{OFlags, fcntl_setfl};
 use std::{
@@ -9,7 +10,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tracti_tailnet::child::{ManagedChild as Child, SpawnManaged};
 
 const POLL: Duration = Duration::from_millis(1);
 
@@ -66,27 +66,20 @@ fn drain<R: AsFd + Read, T>(
     deadline: Instant,
     read: impl FnOnce(Pipe<R>) -> Result<T>,
 ) -> Result<(ExitStatus, T)> {
-    let result = (|| {
-        fcntl_setfl(&reader, OFlags::NONBLOCK)?;
-        let value = read(Pipe {
-            reader,
-            deadline,
-            #[cfg(feature = "test-deadlines")]
-            marker: expiry_marker(),
-        })?;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, value));
-            }
-            thread::sleep(POLL);
+    fcntl_setfl(&reader, OFlags::NONBLOCK)?;
+    let value = read(Pipe {
+        reader,
+        deadline,
+        #[cfg(feature = "test-deadlines")]
+        marker: expiry_marker(),
+    })?;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, value));
         }
-        Err(io::Error::from(io::ErrorKind::TimedOut).into())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        drop(child);
+        thread::sleep(POLL);
     }
-    result
+    Err(io::Error::from(io::ErrorKind::TimedOut).into())
 }
 
 pub(crate) fn output(
@@ -108,11 +101,11 @@ pub(super) fn stdout<T>(
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<(ExitStatus, T)> {
     ensure!(Instant::now() < deadline);
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn_managed()?;
+    let mut child = Child::helper(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
     let reader = child.stdout.take().expect("piped stdout");
     drain(child, reader, deadline, |mut pipe| read(&mut pipe))
 }
@@ -133,10 +126,7 @@ pub(super) fn merged_status<T>(
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<(ExitStatus, T)> {
     let (reader, writer) = io::pipe()?;
-    let child = cmd
-        .stdout(writer.try_clone()?)
-        .stderr(writer)
-        .spawn_managed()?;
+    let child = Child::helper(cmd.stdout(writer.try_clone()?).stderr(writer))?;
     // Drop the command's copies of the writers so EOF is observable.
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     drain(child, reader, deadline, |mut pipe| read(&mut pipe))
@@ -144,6 +134,7 @@ pub(super) fn merged_status<T>(
 
 #[test]
 fn reap_does_not_wait_on_the_reply_path() {
+    use tracti_tailnet::child::SpawnManaged;
     // This child cannot exit until the caller has returned from reap.
     let mut child = Command::new("/usr/bin/cat")
         .stdin(Stdio::piped())
@@ -156,5 +147,46 @@ fn reap_does_not_wait_on_the_reply_path() {
     drop(input);
     while std::path::Path::new(&format!("/proc/{pid}")).exists() {
         thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn worker_retires_descendants_on_timeout_and_normal_exit() {
+    for timeout in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("descendant");
+        let mut cmd = Command::new("/bin/sh");
+        let script = if timeout {
+            r#"/bin/sleep 10 & echo $! > "$1"; wait"#
+        } else {
+            r#"/bin/sleep 10 >/dev/null 2>&1 & echo $! > "$1""#
+        };
+        cmd.args(["-c", script, "fixture"]).arg(&pid_file);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        if timeout {
+            assert!(output(&mut cmd, deadline, 64).is_err());
+        } else {
+            merged(&mut cmd, deadline, |mut pipe| {
+                io::copy(&mut pipe, &mut io::sink())?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.contains(") Z "))
+        {
+            if Instant::now() >= end {
+                use rustix::process::{Pid, Signal, kill_process};
+                let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+                panic!("live descendant after worker command, timeout={timeout}");
+            }
+            thread::sleep(POLL);
+        }
     }
 }
