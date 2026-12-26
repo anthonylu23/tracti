@@ -159,7 +159,9 @@ Inventory column, or a line under the node when the window is too narrow
 for one. The probe's diagnostic (escaped) and the Tailscale SSH notice
 follow under the node's row. The board reloads every 5 s while the view
 is shown. The open job's log is read every 2 s while it runs, even on
-another view, from the last offset, and kept to 256 KiB. Its first read
+another view, from the last offset, and kept to 256 KiB. When the detail
+first reports completion, read from that offset through EOF even if a
+poll while the job was running had already reached EOF. Its first read
 uses `LogChunk.total` to start at the last 256 KiB of a longer log
 (`LogRead.start`; the tail then begins on a whole line); without a total
 it reads from the start. A forbidden log read shows the server's message

@@ -775,8 +775,9 @@ not contact the orchestrator, Tailscale or DNS.
 For each node, the Jobs view shows the age of the stored inventory (or
 "clock skew" if its time is more than 5 seconds ahead of this machine's
 clock), any diagnostic and the Tailscale SSH notice, as `tracti jobs
-nodes` does. If a worker withholds a log, the view shows that reason in
-place of the missing text.
+nodes` does. When the open job finishes, the view reads the last log
+lines before it stops following. If a worker withholds a log, the view
+shows that reason in place of the missing text.
 
 An entry such as `allow_unverified = ["https://queue.example.org:8443"]`
 under `[client]` lets the client use ordinary DNS and skips the client's

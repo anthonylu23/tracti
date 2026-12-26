@@ -554,6 +554,11 @@ impl Jobs {
 
     fn set_detail(&mut self, d: JobDetail) {
         let id = d.job.id;
+        let finishing = jv::is_terminal(d.job.state)
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|old| old.job.id == id && !jv::is_terminal(old.job.state));
         if let Some(attempt) = jv::log_attempt(&d) {
             let same = self
                 .log
@@ -569,7 +574,9 @@ impl Jobs {
             self.confirm = None;
         }
         self.detail = Some(d);
-        if self.log_due() {
+        // A live EOF can predate the last lines. Supersede even an
+        // in-flight poll so only a post-completion read can finish the tail.
+        if (finishing && self.log_problem.is_none()) || self.log_due() {
             self.read_log();
         }
     }
@@ -581,5 +588,33 @@ pub fn problem_text(p: &Problem) -> String {
         Problem::NotConfigured => "no orchestrator chosen".into(),
         Problem::NoCredential { url } => format!("no credential saved for {url}"),
         Problem::Failed(m) => m.clone(),
+    }
+}
+
+#[test]
+fn finishing_a_job_reads_past_live_eof_once_even_with_a_poll_pending() {
+    for pending in [false, true] {
+        let sample = jv::sample::SampleJobs::new(chrono::Utc::now());
+        let id = sample.running_job();
+        sample.set_log(id, b"running\n\xe2".to_vec());
+        let mut jobs = Jobs::default();
+        jobs.use_link(Link::new(sample.access()));
+        jobs.select(id);
+        assert!(jobs.log.as_ref().unwrap().eof);
+        if pending {
+            jobs.pending.insert(Slot::Log, jobs.generation);
+        }
+        sample.append_log(id, b"\x9c\x93 finished\n\xef");
+        let mut done = jobs.detail.clone().unwrap();
+        done.job.state = JobState::Succeeded;
+        jobs.set_detail(done.clone());
+        assert_eq!(
+            jobs.log.as_ref().unwrap().text,
+            "running\n✓ finished\n\\xef"
+        );
+        let requests = jobs.generation;
+        jobs.set_detail(done);
+        jobs.poll(20.0, false);
+        assert_eq!(jobs.generation, requests, "stopped at final EOF");
     }
 }
