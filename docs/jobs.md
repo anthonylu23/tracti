@@ -362,8 +362,17 @@ Once the job finishes, `run --local` uses the same six retries if the
 last log read returns `Unavailable`. It resumes at the last confirmed
 offset. Ctrl-C stops this final read or its retry delay. If you interrupt
 it before the end or the retries run out, the command warns on stderr and
-keeps the job's exit status and JSON detail. Use `tracti jobs logs ID`
-on the local queue to read the retained log from the start.
+keeps the job's exit status and JSON detail.
+
+To read the retained log from the start, use `tracti jobs logs ID` on
+the same machine without `--remote`. Unlike `run --local`, `logs` follows
+`[client] orchestrator`. If you set it, make a copy of `jobs.toml` without
+that setting. Keep the local worker and orchestrator settings. Use the
+copy just for this command, substituting its path and the job ID.
+
+```sh
+TRACTI_JOBS_CONFIG=/path/to/local.toml tracti jobs logs ID
+```
 
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker

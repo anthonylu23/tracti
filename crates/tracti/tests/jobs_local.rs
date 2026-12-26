@@ -976,12 +976,19 @@ fn interrupt_final_log(stall: bool) {
 fn foreground_reports_an_incomplete_log_and_keeps_the_job_result() {
     let f = Fixture::new(false);
     f.enroll();
+    let local = fs::read_to_string(f.path("jobs.toml")).unwrap();
+    f.write("local.toml", &local);
+    f.write(
+        "jobs.toml",
+        &format!("{local}\n[client]\norchestrator='https://127.0.0.1:7879'\n"),
+    );
     f.write("fault", "exit:23");
+    f.write(&format!("{:056x}{:08x}.log", 1, 1), "retained\n");
     f.write("docker", &FAKE.replace("logs-error", "exit:23"));
     let out = f.call(&["run", "--local", "-f", "image.yaml", "--json"], 23);
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        f.json(&["show", "1"])
+        serde_json::to_value(f.api().get(JobId(1)).unwrap()).unwrap()
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("log incomplete"), "{stderr}");
@@ -989,6 +996,18 @@ fn foreground_reports_an_incomplete_log_and_keeps_the_job_result() {
     assert!(!stderr.contains("still waiting"));
     let calls = fs::read_to_string(f.path("calls")).unwrap();
     assert_eq!(calls.matches("\"logs\"").count(), 7);
+    f.write("docker", FAKE);
+    let remote = f.call(&["logs", "1"], 1);
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("credential"));
+    let recovered = f
+        .cmd(&["logs", "1"])
+        .env("TRACTI_JOBS_CONFIG", f.path("local.toml"))
+        .output()
+        .unwrap();
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(recovered.stdout, b"retained\n");
+    assert!(stderr.contains("[client] orchestrator"), "{stderr}");
+    assert!(stderr.contains("TRACTI_JOBS_CONFIG"), "{stderr}");
 }
 
 #[test]

@@ -65,9 +65,13 @@ returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
 with status 75, the job may still be running. A container can also exit
 75. Check for the final job detail from `wait --json` or use
 `tracti jobs show ID --json` before taking action.
-If `run --local` reports an incomplete log after retrying the final read,
-it still returns the job's status and, with `--json`, its detail. Read
-the retained log with `tracti jobs logs ID --json` on the local queue.
+If `run --local` reports an incomplete log after a failed or interrupted
+final read, it still returns the job's status and, with `--json`, its detail.
+Read the retained log on the same machine without `--remote`. If
+`[client] orchestrator` is set, `logs` uses that remote queue. Point
+`TRACTI_JOBS_CONFIG` at a copy of `jobs.toml` without that setting
+when running `tracti jobs logs ID --json`. Keep the local worker and
+orchestrator settings in the copy.
 If `logs --follow` reports rotation on stderr, the retained log starts
 again at zero. Output can repeat or be missing.
 Report a literal secret refusal as withheld data. Fetch stops at a

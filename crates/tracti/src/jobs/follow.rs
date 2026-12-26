@@ -292,7 +292,7 @@ pub(super) fn run(
                 }
             } else if terminal.is_some() {
                 eprintln!(
-                    "tracti jobs: log incomplete. Read the retained log with `tracti jobs logs {}` on the local queue.",
+                    "tracti jobs: log incomplete. If [client] orchestrator is set, point TRACTI_JOBS_CONFIG at a copy of jobs.toml without that setting before running `tracti jobs logs {}` locally.",
                     id.0
                 );
             } else if !warned {
