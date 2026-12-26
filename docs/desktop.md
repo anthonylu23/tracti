@@ -174,6 +174,8 @@ counts, then:
   then follows a running job every 2 seconds, keeping the last 256 KiB.
   If the log is temporarily unavailable, the app tries again every
   2 seconds or when you refresh, even after the job finishes.
+  If the worker reports a shorter log, the app reloads the retained
+  log and warns that output may be missing.
   Control characters and invisible format characters in job
   output (text-direction overrides, zero-width characters, the byte order
   mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never

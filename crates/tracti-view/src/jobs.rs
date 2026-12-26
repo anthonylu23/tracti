@@ -112,6 +112,8 @@ pub struct LogRead {
     pub job: JobId,
     pub attempt: u32,
     pub offset: u64,
+    /// The retained stream shrank during this read. Restart from zero.
+    pub rotated: bool,
     /// Where `bytes` begin: `offset`, or later for a log opened at its tail.
     pub start: u64,
     pub bytes: Vec<u8>,
@@ -370,6 +372,21 @@ fn read_log(api: &dyn JobsApi, job: JobId, attempt: u32, offset: u64) -> ApiResu
     let mut eof = false;
     while bytes.len() < LOG_READ {
         let c = chunk(api, job, attempt, at)?;
+        if c.total.is_some_and(|len| len < at) {
+            // Even earlier chunks in this batch may predate rotation.
+            // Return the reset before asking the worker for more, so a
+            // failed reread cannot leave stale text or a stale cursor.
+            return Ok(LogRead {
+                job,
+                attempt,
+                offset,
+                rotated: true,
+                start: 0,
+                bytes: Vec::new(),
+                next_offset: 0,
+                eof: false,
+            });
+        }
         if at == 0
             && !c.eof
             && let Some(total) = c.total
@@ -395,6 +412,7 @@ fn read_log(api: &dyn JobsApi, job: JobId, attempt: u32, offset: u64) -> ApiResu
         job,
         attempt,
         offset,
+        rotated: false,
         start,
         bytes,
         next_offset: at,
@@ -1075,6 +1093,8 @@ pub struct LogTail {
     carry: Vec<u8>,
     /// Caught up with the worker as of the last read.
     pub eof: bool,
+    /// The worker reported a shorter log during this attempt.
+    pub rotated: bool,
     /// Older text was dropped to stay within [`LOG_KEEP`].
     pub trimmed: bool,
     /// At least one read was applied.
@@ -1093,11 +1113,15 @@ impl LogTail {
     /// Apply a read; false (and nothing changes) unless it continues
     /// this tail from its offset.
     pub fn apply(&mut self, r: &LogRead) -> bool {
-        if self.job != Some(r.job)
-            || self.attempt != r.attempt
-            || self.offset != r.offset
-            || r.start < r.offset
-        {
+        if self.job != Some(r.job) || self.attempt != r.attempt || self.offset != r.offset {
+            return false;
+        }
+        if r.rotated {
+            *self = Self::new(r.job, r.attempt);
+            self.rotated = true;
+            return true;
+        }
+        if r.start < r.offset {
             return false;
         }
         let mut bytes = &r.bytes[..];
@@ -1551,6 +1575,7 @@ mod tests {
             job: id,
             attempt: 1,
             offset,
+            rotated: false,
             start: offset,
             bytes: part.to_vec(),
             next_offset: offset + part.len() as u64,
@@ -1623,6 +1648,7 @@ mod tests {
                 job: id,
                 attempt: 1,
                 offset,
+                rotated: false,
                 start: offset,
                 bytes: line.as_bytes().to_vec(),
                 next_offset: offset + 100,

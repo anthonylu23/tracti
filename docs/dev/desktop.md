@@ -166,7 +166,9 @@ on `Unavailable` and retry after 2 seconds or on Refresh until the final
 EOF or a permanent error. Its first read
 uses `LogChunk.total` to start at the last 256 KiB of a longer log
 (`LogRead.start`; the tail then begins on a whole line); without a total
-it reads from the start. A forbidden log read shows the server's message
+it reads from the start. A reported length below the requested offset
+resets the tail and partial UTF-8 sequence, warns about possible missing
+output and starts a fresh read at zero. A forbidden log read shows the server's message
 as it is (the worker may have withheld a secret value) and, unlike a
 forbidden board or detail, does not reopen the client: it says nothing
 about the credential. Following stops until the job is opened again. The
@@ -201,7 +203,7 @@ The `compute` scene shows the resource cards and `machines` shows sync status,
 usage and accounts. The jobs scenes run over a synthetic `JobsApi`
 (`tracti_view::jobs::sample`), never an orchestrator: `jobs`, `jobs-detail`
 (a running job and its long log, opened at its tail, ending in a hostile
-line), `jobs-cancel` (the confirmation), `jobs-withheld` (a log the
+line), `jobs-rotated` (a shorter retained log), `jobs-cancel` (the confirmation), `jobs-withheld` (a log the
 worker withholds), `jobs-empty`, `jobs-error` (an orchestrator that
 stopped answering), `jobs-unconfigured`, `jobs-credential`, `jobs-legacy`
 (an older orchestrator: no summaries, capacity, node facts or log length)

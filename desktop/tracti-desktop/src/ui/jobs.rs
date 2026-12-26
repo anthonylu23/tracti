@@ -838,6 +838,9 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
         aside.push(format!("last {}", jv::size(jv::LOG_KEEP as u64)));
     }
     out = out.child(section(p, "Log", Some(aside.join(" · "))));
+    if tail.rotated {
+        out = out.child(note(p, "Log rotated. Some output may be missing."));
+    }
     if let Some(m) = &j.log_problem {
         out = out.child(
             text(format!(

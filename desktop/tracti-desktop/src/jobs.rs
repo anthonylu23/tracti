@@ -696,3 +696,18 @@ fn withheld_logs_stay_stopped_through_refresh_and_completion() {
     assert_eq!(jobs.log.as_ref().unwrap().text, "running\n");
     assert!(matches!(jobs.log_problem, Some(Problem::Failed(_))));
 }
+
+#[test]
+fn completion_after_rotation_discards_the_previous_utf8_carry() {
+    let (mut jobs, sample, id) = running_tail();
+    sample.append_log(id, b"\xe2");
+    jobs.poll(2.0, false);
+    sample.set_log(id, b"new\n".to_vec());
+    let mut done = jobs.detail.clone().unwrap();
+    done.job.state = JobState::Succeeded;
+    jobs.set_detail(done);
+    let tail = jobs.log.as_ref().unwrap();
+    assert!(tail.eof);
+    assert_eq!(tail.text, "new\n");
+    assert_eq!(tail.offset, 4);
+}

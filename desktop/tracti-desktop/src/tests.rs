@@ -1443,3 +1443,23 @@ fn a_credential_is_saved_privately_and_never_kept_or_shown() {
             .any(|(m, _)| m.contains(&token))
     );
 }
+
+#[test]
+fn shorter_retained_log_replaces_the_old_tail_and_warns_about_missing_output() {
+    let sample = SampleJobs::new(Utc::now());
+    let running = sample.running_job();
+    sample.set_log(running, b"before rotation\n\xe2".to_vec());
+    let (_d, mut rt) = jobs_runtime(&sample);
+    click(&mut rt, &format!("job-{}", running.0));
+    sample.set_log(running, b"new\n".to_vec());
+    rt.update(|s, _| {
+        s.poll(100.0);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.jobs.log.as_ref().unwrap().text, "new\n");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|s| s.contains("output may be missing"))
+    );
+}
