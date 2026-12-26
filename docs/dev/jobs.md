@@ -1522,6 +1522,8 @@ root entry and leading `./`. Directory names may end in one slash.
 The SHA-256 covers every archive byte including padding. Identical ranges
 can replay in `artifacts/<sha256>.part`. Only a verified
 final chunk can publish a tree at `artifacts/<sha256>/` by atomic rename.
+Sync regular files and every directory from the leaves to the staging
+root before renaming it. Sync the publication parent after rename.
 A per-digest lock protects chunk writes, verification and unpacking.
 Each digest has its own temporary extraction directory. Accepted duplicate
 ranges refresh partial age. After publication any chunk replay succeeds

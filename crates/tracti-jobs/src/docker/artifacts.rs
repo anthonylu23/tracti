@@ -67,11 +67,10 @@ pub(super) fn upload(
         }
         fs::create_dir(&tmp)?;
         file.rewind()?;
-        if unpack(file, &tmp).is_err() {
+        if unpack(file, &tmp, |path| File::open(path)?.sync_all()).is_err() {
             fs::remove_dir_all(tmp)?;
             return Ok(AgentReply::Invalid);
         }
-        File::open(&tmp)?.set_modified(SystemTime::now())?;
         fs::rename(tmp, dest)?;
         File::open(dir)?.sync_all()?;
     }
@@ -79,7 +78,7 @@ pub(super) fn upload(
     Ok(AgentReply::Artifact { present: last })
 }
 
-fn unpack(file: File, dest: &Path) -> Result<()> {
+fn unpack(file: File, dest: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> Result<()> {
     const MAX_ENTRIES: usize = 16_384;
     let len = file.metadata()?.len();
     let mut archive = tar::Archive::new(file);
@@ -132,7 +131,19 @@ fn unpack(file: File, dest: &Path) -> Result<()> {
         }
         ensure!(buf[..n].iter().all(|&b| b == 0));
     }
-    File::open(dest)?.sync_all()?;
+    // Paths have at most 64 components. Sync even implicit parents and
+    // empty directories before the rename makes the tree visible.
+    fn sync_tree(dir: &Path, sync: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                sync_tree(&item.path(), sync)?;
+            }
+        }
+        sync(dir)
+    }
+    File::open(dest)?.set_modified(SystemTime::now())?;
+    sync_tree(dest, &mut sync)?;
     Ok(())
 }
 
@@ -242,4 +253,33 @@ fn sweep_can_reacquire_a_digest_even_with_an_inherited_descriptor() {
     sweep();
     assert!(!tree.exists());
     drop(inherited);
+}
+
+#[test]
+fn unpack_syncs_implicit_and_empty_directories_before_their_parents() {
+    let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+    for (name, kind) in [
+        ("a/b/c/data", tar::EntryType::Regular),
+        ("a/empty", tar::EntryType::Directory),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_entry_type(kind);
+        tar.append_data(&mut header, name, io::empty()).unwrap();
+    }
+    let mut file = tar.into_inner().unwrap();
+    file.rewind().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut synced = Vec::new();
+    unpack(file, root.path(), |dir| {
+        synced.push(dir.strip_prefix(root.path()).unwrap().to_owned());
+        File::open(dir)?.sync_all()
+    })
+    .unwrap();
+    assert_eq!(synced.len(), 5, "{synced:?}");
+    let index = |name: &str| synced.iter().position(|p| p == Path::new(name)).unwrap();
+    for (child, parent) in [("a/b/c", "a/b"), ("a/b", "a"), ("a/empty", "a"), ("a", "")] {
+        assert!(index(child) < index(parent));
+    }
 }
