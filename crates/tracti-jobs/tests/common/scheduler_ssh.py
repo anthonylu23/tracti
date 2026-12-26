@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""One synthetic SSH destination. Only the first Stop and 'broken' upload fail."""
+"""One synthetic SSH destination with controllable command failures."""
 import hashlib
 import json
 from pathlib import Path
@@ -32,6 +32,7 @@ for line in sys.stdin:
     req = json.loads(line)
     cmd = req['command']
     if cmd == 'inspect':
+        record('inspections')
         if (root / 'hold-inventory').exists():
             record('inspecting')
             time.sleep(30)
@@ -42,6 +43,9 @@ for line in sys.stdin:
             except FileNotFoundError:
                 pass  # A concurrent stop removed it.
         reply = dict(inventory=dict(capabilities=caps, evidence=host, containers=rows))
+    elif 'launch' in cmd and (root / 'deny-launch').exists():
+        (root / 'deny-refresh').touch()
+        reply = dict(refused='artifact_missing')
     elif 'launch' in cmd:
         launch = cmd['launch']
         attempt = launch['attempt']
@@ -57,7 +61,7 @@ for line in sys.stdin:
     elif 'stop' in cmd:
         attempt = cmd['stop']['attempt']
         job = attempt['job']
-        if job == 1:
+        if job == 1 and ((root / 'refuse').exists() or (root / 'stall').exists()):
             if (root / 'refuse').exists() and (root / 'failed').exists():
                 record('failed')
                 print(json.dumps(dict(protocol=1, request_id=req['request_id'],
@@ -67,10 +71,22 @@ for line in sys.stdin:
         (root / f'{job}.container').unlink(missing_ok=True)
         reply = dict(stopped=dict(attempt=attempt, execution='started', oom_evidence='unknown'))
     elif 'has_artifact' in cmd:
-        reply = dict(artifact=dict(present=False))
+        present = (root / cmd['has_artifact']['sha256']).exists()
+        if present:
+            record('refreshes')
+        if present and (root / 'deny-launch').exists() and not (root / 'release-stale').exists():
+            # Finish the concurrent refresh with its old answer after refusal.
+            while not (root / 'release-stale').exists():
+                time.sleep(.01)
+            reply = dict(artifact=dict(present=True))
+        elif (root / 'deny-refresh').exists():
+            reply = dict(refused='artifact_missing')
+        else:
+            reply = dict(artifact=dict(present=present))
     elif 'put_artifact' in cmd:
         if cmd['put_artifact']['sha256'] == hashlib.sha256(b'broken').hexdigest():
             fail('uploads')
+        (root / cmd['put_artifact']['sha256']).touch()
         reply = dict(artifact=dict(present=True))
     else:
         sys.exit(1)

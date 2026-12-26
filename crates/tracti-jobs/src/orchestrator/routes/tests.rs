@@ -89,7 +89,12 @@ fn run(test: impl FnOnce(&Fixture)) {
 
 impl Fixture {
     fn submit(&self, key: &str, snapshot: bool) -> JobId {
+        self.submit_cpus(key, snapshot, 1)
+    }
+
+    fn submit_cpus(&self, key: &str, snapshot: bool, cpus: u32) -> JobId {
         let mut spec = crate::parse_yaml("name: job\nimage: img\nsource: {mode: none}\ncommand: [test]\nresources: {cpus: 1, memory: 1GiB}").unwrap();
+        spec.resources.cpus = cpus;
         let artifact = snapshot.then(|| {
             spec.source.mode = SourceMode::Worktree;
             let sha256 = crate::input::sha256(key.as_bytes());
@@ -174,6 +179,91 @@ impl Fixture {
         self.until(|| jobs.iter().all(|&job| self.state(job) == JobState::Running));
         jobs
     }
+}
+
+#[test]
+fn a_staged_job_keeps_its_turn_across_refreshes_and_takes_the_freed_capacity() {
+    run(|f| {
+        let holder = f.submit("holder", false);
+        f.until(|| f.state(holder) == JobState::Running);
+        let waiting = f.submit_cpus("snapshot", true, 8);
+        f.until(|| f.scheduler.get(waiting).unwrap().job.pending == Some(PendingReason::CpuPool));
+
+        // On the very next inventory, count a bypass even during a refresh.
+        let first = f.submit("first", false);
+        f.until(|| f.state(first) == JobState::Running);
+        assert_eq!(f.scheduler.get(waiting).unwrap().job.bypasses, 1);
+        let later = f.submit("later", false);
+        let before = f.count("inspections");
+        f.until(|| f.count("inspections") >= before + 5);
+        let blocked = f.scheduler.get(later).unwrap();
+        assert_eq!(blocked.job.pending, Some(PendingReason::BypassLimit));
+        assert!(blocked.attempts.is_empty());
+
+        for id in [holder, first] {
+            f.client.cancel(id).unwrap();
+        }
+        f.until(|| f.state(waiting) == JobState::Running);
+        assert_eq!(
+            f.scheduler.nodes().unwrap()[0]
+                .reserved
+                .as_ref()
+                .unwrap()
+                .cpus,
+            8
+        );
+        assert!(f.scheduler.get(later).unwrap().attempts.is_empty());
+    });
+}
+
+#[test]
+fn a_failed_refresh_releases_bypass_protection_and_unchanged_success_does_not_wake() {
+    use std::os::unix::{io::AsRawFd, net::UnixDatagram};
+    run(|f| {
+        let holder = f.submit("holder", false);
+        f.until(|| {
+            f.state(holder) == JobState::Running
+                && f.scheduler.remote.deliveries.lock().unwrap().is_empty()
+        });
+        let waiting = f.submit_cpus("snapshot", true, 8);
+        let dir = File::open(&f.scheduler.directory).unwrap();
+        let socket =
+            UnixDatagram::bind(format!("/proc/self/fd/{}/wake.sock", dir.as_raw_fd())).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        f.until(|| f.count("refreshes") >= 3);
+        assert_eq!(socket.recv(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            socket.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        f.mark("deny-refresh");
+        f.until(|| {
+            f.scheduler.get(waiting).unwrap().job.pending == Some(PendingReason::ArtifactMissing)
+        });
+        let other = f.submit("other", false);
+        f.until(|| f.state(other) == JobState::Running);
+        assert_eq!(f.scheduler.get(waiting).unwrap().job.bypasses, 0);
+    });
+}
+
+#[test]
+fn a_missing_snapshot_at_launch_invalidates_even_an_overlapping_refresh() {
+    run(|f| {
+        f.mark("deny-launch");
+        let job = f.submit("snapshot", true);
+        f.until(|| {
+            f.count("refreshes") == 1
+                && f.scheduler.get(job).unwrap().job.pending == Some(PendingReason::ArtifactMissing)
+        });
+        f.mark("release-stale");
+        let before = f.count("inspections");
+        f.until(|| f.count("inspections") >= before + 5 && f.count("refreshes") >= 2);
+        assert_eq!(f.state(job), JobState::Queued);
+        assert_eq!(f.scheduler.get(job).unwrap().attempts.len(), 1);
+        fs::remove_file(f.scheduler.directory.join("deny-launch")).unwrap();
+        fs::remove_file(f.scheduler.directory.join("deny-refresh")).unwrap();
+        f.until(|| f.state(job) == JobState::Running);
+    });
 }
 
 #[test]

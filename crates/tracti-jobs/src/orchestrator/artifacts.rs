@@ -240,6 +240,14 @@ impl Orchestrator {
     ) -> ApiResult<()> {
         let (records, nodes) = self.store.read(|db| Ok((db.records()?, db.nodes()?)))?;
         retain_current(fleet, &nodes);
+        if let Some(tasks) = &mut pending {
+            let queued: BTreeSet<_> = records
+                .iter()
+                .filter(|r| r.job.state == JobState::Queued)
+                .filter_map(|r| r.job.resolved.artifact.as_ref().map(|a| &a.sha256))
+                .collect();
+            tasks.staged.retain(|hash, _| queued.contains(hash));
+        }
         for record in &records {
             if self.stopping() {
                 break;
@@ -268,15 +276,13 @@ impl Orchestrator {
                     let Some(tasks) = &mut pending else {
                         return self.stage(node, hash);
                     };
-                    if let Some(result) = tasks.staged.remove(hash) {
-                        return result;
-                    }
+                    let last = tasks.staged.get(hash).copied();
                     let hash = hash.clone();
                     tasks.actions.insert(
                         Action::Stage(hash.clone()),
                         Box::new(move |q, n| q.stage(n, &hash)),
                     );
-                    Err(PendingReason::AwaitingTick)
+                    last.unwrap_or(Err(PendingReason::AwaitingTick))
                 });
             }
         }

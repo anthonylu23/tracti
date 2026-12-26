@@ -759,8 +759,11 @@ rename under `snapshots/`. The worker uses a separate lock per digest.
 
 A tick probes `HasArtifact` and sends missing archives through bounded
 `PutArtifact` calls. Start at most one transfer per eligible worker and
-digest per tick. On SSH, a later inventory pass takes the result of the
-background transfer. Image-only jobs can use the current inventory. Include
+digest per tick. For SSH, keep the last result for each queued digest on
+that enrollment while a background refresh runs. Wake the scheduler only
+when the snapshot becomes ready. A failed refresh replaces the old result.
+If Launch reports `ArtifactMissing`, clear readiness and discard any
+overlapping refresh result. Image-only jobs can use the current inventory. Include
 workers where draining current reservations would let the job fit.
 Select only workers that staged the snapshot. A failed or interrupted
 transfer on one worker leaves other staged workers eligible.

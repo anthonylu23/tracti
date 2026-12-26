@@ -36,8 +36,8 @@ pub(super) enum Action {
 type Outcome = Result<(), PendingReason>;
 type Task = Box<dyn FnOnce(&Orchestrator, &JobNode) -> Outcome + Send>;
 
-// Rebuild from current intents on each pass. Only work already started
-// survives to the next inventory, keyed by the enrollment generation.
+// Rebuild actions from current intents on each pass. Keep the last result
+// for queued snapshots on this enrollment while a refresh is in flight.
 #[derive(Default)]
 pub(super) struct Pending {
     pub(super) actions: BTreeMap<Action, Task>,
@@ -58,10 +58,17 @@ impl Pending {
 }
 
 #[cfg(target_os = "linux")]
+struct Active {
+    handle: std::thread::JoinHandle<Outcome>,
+    stale: bool,
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Maintenance {
     inventory: Option<(i64, std::sync::mpsc::Receiver<ApiResult<Sample>>)>,
-    active: BTreeMap<Action, std::thread::JoinHandle<Outcome>>,
+    active: BTreeMap<Action, Active>,
+    pending: Pending,
     last: Option<Action>,
 }
 
@@ -104,41 +111,46 @@ impl Maintenance {
         Ok(same.then_some(sample))
     }
 
-    fn poll(&mut self, have_sample: bool) -> Pending {
-        let mut pending = Pending::default();
-        for (key, handle) in std::mem::take(&mut self.active) {
-            if !handle.is_finished() || (!have_sample && matches!(key, Action::Stage(_))) {
-                self.active.insert(key, handle);
+    fn poll(&mut self) -> &mut Pending {
+        self.pending.actions.clear();
+        for (key, task) in std::mem::take(&mut self.active) {
+            if !task.handle.is_finished() {
+                self.active.insert(key, task);
                 continue;
             }
-            let result = handle.join().unwrap_or(Err(PendingReason::Unreachable));
+            let result = task
+                .handle
+                .join()
+                .unwrap_or(Err(PendingReason::Unreachable));
             if let Action::Stage(hash) = key {
-                pending.staged.insert(hash, result);
+                if !task.stale {
+                    self.pending.staged.insert(hash, result);
+                }
             } else if result.is_err() {
                 eprintln!("tracti jobs: worker action pending");
             }
         }
-        pending
+        &mut self.pending
     }
 
-    fn start(
-        &mut self,
-        owner: &Orchestrator,
-        node: &JobNode,
-        mut pending: Pending,
-    ) -> ApiResult<()> {
+    fn start(&mut self, owner: &Orchestrator, node: &JobNode) -> ApiResult<()> {
         // Rotate even if earlier requests fail immediately on every pass.
         const LIMIT: usize = 4;
+        let mut actions = std::mem::take(&mut self.pending.actions);
         let mut first = BTreeMap::new();
         if let Some(last) = &self.last {
-            first = pending.actions.split_off(last);
+            first = actions.split_off(last);
             if let Some(old) = first.remove(last) {
-                pending.actions.insert(last.clone(), old);
+                actions.insert(last.clone(), old);
             }
         }
-        let running = self.active.values().filter(|h| !h.is_finished()).count();
+        let running = self
+            .active
+            .values()
+            .filter(|t| !t.handle.is_finished())
+            .count();
         let mut slots = LIMIT - running;
-        for (key, task) in first.into_iter().chain(pending.actions) {
+        for (key, task) in first.into_iter().chain(actions) {
             if slots == 0 || owner.stopping() {
                 break;
             }
@@ -148,19 +160,26 @@ impl Maintenance {
             slots -= 1;
             let queue = Orchestrator(owner.0.clone());
             let route = node.clone();
-            let stage = matches!(key, Action::Stage(_));
+            let wake_on_success = matches!(&key, Action::Stage(hash)
+                if self.pending.staged.get(hash) != Some(&Ok(())));
             let handle = std::thread::Builder::new()
                 .name("jobs-action".into())
                 .spawn(move || {
                     let result = task(&queue, &route);
-                    if stage && result.is_ok() {
+                    if wake_on_success && result.is_ok() {
                         crate::host::wake(&queue.directory);
                     }
                     result
                 })
                 .map_err(ApiError::internal)?;
             self.last = Some(key.clone());
-            self.active.insert(key, handle);
+            self.active.insert(
+                key,
+                Active {
+                    handle,
+                    stale: false,
+                },
+            );
         }
         Ok(())
     }
@@ -371,6 +390,28 @@ impl Orchestrator {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn artifact_missing(&self, generation: i64, hash: String) {
+        let state = self
+            .remote
+            .maintenance
+            .lock()
+            .unwrap()
+            .get(&generation)
+            .cloned();
+        if let Some(state) = state {
+            let mut work = state.lock().unwrap();
+            // A concurrent presence check may predate the launch refusal.
+            // Let it finish in its own slot but discard the reply.
+            if let Some(task) = work.active.get_mut(&Action::Stage(hash.clone())) {
+                task.stale = true;
+            }
+            work.pending
+                .staged
+                .insert(hash, Err(PendingReason::ArtifactMissing));
+        }
+    }
+
     // Per-enrollment maintenance. No queue lock spans an agent reply.
     #[cfg(target_os = "linux")]
     fn sample_node(&self, node: &JobNode, removals: i64) -> ApiResult<Option<Sample>> {
@@ -390,7 +431,7 @@ impl Orchestrator {
             .entry(node.generation)
             .or_default()
             .clone();
-        // Only this generation's own sampling thread takes this lock.
+        // Dispatch and sampling are serialized on this enrollment.
         let mut work = state.lock().unwrap();
         if !self.ssh_link(node).check_route() {
             // Mark cancellations uncertain, with no additional SSH children.
@@ -402,16 +443,16 @@ impl Orchestrator {
             return self.inspect_node(node, true).map(Some);
         }
         let sample = work.inspect(self, node, removals)?;
-        let mut tasks = work.poll(sample.is_some());
-        self.retry_stops(Some(node), Some(&mut tasks))?;
-        self.expire(Some(node), true, Some(&mut tasks))?;
+        let tasks = work.poll();
+        self.retry_stops(Some(node), Some(tasks))?;
+        self.expire(Some(node), true, Some(tasks))?;
         let mut fleet = Fleet::new();
         if let Some(sample) = sample {
             fleet.insert(node.name.clone(), sample);
-            self.recover_forced(&mut fleet, Some(&mut tasks))?;
-            self.stage_queued(&mut fleet, Some(&mut tasks))?;
+            self.recover_forced(&mut fleet, Some(tasks))?;
+            self.stage_queued(&mut fleet, Some(tasks))?;
         }
-        work.start(self, node, tasks)?;
+        work.start(self, node)?;
         Ok(fleet.remove(&node.name))
     }
 

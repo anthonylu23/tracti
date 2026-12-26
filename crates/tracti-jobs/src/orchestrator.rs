@@ -877,6 +877,8 @@ impl Orchestrator {
                 continue;
             }
             let reply = Self::response(request_id, raw);
+            #[cfg(target_os = "linux")]
+            let mut missing = None;
             self.store.tx(|db| {
                 if !db.current(&node)? {
                     return Ok(());
@@ -885,6 +887,15 @@ impl Orchestrator {
                 let Some(mut record) = db.batch_record(id)? else {
                     return Ok(());
                 };
+                #[cfg(target_os = "linux")]
+                if matches!(reply, Err(PendingReason::ArtifactMissing)) {
+                    missing = record
+                        .job
+                        .resolved
+                        .artifact
+                        .as_ref()
+                        .map(|a| (node.generation, a.sha256.clone()));
+                }
                 // Classify the delivery even when cancellation owns the
                 // state transition and its Stop has not yet returned.
                 let result = match &reply {
@@ -939,6 +950,11 @@ impl Orchestrator {
                 }
                 observe(&db, &mut record, result, receipt, at)
             })?;
+            drop(_order);
+            #[cfg(target_os = "linux")]
+            if let Some((generation, hash)) = missing {
+                self.artifact_missing(generation, hash);
+            }
         }
         Ok(())
     }
