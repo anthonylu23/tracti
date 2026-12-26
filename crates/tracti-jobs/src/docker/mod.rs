@@ -42,6 +42,7 @@ pub struct DockerWorker {
 
 struct LogWindow {
     container: String,
+    exited: bool,
     offset: u64,
     data: LogChunk,
 }
@@ -427,15 +428,21 @@ impl Session<'_> {
             return self.cli().logs(owned, offset, limit, secrets);
         };
         let mut slot = slot.lock().unwrap();
-        if !secrets.is_empty() {
+        if !secrets.is_empty() || owned.container.unconfirmed_status.is_some() {
             *slot = None;
             return self.cli().logs(owned, offset, limit, secrets);
         }
+        // A live window can end before the container's last write.
+        let exited = owned.container.exit.is_some();
         if !slot.as_ref().is_some_and(|w| {
-            w.container == owned.id && offset == w.offset && offset < w.data.next_offset
+            w.container == owned.id
+                && w.exited == exited
+                && offset == w.offset
+                && offset < w.data.next_offset
         }) {
             *slot = Some(LogWindow {
                 container: owned.id.clone(),
+                exited,
                 offset,
                 data: self.cli().logs(owned, offset, 8 << 20, secrets)?,
             });

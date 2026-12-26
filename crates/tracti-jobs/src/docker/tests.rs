@@ -221,6 +221,44 @@ fn launch(job: u64, req: SubmitJob) -> AgentCommand {
 }
 
 #[test]
+fn session_reloads_the_log_from_the_last_offset_after_exit() {
+    let mut w = Arc::try_unwrap(common::worker()).ok().unwrap();
+    w.worker.log_window = Some(Default::default());
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(1, common::request("log"))).unwrap()
+    else {
+        panic!()
+    };
+    let attempt = container.attempt;
+    let read = |offset, limit| {
+        let AgentReply::Logs(chunk) = dispatch(
+            &w,
+            AgentCommand::Logs {
+                attempt,
+                offset,
+                limit,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        chunk
+    };
+    w.set_logs(attempt, b"one\ntwo\n".to_vec());
+    let first = read(0, 4);
+    assert_eq!(first.bytes, b"one\n");
+    assert!(!first.eof);
+
+    w.set_logs(attempt, b"one\ntwo\nlast\n".to_vec());
+    w.finish(attempt, 0);
+    let rest = read(first.next_offset, MAX_CHUNK_BYTES);
+    assert_eq!(rest.bytes, b"two\nlast\n");
+    assert_eq!(rest.total, Some(rest.next_offset));
+    assert!(rest.eof);
+}
+
+#[test]
 fn admission_brackets_available_memory_with_resident_samples() {
     for (first, last, accept) in [
         (Some(6), Some(0), false),

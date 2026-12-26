@@ -636,8 +636,9 @@ frame on a new session. Require the exact request id, protocol and frame
 size. A delayed reply for a previous request fails the next id check.
 All other operations use one exchange per child, including Launch,
 Stop, Fence and Collect. Locked agents can read ahead up to 8 MiB of
-sequential logs for jobs without secrets. Secret-bearing logs keep the
-individual screening path.
+sequential logs for jobs without secrets. On exit, read again from the
+requested offset because a live window can miss the last writes. Bypass
+the cache for unconfirmed states and for logs that need secret screening.
 
 ### Qualification boundary
 
