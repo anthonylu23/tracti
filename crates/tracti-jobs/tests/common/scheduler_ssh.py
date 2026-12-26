@@ -80,6 +80,9 @@ for line in sys.stdin:
             fail('failed')
         (root / f'{job}.container').unlink(missing_ok=True)
         reply = dict(stopped=dict(attempt=attempt, execution='started', oom_evidence='unknown'))
+    elif 'collect' in cmd:
+        record('collects')
+        reply = 'not_found' if (root / 'collect-not-found').exists() else 'collected'
     elif 'has_artifact' in cmd:
         present = (root / cmd['has_artifact']['sha256']).exists()
         if present:

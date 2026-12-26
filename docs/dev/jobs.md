@@ -598,7 +598,8 @@ and verify it again in the result transaction.
 delays only another try at that operation.** Keep the timers per handle
 and enrollment generation. Double the delay from one second up to 30
 seconds. The scheduler checks the route before first use and after an
-exchange fails without a reply. A refusal counts as a reply. Healthy
+exchange fails without a reply. A refusal or unexpected reply delays
+only that operation and does not trigger a route check. Healthy
 passes need no extra connection. To check the route, open one SSH
 connection to the agent and close stdin without sending a request.
 Allow five seconds for a successful exit. A failed check leaves
@@ -609,7 +610,11 @@ cannot authorize forced loss. Explicit Hello and loss probes remain fresh.
 Key Stop, Fence, Collect, Launch and Wait separately by attempt. Give
 Inspect its own timer. Track inventory pages by snapshot and offset,
 manifests by attempt, and reads by attempt, file where applicable and
-offset. Presence checks and upload chunks for one archive share a timer
+offset. Only the expected acknowledgement clears a timer. Stop and Fence
+must match the attempt, and Fence must also match the digest. A missing
+log, manifest or output is a final answer. A missing Collect record leaves
+cleanup unconfirmed and increases the retry delay.
+Presence checks and upload chunks for one archive share a timer
 by digest. Only confirmation of the complete tree clears its failures.
 A lost job reply alone says nothing about the route, even on SSH exit 255.
 

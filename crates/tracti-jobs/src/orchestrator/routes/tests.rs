@@ -288,6 +288,28 @@ fn a_missing_snapshot_at_launch_invalidates_even_an_overlapping_refresh() {
 }
 
 #[test]
+fn collect_not_found_backs_off_and_leaves_cleanup_unconfirmed() {
+    run(|f| {
+        let job = f.submit("cleanup", false);
+        f.until(|| f.state(job) == JobState::Running);
+        f.client.cancel(job).unwrap();
+        f.until(|| f.state(job) == JobState::Cancelled);
+        f.mark("collect-not-found");
+        // Advance just the retry clock. The peer still answers via real pipes.
+        let link = f.scheduler.ssh_link(&f.scheduler.nodes().unwrap()[0]);
+        let now = Instant::now();
+        for (seconds, expected) in [(0, 1), (1, 2), (2, 2), (3, 3)] {
+            *link.retry_time.lock().unwrap() = Some(now + Duration::from_secs(seconds));
+            for _ in 0..2 {
+                assert!(f.scheduler.remove(job).is_err());
+                assert_eq!(f.count("collects"), expected);
+            }
+        }
+        assert_eq!(f.state(job), JobState::Cancelled);
+    });
+}
+
+#[test]
 fn other_stops_complete_across_repeated_stop_failures() {
     run(|f| {
         let [bad, peers @ ..] = f.running();

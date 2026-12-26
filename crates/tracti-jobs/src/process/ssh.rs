@@ -310,6 +310,44 @@ impl Operation {
             HasArtifact { sha256 } | PutArtifact { sha256, .. } => Self::Upload(sha256.clone()),
         })
     }
+
+    // Only a matching acknowledgement completes an operation. The fence
+    // digest and final-chunk flag are request details, not separate timers.
+    fn completed(&self, command: &AgentCommand, result: &Reply) -> Option<bool> {
+        use AgentReply::*;
+        let Ok(response) = result else {
+            return Some(false);
+        };
+        Some(match (self, &response.reply) {
+            (Self::Enroll, Enrolled)
+            | (Self::Inspect, Inventory(_) | InventoryPage { .. })
+            | (Self::Page(..), InventoryPage { .. })
+            | (Self::Wait(_), NotFound)
+            | (Self::Collect(_), Collected)
+            | (Self::Logs(..), Logs(_) | NotFound | SecretWithheld)
+            | (Self::Manifest(_), NotFound | SecretWithheld)
+            | (Self::Output(..), OutputChunk(_) | NotFound | SecretWithheld) => true,
+            (Self::Manifest(id), OutputManifest(m)) => m.attempt == *id,
+            (Self::Launch(id), Launched { container, .. })
+            | (Self::Wait(id), Observed(container)) => container.attempt == *id,
+            (Self::Stop(id), Stopped { attempt, .. }) => attempt == id,
+            (
+                Self::Fence(id),
+                Fenced {
+                    attempt, digest, ..
+                },
+            ) => {
+                attempt == id
+                    && matches!(command, AgentCommand::Fence { digest: sent, .. } if digest == sent)
+            }
+            // A missing tree or intermediate chunk preserves the failure count.
+            (Self::Upload(_), Artifact { present: false }) => return None,
+            (Self::Upload(_), Artifact { present: true }) => {
+                !matches!(command, AgentCommand::PutArtifact { last: false, .. })
+            }
+            _ => false,
+        })
+    }
 }
 
 pub(crate) struct SshWorker {
@@ -317,6 +355,8 @@ pub(crate) struct SshWorker {
     sessions: Mutex<Vec<mpsc::SyncSender<Exchange>>>,
     failures: Mutex<BTreeMap<Operation, (u32, Instant)>>,
     route_check_due: AtomicBool,
+    #[cfg(test)]
+    pub(crate) retry_time: Mutex<Option<Instant>>,
 }
 
 impl SshWorker {
@@ -336,12 +376,22 @@ impl SshWorker {
             sessions: Mutex::default(),
             failures: Mutex::default(),
             route_check_due: AtomicBool::new(true),
+            #[cfg(test)]
+            retry_time: Mutex::default(),
         }
+    }
+
+    fn retry_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.retry_time.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
     }
 
     fn delayed(&self, key: &Operation) -> bool {
         let failures = self.failures.lock().unwrap();
-        let now = Instant::now();
+        let now = self.retry_now();
         // Only a fresh route check can reopen a failed route.
         (*key != Operation::Route && failures.contains_key(&Operation::Route))
             || failures.get(key).is_some_and(|(_, until)| now < *until)
@@ -353,7 +403,7 @@ impl SshWorker {
             failures.remove(&key);
             return;
         }
-        let now = Instant::now();
+        let now = self.retry_now();
         // Discard old attempt, page and file keys once retries have ceased.
         failures.retain(|k, (_, until)| {
             *k == Operation::Route || now < *until + Duration::from_secs(30)
@@ -481,20 +531,10 @@ impl SshWorker {
         if result.is_err() {
             self.route_check_due.store(true, Ordering::Release);
         }
-        if let Some(key) = key {
-            // Presence checks and intermediate chunks do not complete an
-            // upload. Preserve its failure count until the tree is ready.
-            match result.as_ref().map(|r| &r.reply) {
-                Ok(AgentReply::Artifact { present: false }) => (),
-                Err(_)
-                | Ok(
-                    AgentReply::Refused(_)
-                    | AgentReply::Invalid
-                    | AgentReply::StorageFull
-                    | AgentReply::OutputCleanupFailed { .. },
-                ) => self.record(key, false),
-                Ok(_) => self.record(key, true),
-            }
+        if let Some(key) = key
+            && let Some(success) = key.completed(&request.command, &result)
+        {
+            self.record(key, success);
         }
         result
     }
@@ -504,8 +544,7 @@ impl SshWorker {
 mod tests {
     use super::*;
 
-    #[test]
-    fn maintenance_backoff_leaves_inspect_and_pages_available() {
+    fn peer() -> Option<(tempfile::TempDir, SshWorker)> {
         use std::os::unix::fs::PermissionsExt;
         // Isolate the SSH override from other tests. Only the child issues calls.
         let dir = tempfile::tempdir().unwrap();
@@ -525,8 +564,21 @@ for line in sys.stdin:
         reply = dict(inventory=dict(capabilities=caps, evidence=host, containers=[]))
     elif "inventory_page" in op:
         reply = dict(inventory_page=dict(snapshot="a"*64, offset=0, total=1, bytes="YQ=="))
-    else:
+    elif "logs" in op:
+        reply = "not_found"
+    elif "has_artifact" in op:
+        reply = "collected"
+    elif "put_artifact" in op:
+        reply = dict(artifact=dict(present=True))
+    elif next(iter(op.values()))["attempt"]["job"] == 1:
         sys.exit(1)
+    elif "stop" in op:
+        reply = dict(stopped=dict(attempt=dict(job=1, number=1), execution="unknown", oom_evidence="unknown"))
+    elif "fence" in op:
+        reply = dict(fenced=dict(attempt=op["fence"]["attempt"], digest="b"*64,
+                                 execution="unknown", oom_evidence="unknown"))
+    else:
+        reply = dict(artifact=dict(present=False))
     print(json.dumps(dict(protocol=1, request_id=req["request_id"], reply=reply)), flush=True)
 "#,
             )
@@ -541,7 +593,7 @@ for line in sys.stdin:
                     .unwrap()
                     .success()
             );
-            return;
+            return None;
         }
         assert_eq!(
             std::env::var_os("TRACTI_SSH"),
@@ -550,12 +602,32 @@ for line in sys.stdin:
         let key = dir.path().join(KEY);
         std::fs::write(&key, b"synthetic").unwrap();
         std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let worker = SshWorker::new(dir.path(), "user@box", Arc::default(), None);
+        *worker.retry_time.lock().unwrap() = Some(Instant::now());
+        Some((dir, worker))
+    }
+
+    fn send(worker: &SshWorker, command: AgentCommand) -> Result<AgentReply, TransportError> {
+        worker
+            .call(AgentRequest {
+                protocol: JOBS_AGENT_PROTOCOL,
+                controller_id: "owner".into(),
+                worker_id: Some("box".into()),
+                request_id: 42,
+                command,
+            })
+            .map(|r| r.reply)
+    }
+
+    #[test]
+    fn maintenance_backoff_leaves_inspect_and_pages_available() {
+        let Some((_dir, worker)) = peer() else { return };
+        let call = |cmd| send(&worker, cmd);
         let attempt = AttemptId {
             job: JobId(1),
             number: 1,
         };
         let digest = "a".repeat(64);
-        let worker = SshWorker::new(dir.path(), "user@box", Arc::default(), None);
         for failed in [
             AgentCommand::Collect {
                 attempt,
@@ -572,17 +644,6 @@ for line in sys.stdin:
                 grace_period: 0,
             },
         ] {
-            let call = |command| {
-                worker
-                    .call(AgentRequest {
-                        protocol: JOBS_AGENT_PROTOCOL,
-                        controller_id: "owner".into(),
-                        worker_id: Some("box".into()),
-                        request_id: 42,
-                        command,
-                    })
-                    .map(|r| r.reply)
-            };
             assert_eq!(call(failed.clone()), Err(TransportError::Lost));
             let sample = call(AgentCommand::Inspect);
             assert!(
@@ -597,6 +658,63 @@ for line in sys.stdin:
                 Ok(AgentReply::InventoryPage { .. })
             ));
             assert_eq!(call(failed), Err(TransportError::NotSent));
+        }
+    }
+
+    #[test]
+    fn unexpected_replies_delay_only_the_failed_operation() {
+        let Some((_dir, worker)) = peer() else { return };
+        assert!(worker.check_route());
+        let call = |cmd| send(&worker, cmd);
+        let attempt = AttemptId {
+            job: JobId(2),
+            number: 1,
+        };
+        let digest = "a".repeat(64);
+        for command in [
+            AgentCommand::Stop {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            },
+            AgentCommand::Fence {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            },
+            AgentCommand::Collect {
+                attempt,
+                digest: digest.clone(),
+            },
+            AgentCommand::HasArtifact { sha256: digest },
+            AgentCommand::PutArtifact {
+                sha256: "c".repeat(64),
+                bytes: vec![1],
+                offset: 0,
+                last: false,
+            },
+        ] {
+            call(command.clone()).unwrap();
+            assert_eq!(
+                call(command.clone()),
+                Err(TransportError::NotSent),
+                "{command:?}"
+            );
+            assert!(!worker.route_check_due.load(Ordering::Acquire));
+            assert!(matches!(
+                call(AgentCommand::Inspect),
+                Ok(AgentReply::Inventory(_))
+            ));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                call(AgentCommand::Logs {
+                    attempt,
+                    offset: 0,
+                    limit: 1
+                }),
+                Ok(AgentReply::NotFound)
+            );
         }
     }
 
