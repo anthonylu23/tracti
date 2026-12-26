@@ -658,8 +658,9 @@ impl Orchestrator {
                     });
                     observe(&db, record, observation, None, now)?;
                 }
-                // Reconcile healthy neighbors first. A retained, unconfirmed
-                // row no longer has a reservation to bound its resource use.
+                // Reconcile other jobs first. A retained unconfirmed row or
+                // a live container with a pending fence after forced loss
+                // can consume resources without a reservation.
                 if unreserved {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
