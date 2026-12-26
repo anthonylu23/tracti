@@ -577,6 +577,11 @@ five seconds to finish. Each request has ten seconds for headers,
 including idle time since the previous response, and another ten seconds
 for the body. A denial closes the connection.
 
+The server can check up to 48 remote identities at once. Those checks
+share a three-second deadline per request for Tailscale status and
+WhoIs. They leave queue and worker request slots free for verified
+clients. Loopback requests need the bearer and skip the identity lookup.
+
 To replace a disclosed bearer, run `tracti jobs token --rotate` and
 register the new line on each trusted client. The pin stays the same.
 The server rereads the bearer about every 100 ms and stops accepting a

@@ -582,6 +582,11 @@ fn failed_bearers_do_not_read_the_token_on_request_threads() {
             403
         );
     }
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        0,
+        "wrong bearer reached WhoIs"
+    );
     assert!(
         f.raw("GET", "jobs", OWNER, &auth(), "")
             .1
@@ -594,6 +599,66 @@ fn failed_bearers_do_not_read_the_token_on_request_threads() {
             .iter()
             .all(|name| name == "jobs-credential")
     );
+}
+
+#[tokio::test]
+async fn pending_identity_checks_leave_the_queue_available_to_the_owner() {
+    let (entered, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let routes = JobRoutes::new(
+        "server".into(),
+        Some(Arc::new(move |ip| {
+            if ip == OWNER.parse::<IpAddr>().unwrap() {
+                return identity(ip);
+            }
+            let (release, wait) = mpsc::channel::<()>();
+            entered.send(release).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            None
+        })),
+    );
+    assert!(routes.enable(
+        Arc::new(Stub {
+            empty: true,
+            ..Default::default()
+        }),
+        || Some(TOKEN)
+    ));
+    let app = routes.clone().router(Arc::new(vec![]));
+    let request = |ip: &str| {
+        Request::builder()
+            .uri(routes::JOBS)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
+            .extension(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 1234)))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..PER_PEER {
+        requests.spawn(app.clone().oneshot(request("192.0.2.20")));
+    }
+    let mut checks = Vec::new();
+    for _ in 0..PER_PEER {
+        checks.push(
+            tokio::time::timeout(Duration::from_secs(2), pending.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(routes.0.permits.available_permits(), QUEUE);
+    assert_eq!(
+        routes.0.identities.available_permits(),
+        QUEUE + WORKERS - PER_PEER
+    );
+    for owner in ["127.0.0.1", OWNER] {
+        let reply = app.clone().oneshot(request(owner)).await.unwrap();
+        assert_eq!(reply.status(), 200);
+    }
+    drop(checks);
+    while let Some(reply) = requests.join_next().await {
+        assert_eq!(reply.unwrap().unwrap().status(), 403);
+    }
 }
 
 #[tokio::test]
