@@ -917,6 +917,17 @@ impl Record {
         Ok(())
     }
 
+    pub fn finish_cancel(&mut self, outcome: AttemptState) -> ApiResult<()> {
+        // A lost Stop can leave the attempt uncertain while the job
+        // still owns cancellation. Restore that intent before closing it.
+        if let Some(a) = self.attempts.last_mut()
+            && a.state == AttemptState::Uncertain
+        {
+            a.state = attempt_transition(a.state, AttemptState::CancelRequested)?;
+        }
+        self.change(JobState::Cancelled, outcome)
+    }
+
     pub fn change(&mut self, job: JobState, attempt: AttemptState) -> ApiResult<()> {
         let a = self
             .attempts

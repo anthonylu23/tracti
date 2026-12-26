@@ -526,9 +526,7 @@ impl Orchestrator {
                 {
                     match record.job.state {
                         JobState::Dispatching => record.not_sent(PendingReason::AwaitingTick)?,
-                        JobState::CancelRequested => {
-                            record.change(JobState::Cancelled, AttemptState::NotSent)?
-                        }
+                        JobState::CancelRequested => record.finish_cancel(AttemptState::NotSent)?,
                         _ => continue,
                     }
                     db.save(&record, (self.clock)(), record.job.pending)?;
@@ -956,12 +954,7 @@ impl Orchestrator {
                     db.record_timing(&mut current, timing)?;
                     return Ok(current.job);
                 }
-                // A previous lost stop reply may have left the observation
-                // uncertain. The job retains the durable cancellation intent.
-                if a.state == AttemptState::Uncertain {
-                    a.state = crate::attempt_transition(a.state, AttemptState::CancelRequested)?;
-                }
-                current.change(JobState::Cancelled, AttemptState::Cancelled)?;
+                current.finish_cancel(AttemptState::Cancelled)?;
                 db.save_observation(&mut current, now, timing)?;
             } else if owns_state && a.state != AttemptState::Uncertain {
                 a.state = crate::attempt_transition(a.state, AttemptState::Uncertain)?;
@@ -1506,7 +1499,7 @@ impl JobsApi for Orchestrator {
             if let Some(a) = record.active()
                 && db.take_delivery(a.id)?
             {
-                record.change(JobState::Cancelled, AttemptState::NotSent)?;
+                record.finish_cancel(AttemptState::NotSent)?;
             } else if pending {
                 return Ok((record, false));
             }

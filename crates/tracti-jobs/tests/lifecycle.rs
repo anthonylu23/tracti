@@ -869,33 +869,40 @@ fn cancellation_consumes_an_unsent_reservation_before_batch_delivery() {
 
 #[test]
 fn restored_unsent_proof_completes_pending_cancellation_on_restart() {
-    let (dir, w, f, q) = setup();
-    let id = q.submit(&request("cancel")).unwrap().id;
-    let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_requeue BEFORE UPDATE ON jobs WHEN NEW.state LIKE '%queued%' BEGIN SELECT RAISE(FAIL,'synthetic requeue error'); END;").unwrap();
-    f.spawn_failure.store(true, SeqCst);
-    assert!(q.tick().is_err());
-    assert_eq!(w.starts(), 0);
-    drop(q);
-    // A cancellation committed before a proven pre-write failure restored
-    // its marker, then the scheduler crashed before batch cleanup.
-    db.execute_batch(
-        r#"DROP TRIGGER fail_requeue;
-        UPDATE jobs SET state='"cancel_requested"';
-        UPDATE attempts SET state='"cancel_requested"';"#,
-    )
-    .unwrap();
-    w.set_online(false);
-    let q = Orchestrator::open(
-        dir.path(),
-        settings(),
-        [("node".into(), w as Arc<dyn Worker>)].into(),
-        clock(),
-    )
-    .unwrap();
-    q.tick().unwrap();
-    let d = q.get(id).unwrap();
-    assert_eq!(d.job.state, JobState::Cancelled);
-    assert_eq!(d.attempts[0].state, AttemptState::NotSent);
-    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
+    for state in [AttemptState::CancelRequested, AttemptState::Uncertain] {
+        let (dir, w, f, q) = setup();
+        let id = q.submit(&request("cancel")).unwrap().id;
+        let db = rusqlite::Connection::open(dir.path().join("jobs.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_requeue BEFORE UPDATE ON jobs WHEN NEW.state LIKE '%queued%' BEGIN SELECT RAISE(FAIL,'synthetic requeue error'); END;").unwrap();
+        f.spawn_failure.store(true, SeqCst);
+        assert!(q.tick().is_err());
+        assert_eq!(w.starts(), 0);
+        drop(q);
+        // A cancellation committed before a proven pre-write failure restored
+        // its marker, then the scheduler crashed before batch cleanup.
+        db.execute_batch(
+            r#"DROP TRIGGER fail_requeue;
+        UPDATE jobs SET state='"cancel_requested"';"#,
+        )
+        .unwrap();
+        // A concurrent local Stop might already have lost its reply.
+        db.execute(
+            "UPDATE attempts SET state=?",
+            [serde_json::to_string(&state).unwrap()],
+        )
+        .unwrap();
+        w.set_online(false);
+        let q = Orchestrator::open(
+            dir.path(),
+            settings(),
+            [("node".into(), w as Arc<dyn Worker>)].into(),
+            clock(),
+        )
+        .unwrap();
+        q.tick().unwrap();
+        let d = q.get(id).unwrap();
+        assert_eq!(d.job.state, JobState::Cancelled);
+        assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+        assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
+    }
 }
