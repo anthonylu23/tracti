@@ -28,6 +28,17 @@ impl Worker for Observed {
     fn call(&self, req: AgentRequest) -> Result<AgentResponse, TransportError> {
         if matches!(req.command, AgentCommand::Launch(_)) {
             if self.1.spawn_failure.swap(false, SeqCst) {
+                if let Some(pause) = self
+                    .1
+                    .pause
+                    .lock()
+                    .unwrap()
+                    .take_if(|p| p.kind == "prewrite")
+                {
+                    pause.ready.send(()).unwrap();
+                    pause.resume.recv().unwrap();
+                    return Err(TransportError::NotSent);
+                }
                 return Err(TransportError::Unreachable);
             }
             if self.1.evictions.load(SeqCst) > 0 {
@@ -905,4 +916,39 @@ fn restored_unsent_proof_completes_pending_cancellation_on_restart() {
         assert_eq!(d.attempts[0].state, AttemptState::NotSent);
         assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
     }
+}
+
+#[test]
+fn cancellation_after_claim_uses_prewrite_proof_even_if_the_worker_stays_offline() {
+    let (dir, w, faults, q) = setup();
+    let open = || {
+        Orchestrator::open(
+            dir.path(),
+            settings(),
+            [("node".into(), w.clone() as Arc<dyn Worker>)].into(),
+            clock(),
+        )
+        .unwrap()
+    };
+    let api = open().serving();
+    let id = api.submit(&request("prewrite")).unwrap().id;
+    faults.spawn_failure.store(true, SeqCst);
+    let (ready, resume) = pause(&faults, "prewrite");
+    std::thread::scope(|scope| {
+        let tick = scope.spawn(|| q.tick());
+        ready.recv().unwrap();
+        w.set_online(false);
+        let intent = api.cancel(id);
+        resume.send(()).unwrap();
+        assert_eq!(intent.unwrap().state, JobState::CancelRequested);
+        tick.join().unwrap().unwrap();
+    });
+    drop(q);
+    let q = open();
+    q.tick().unwrap();
+    let d = api.get(id).unwrap();
+    assert_eq!(w.starts(), 0);
+    assert_eq!(d.job.state, JobState::Cancelled);
+    assert_eq!(d.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(q.nodes().unwrap()[0].reserved.as_ref().unwrap().cpus, 0);
 }

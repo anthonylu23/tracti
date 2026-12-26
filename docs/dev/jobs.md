@@ -869,7 +869,9 @@ while its dispatch is current.
   and delivery compete for the exact attempt's unsent row under the writer
   lock. If cancellation consumes it, mark the attempt not sent and the job
   cancelled together. Recovery does the same for a pending cancellation
-  with restored proof of non-delivery. Otherwise commit cancel intent
+  with restored proof of non-delivery. If the transport proves non-delivery
+  after cancellation has committed, finish that exact attempt as not sent
+  and the job as cancelled in the reply transaction. Otherwise commit cancel intent
   first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
   A matching stop acknowledgement saves the confirmed start and exit

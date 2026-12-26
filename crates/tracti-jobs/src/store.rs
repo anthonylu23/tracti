@@ -339,6 +339,28 @@ impl Db<'_> {
         )? == 1)
     }
 
+    // Both an unclaimed delivery marker and a proven pre-write failure
+    // exclude execution. Cancellation can race the transport after claim.
+    pub fn finish_unsent(
+        &self,
+        id: AttemptId,
+        at: DateTime<Utc>,
+        reason: PendingReason,
+    ) -> Result<()> {
+        let Some(mut record) = self.batch_record(id.job)? else {
+            return Ok(());
+        };
+        if record.active().is_none_or(|a| a.id != id) {
+            return Ok(());
+        }
+        match record.job.state {
+            JobState::Dispatching => record.not_sent(reason)?,
+            JobState::CancelRequested => record.finish_cancel(AttemptState::NotSent)?,
+            _ => return Ok(()),
+        }
+        self.save(&record, at, record.job.pending)
+    }
+
     pub fn unsent(&self) -> Result<Vec<AttemptId>> {
         let mut stmt = self.0.prepare("SELECT job,number FROM unsent")?;
         let mut rows = stmt.query([])?;

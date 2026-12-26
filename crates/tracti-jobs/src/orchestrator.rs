@@ -522,16 +522,7 @@ impl Orchestrator {
                     continue;
                 }
                 db.take_delivery(id)?;
-                if let Some(mut record) = db.batch_record(id.job)?
-                    && record.active().is_some_and(|a| a.id == id)
-                {
-                    match record.job.state {
-                        JobState::Dispatching => record.not_sent(PendingReason::AwaitingTick)?,
-                        JobState::CancelRequested => record.finish_cancel(AttemptState::NotSent)?,
-                        _ => continue,
-                    }
-                    db.save(&record, (self.clock)(), record.job.pending)?;
-                }
+                db.finish_unsent(id, (self.clock)(), PendingReason::AwaitingTick)?;
             }
             Ok(())
         })
@@ -837,15 +828,8 @@ impl Orchestrator {
                 Err(TransportError::Unreachable | TransportError::NotSent)
             ) {
                 batch.known_unsent.lock().unwrap().insert(attempt);
-                self.store.tx(|db| {
-                    if let Some(mut record) = db.batch_record(id)?
-                        && dispatching(&record, attempt)
-                    {
-                        record.not_sent(PendingReason::Unreachable)?;
-                        db.save(&record, (self.clock)(), record.job.pending)?;
-                    }
-                    Ok(())
-                })?;
+                self.store
+                    .tx(|db| db.finish_unsent(attempt, at, PendingReason::Unreachable))?;
                 batch.known_unsent.lock().unwrap().remove(&attempt);
                 continue;
             }
