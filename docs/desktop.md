@@ -193,8 +193,10 @@ shown, and with Refresh: one listing of the active jobs and the latest
 finished ones, plus the nodes. Only an older orchestrator, whose listing
 lacks summaries, costs a request per running or finished row. When the orchestrator stops answering, the last
 board stays, marked stale, under the error. While another view is
-shown, the app still checks the open job's state until it finishes.
-The same log reads and retry limits apply in the background.
+shown, the app checks the open job every 5 seconds until it finishes,
+even if it is still queued or the worker withholds the log. The board
+waits until you return. The same log reads and retry limits apply in
+the background.
 
 ## Keys
 
