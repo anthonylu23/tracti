@@ -613,7 +613,7 @@ A lost job reply alone says nothing about the route, even on SSH exit 255.
 
 Once a production scheduler sees SSH, poll each enrollment independently
 with one fleet-wide grace of at most 40 ms for new work. Keep one
-inspection in flight with its original event boundary and removal count.
+inspection in flight with its original event sequence and worker attempt IDs.
 After the initial inventory, a slow inspection can span passes while
 stops, requested fences and collections proceed. On each SSH worker
 run up to four background operations for these actions, forced fence
@@ -840,8 +840,13 @@ Each tick recovers unsent reservations outside active delivery batches.
 Retry stops, run due collections, inspect workers including exited
 containers and recover forced fences. In a distributed queue the worker
 task checks which snapshots to stage with its inspection. Otherwise stage after
-reconciliation. If the number of removed job tombstones changed during
-inspection, discard the sample and retry on the next wake or tick.
+reconciliation. At the start of each inspection, record the worker's
+attempt IDs and the page limit they allow. Removal deletes the attempts.
+If a sample still lists one of those attempts after its job was removed,
+discard only that worker's sample and retry on the next wake or tick.
+Otherwise the container would look like an orphan and could make healthy
+jobs on the worker uncertain. Unrelated removals leave the sample usable.
+A container already unknown at the start still conflicts.
 Reconcile outstanding attempts and re-read the queue, enrollment
 generations, drain status and reservations before choosing placements in
 stable order. A snapshot job earns bypass protection only on nodes

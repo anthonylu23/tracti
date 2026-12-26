@@ -1,7 +1,7 @@
 //! Deterministic placement over one inventory snapshot plus durable reservations.
 use crate::{
     Held, admit,
-    store::{Cursors, Record},
+    store::{Cursors, InventoryBoundary, Record},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -14,7 +14,7 @@ pub(crate) type Fleet = BTreeMap<String, Sample>;
 pub(crate) struct Sample {
     pub received: Option<chrono::DateTime<chrono::Utc>>,
     pub generation: i64,
-    pub sequence: i64,
+    pub boundary: InventoryBoundary,
     pub inventory: Result<Inventory, PendingReason>,
     // Shared with this sample's deliveries for the pre-send reservation check.
     pub unconfirmed: Arc<BTreeSet<AttemptId>>,

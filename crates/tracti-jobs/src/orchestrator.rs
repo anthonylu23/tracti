@@ -315,6 +315,7 @@ impl Orchestrator {
     fn inspect_reply(
         &self,
         node: &JobNode,
+        limit: u64,
     ) -> Result<(AgentReply, Receipt, std::sync::MutexGuard<'_, ()>), PendingReason> {
         use PendingReason::ProtocolMismatch;
         let first = self.timed_call(node, AgentCommand::Inspect)?;
@@ -330,10 +331,6 @@ impl Orchestrator {
         // Release receipt ordering between requests. Only the final page
         // can complete an observation. Keep the original event boundary.
         drop(first.2);
-        let limit = self
-            .store
-            .read(|db| db.inventory_limit(&node.worker_id))
-            .map_err(|_| PendingReason::Unreachable)?;
         if !crate::input::valid_digest(&snapshot)
             || bytes.len() != INVENTORY_PAGE_BYTES
             || total <= bytes.len() as u64
@@ -384,8 +381,10 @@ impl Orchestrator {
     fn inspect_node(&self, node: &JobNode, scheduling: bool) -> ApiResult<Sample> {
         // Another node may have been slow. Only acknowledgements after
         // this node's own boundary can explain a stale running observation.
-        let sequence = self.store.read(|db| db.event_sequence())?;
-        let result = self.inspect_reply(node);
+        let boundary = self
+            .store
+            .read(|db| db.inventory_boundary(&node.worker_id))?;
+        let result = self.inspect_reply(node, boundary.limit);
         let (inventory, timing) = match result {
             Ok((AgentReply::Inventory(i), receipt, order))
                 if i.capabilities.worker_id == node.worker_id =>
@@ -397,7 +396,7 @@ impl Orchestrator {
         };
         let received = timing.as_ref().map(|(receipt, _)| receipt.received);
         // A fleet sample can be delayed, superseded by a post-fence
-        // refresh, or discarded after an unrelated removal. Record each
+        // refresh, or discarded after a sampled job is removed. Record each
         // scheduler receipt before any of those operations. Plan is read-only.
         if scheduling
             && let (Ok(inv), Some((receipt, _order))) = (&inventory, timing)
@@ -440,7 +439,7 @@ impl Orchestrator {
             unconfirmed: Arc::new(unconfirmed),
             received,
             generation: node.generation,
-            sequence,
+            boundary,
             inventory,
             blocked: None,
             artifacts: BTreeMap::new(),
@@ -496,7 +495,7 @@ impl Orchestrator {
                         unconfirmed: Default::default(),
                         received: None,
                         generation: node.generation,
-                        sequence: 0,
+                        boundary: Default::default(),
                         inventory: Err(PendingReason::Unreachable),
                         blocked: None,
                         artifacts: BTreeMap::new(),
@@ -559,9 +558,8 @@ impl Orchestrator {
         if self.stopping() {
             return Ok(());
         }
-        let removals = self.store.read(|db| db.removals())?;
         let mut fleet = if parallel {
-            self.tick_inventory(removals)?
+            self.tick_inventory()?
         } else {
             self.inspect(None)?
         };
@@ -572,15 +570,22 @@ impl Orchestrator {
             return Ok(());
         }
         let now = (self.clock)();
-        let reconciled = self.store.tx(|db| {
-            // rm can delete an attempt after Docker sampled its container.
-            // Discard this sample. The wake or next tick takes a fresh one.
-            if db.removals()? != removals {
-                return Ok(false);
-            }
+        self.store.tx(|db| {
             let mut nodes = db.nodes()?;
             retain_current(&mut fleet, &nodes);
             let mut records = db.records()?;
+            // A removed attempt can look like an orphan in an older
+            // inventory. Retry only the sample that still contains it.
+            fleet.retain(|_, sample| {
+                !sample.inventory.as_ref().is_ok_and(|inv| {
+                    inv.containers.iter().any(|c| {
+                        sample.boundary.attempts.contains(&c.attempt)
+                            && records
+                                .binary_search_by_key(&c.attempt.job, |r| r.job.id)
+                                .is_err()
+                    })
+                })
+            });
             for node in &mut nodes {
                 let Some(sample) = fleet.get_mut(&node.name) else {
                     continue;
@@ -627,7 +632,7 @@ impl Orchestrator {
                             })
                             .collect(),
                     });
-                    let stopped = db.stopped_since(sample.sequence)?;
+                    let stopped = db.stopped_since(sample.boundary.sequence)?;
                     match schedule::check_inventory(inv, &records, &stopped) {
                         Ok(found) => unreserved = found,
                         Err(reason) => sample.blocked = Some(reason),
@@ -670,9 +675,9 @@ impl Orchestrator {
                     sample.blocked = Some(PendingReason::InventoryConflict);
                 }
             }
-            Ok(true)
+            Ok(())
         })?;
-        if !reconciled || self.stopping() {
+        if self.stopping() {
             return Ok(());
         }
         if !parallel {
@@ -1513,7 +1518,7 @@ impl JobsApi for Orchestrator {
             let records = db.records()?;
             for sample in fleet.values_mut() {
                 if let Ok(inv) = &sample.inventory {
-                    let stopped = db.stopped_since(sample.sequence)?;
+                    let stopped = db.stopped_since(sample.boundary.sequence)?;
                     let missing = records
                         .iter()
                         .filter_map(Record::active)

@@ -43,6 +43,11 @@ for line in sys.stdin:
                 rows.append(json.loads(path.read_text()))
             except FileNotFoundError:
                 pass  # A concurrent stop removed it.
+        if (root / 'pause-replies').exists():
+            record('sampled')
+            number = len((root / 'sampled').read_text().splitlines())
+            while not (root / f'reply-{number}').exists():
+                time.sleep(.01)
         reply = dict(inventory=dict(capabilities=caps, evidence=host, containers=rows))
     elif 'launch' in cmd and (root / 'deny-launch').exists():
         (root / 'deny-refresh').touch()

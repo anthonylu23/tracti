@@ -169,30 +169,40 @@ pub(crate) struct Observation {
     pub exit: Option<ExitStatus>,
 }
 
+#[derive(Default)]
+pub(crate) struct InventoryBoundary {
+    pub sequence: i64,
+    pub attempts: BTreeSet<AttemptId>,
+    pub limit: u64,
+}
+
 impl Db<'_> {
-    pub fn removals(&self) -> Result<i64> {
-        Ok(self
+    // Capture the attempt identities and page allowance together. Removal
+    // during Inspect must not shrink the limit for a frozen inventory.
+    pub fn inventory_boundary(&self, worker: &str) -> Result<InventoryBoundary> {
+        let sequence = self
             .0
-            .query_one("SELECT count(*) FROM jobs WHERE removed=1", [], |r| {
-                r.get(0)
-            })?)
-    }
-
-    // Bound reassembly by local state, not a worker-supplied size. Reserve
-    // two frames for capabilities and evidence, then the exact reservation
-    // plus 1 KiB for each attempt's identity, timestamps and status.
-    pub fn inventory_limit(&self, worker: &str) -> Result<u64> {
-        let extra: i64 = self.0.query_one(
-            "SELECT coalesce(sum(1024+length(CAST(reservation AS BLOB))),0) FROM attempts WHERE worker_id=?",
-            [worker], |r| r.get(0)
+            .query_one("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
+        let mut stmt = self.0.prepare(
+            "SELECT job,number,length(CAST(reservation AS BLOB)) FROM attempts WHERE worker_id=?",
         )?;
-        Ok(u64::try_from(extra)? + 2 * MAX_FRAME_BYTES as u64)
-    }
-
-    pub fn event_sequence(&self) -> Result<i64> {
-        Ok(self
-            .0
-            .query_one("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?)
+        let mut rows = stmt.query([worker])?;
+        let mut attempts = BTreeSet::new();
+        // Two frames for capabilities and evidence, plus the reservation
+        // and 1 KiB for each attempt's identity, timestamps and status.
+        let mut limit = 2 * MAX_FRAME_BYTES as u64;
+        while let Some(row) = rows.next()? {
+            attempts.insert(AttemptId {
+                job: JobId(row.get::<_, i64>(0)?.try_into()?),
+                number: row.get(1)?,
+            });
+            limit += 1024 + u64::try_from(row.get::<_, i64>(2)?)?;
+        }
+        Ok(InventoryBoundary {
+            sequence,
+            attempts,
+            limit,
+        })
     }
 
     pub fn stopped_since(&self, sequence: i64) -> Result<BTreeSet<AttemptId>> {

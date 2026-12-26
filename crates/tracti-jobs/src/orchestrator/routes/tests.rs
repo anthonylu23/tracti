@@ -334,7 +334,7 @@ fn a_healthy_link_costs_one_connection_per_inspection_after_the_first_check() {
     run(|f| {
         let node = &f.scheduler.nodes().unwrap()[0];
         let inspect = || {
-            let sample = f.scheduler.sample_node(node, 0).unwrap().unwrap();
+            let sample = f.scheduler.sample_node(node).unwrap().unwrap();
             assert!(sample.inventory.is_ok());
         };
         for pass in 1..=5 {
@@ -390,6 +390,39 @@ fn an_offline_worker_costs_one_connection_per_retry_window() {
         assert!(
             jobs.iter()
                 .all(|&job| f.state(job) == JobState::CancelRequested)
+        );
+    });
+}
+
+#[test]
+fn removing_queued_jobs_during_ssh_inspection_does_not_delay_exits() {
+    run(|f| {
+        let [job, ..] = f.running();
+        let path = f.scheduler.directory.join("1.container");
+        let mut row: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        row["exit"] = serde_json::json!({
+            "code": 0, "oom": false, "finished_at": "2026-12-20T00:00:01Z"
+        });
+        fs::write(path, serde_json::to_vec(&row).unwrap()).unwrap();
+        f.mark("pause-replies");
+        f.until(|| f.count("sampled") == 1);
+        for key in ["cancel-a", "cancel-b"] {
+            let other = f.submit(key, false);
+            f.client.cancel(other).unwrap();
+            f.client.remove(other).unwrap();
+            f.scheduler.tick().unwrap();
+        }
+        f.mark("reply-1");
+        // No subsequent sample can supply the exit.
+        f.until(|| f.count("sampled") == 2);
+        assert_eq!(f.state(job), JobState::Succeeded);
+        assert_eq!(
+            f.scheduler.nodes().unwrap()[0]
+                .reserved
+                .as_ref()
+                .unwrap()
+                .cpus,
+            3
         );
     });
 }

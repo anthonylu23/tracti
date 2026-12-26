@@ -15,10 +15,7 @@ pub(super) struct Remote {
 }
 
 #[cfg(target_os = "linux")]
-struct Inspection {
-    removals: i64,
-    result: std::sync::mpsc::Receiver<ApiResult<Option<Sample>>>,
-}
+type Inspection = std::sync::mpsc::Receiver<ApiResult<Option<Sample>>>;
 #[cfg(target_os = "linux")]
 struct InFlight {
     ids: Vec<AttemptId>,
@@ -66,7 +63,8 @@ struct Active {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Maintenance {
-    inventory: Option<(i64, std::sync::mpsc::Receiver<ApiResult<Sample>>)>,
+    inventory: Option<std::sync::mpsc::Receiver<ApiResult<Sample>>>,
+    route_lost: bool,
     active: BTreeMap<Action, Active>,
     pending: Pending,
     last: Option<Action>,
@@ -75,13 +73,8 @@ struct Maintenance {
 #[cfg(target_os = "linux")]
 impl Maintenance {
     // A stalled inventory cannot delay a new cancellation. Keep one
-    // inspection across passes with its original tombstone boundary.
-    fn inspect(
-        &mut self,
-        owner: &Orchestrator,
-        node: &JobNode,
-        removals: i64,
-    ) -> ApiResult<Option<Sample>> {
+    // inspection across passes with its original queue boundary.
+    fn inspect(&mut self, owner: &Orchestrator, node: &JobNode) -> ApiResult<Option<Sample>> {
         use std::sync::mpsc::{self, RecvTimeoutError};
         // Only a successful inventory can have created active reservations
         // on this enrollment. Preserve the first-sample wake on a slow link.
@@ -98,17 +91,17 @@ impl Maintenance {
                     let _ = tx.send(queue.inspect_node(&n, true));
                 })
                 .map_err(ApiError::internal)?;
-            self.inventory = Some((removals, rx));
+            self.inventory = Some(rx);
+            self.route_lost = false;
         }
-        let (before, result) = self.inventory.as_ref().unwrap();
-        let same = *before == removals;
+        let result = self.inventory.as_ref().unwrap();
         let reply = result.recv_timeout(std::time::Duration::from_millis(40));
         if matches!(reply, Err(RecvTimeoutError::Timeout)) {
             return Ok(None);
         }
         self.inventory = None;
         let sample = reply.map_err(|_| ApiError::internal("inspection interrupted"))??;
-        Ok(same.then_some(sample))
+        Ok((!self.route_lost).then_some(sample))
     }
 
     fn poll(&mut self) -> &mut Pending {
@@ -322,7 +315,7 @@ impl Orchestrator {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn tick_inventory(&self, _: i64) -> ApiResult<Fleet> {
+    pub(super) fn tick_inventory(&self) -> ApiResult<Fleet> {
         self.inspect(None)
     }
 
@@ -414,7 +407,7 @@ impl Orchestrator {
 
     // Per-enrollment maintenance. No queue lock spans an agent reply.
     #[cfg(target_os = "linux")]
-    fn sample_node(&self, node: &JobNode, removals: i64) -> ApiResult<Option<Sample>> {
+    fn sample_node(&self, node: &JobNode) -> ApiResult<Option<Sample>> {
         if node.ssh == "local" {
             self.retry_stops(Some(node), None)?;
             self.expire(Some(node), true, None)?;
@@ -436,14 +429,12 @@ impl Orchestrator {
         let link = self.ssh_link(node);
         if !link.check_route() {
             // Mark cancellations uncertain, with no additional SSH children.
-            if let Some((boundary, _)) = &mut work.inventory {
-                // Drain but never use an older sample after losing the route.
-                *boundary = -1;
-            }
+            // Drain but never use an older sample after losing the route.
+            work.route_lost = true;
             self.retry_stops(Some(node), None)?;
             return self.inspect_node(node, true).map(Some);
         }
-        let sample = work.inspect(self, node, removals)?;
+        let sample = work.inspect(self, node)?;
         let tasks = work.poll();
         self.retry_stops(Some(node), Some(tasks))?;
         self.expire(Some(node), true, Some(tasks))?;
@@ -462,7 +453,7 @@ impl Orchestrator {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn tick_inventory(&self, removals: i64) -> ApiResult<Fleet> {
+    pub(super) fn tick_inventory(&self) -> ApiResult<Fleet> {
         let nodes = self.store.read(|db| db.nodes())?;
         let mut pending = self.remote.inspections.lock().unwrap();
         pending.retain(|id, _| nodes.iter().any(|n| n.generation == *id));
@@ -499,7 +490,7 @@ impl Orchestrator {
             std::thread::Builder::new()
                 .name("jobs-maintenance".into())
                 .spawn(move || {
-                    let sample = queue.sample_node(&n, removals);
+                    let sample = queue.sample_node(&n);
                     // Enrollment already woke the scheduler, but this first
                     // inspection may outlast the fleet grace period. Notify
                     // after sending, without making every poll self-trigger.
@@ -510,18 +501,16 @@ impl Orchestrator {
                     }
                 })
                 .map_err(ApiError::internal)?;
-            pending.insert(node.generation, Inspection { removals, result });
+            pending.insert(node.generation, result);
             started = true;
         }
         // A single fleet-wide grace period. Pending work is polled on later
         // ticks and never determines how long a healthy route must wait.
         let until = std::time::Instant::now() + std::time::Duration::from_millis(40);
         loop {
-            pending.retain(|id, p| match p.result.try_recv() {
+            pending.retain(|id, p| match p.try_recv() {
                 Ok(Ok(Some(sample))) => {
-                    if p.removals == removals
-                        && let Some(n) = nodes.iter().find(|n| n.generation == *id)
-                    {
+                    if let Some(n) = nodes.iter().find(|n| n.generation == *id) {
                         fleet.insert(n.name.clone(), sample);
                     }
                     false
