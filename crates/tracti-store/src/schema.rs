@@ -316,13 +316,20 @@ pub fn latest_version() -> i64 {
 }
 
 pub fn migrate(conn: &Connection) -> Result<()> {
+    migrate_to(conn, latest_version())
+}
+
+pub(crate) fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let target = MIGRATIONS.len() as i64;
     anyhow::ensure!(
         current <= target,
         "database schema v{current} is newer than this build of tracti (v{target}); upgrade tracti"
     );
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    for (i, sql) in MIGRATIONS[..target as usize]
+        .iter()
+        .enumerate()
+        .skip(current as usize)
+    {
         conn.execute_batch(&format!(
             "BEGIN; {sql}; PRAGMA user_version = {}; COMMIT;",
             i + 1
