@@ -47,7 +47,7 @@ pub fn view(s: &State, c: Ctx) -> El {
     match (&j.board, &j.problem) {
         (_, Some(Problem::NotConfigured)) => out.child(not_configured(p)),
         (None, Some(Problem::NoCredential { url })) => out.child(no_credential(p, url)),
-        (None, Some(Problem::Failed(m))) => out
+        (None, Some(Problem::Failed(m) | Problem::Unavailable(m))) => out
             .child(headline(p, url, None, true))
             .child(error_line(p, m, None)),
         (None, _) => out
@@ -57,7 +57,9 @@ pub fn view(s: &State, c: Ctx) -> El {
             let now = Utc::now();
             let mut out = out.child(headline(p, url, Some(b), problem.is_some()));
             match problem {
-                Some(Problem::Failed(m)) => out = out.child(error_line(p, m, Some(b.at))),
+                Some(Problem::Failed(m) | Problem::Unavailable(m)) => {
+                    out = out.child(error_line(p, m, Some(b.at)))
+                }
                 Some(Problem::NoCredential { url }) => out = out.child(no_credential(p, url)),
                 _ => {}
             }
@@ -827,8 +829,9 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
             .child(note(p, "No log until the job starts"));
     };
     let mut aside = vec![format!("attempt {}", tail.attempt)];
-    // A failed read stops following until the job is opened again.
-    if !jv::is_terminal(d.job.state) && j.log_problem.is_none() {
+    if matches!(j.log_problem, Some(Problem::Unavailable(_))) {
+        aside.push("retrying".into());
+    } else if !jv::is_terminal(d.job.state) && j.log_problem.is_none() {
         aside.push("following".into());
     }
     if tail.trimmed {
@@ -837,18 +840,20 @@ fn log(s: &State, p: Paint, d: &JobDetail) -> El {
     out = out.child(section(p, "Log", Some(aside.join(" · "))));
     if let Some(m) = &j.log_problem {
         out = out.child(
-            text(format!("Couldn’t read the log: {m}"))
-                .key("job-log-problem")
-                .font(theme::BODY)
-                .color(p.danger)
-                .wrap()
-                .min_w(0.0),
+            text(format!(
+                "Couldn’t read the log: {}",
+                crate::jobs::problem_text(m)
+            ))
+            .key("job-log-problem")
+            .font(theme::BODY)
+            .color(p.danger)
+            .wrap()
+            .min_w(0.0),
         );
     }
     let lines = tail.last_lines(LOG_LINES);
     if lines.is_empty() {
         if j.log_problem.is_some() {
-            // The reason above is the answer: nothing more is loading.
             return out;
         }
         return out.child(note(

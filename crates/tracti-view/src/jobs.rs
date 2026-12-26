@@ -137,13 +137,19 @@ pub enum Problem {
     NotConfigured,
     /// No credential saved on this machine for the orchestrator `url`.
     NoCredential { url: String },
+    /// A transient failure. The request can be retried.
+    Unavailable(String),
     /// The client or the orchestrator refused or failed (escaped text).
     Failed(String),
 }
 
 impl Problem {
     pub fn failed(e: &ApiError) -> Problem {
-        Problem::Failed(clean(&crate::fmt::one_line(&e.message)))
+        let message = clean(&crate::fmt::one_line(&e.message));
+        match e.kind {
+            ApiErrorKind::Unavailable => Problem::Unavailable(message),
+            _ => Problem::Failed(message),
+        }
     }
 }
 

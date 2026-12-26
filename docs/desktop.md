@@ -171,7 +171,10 @@ counts, then:
   log, attempts (node, times, exit code and out-of-memory evidence) and
   events. A long log opens at its end (its last 256 KiB, when the
   orchestrator reports its length; an older one is read from the start),
-  then follows a running job every 2 seconds, keeping the last 256 KiB. Control characters and invisible format characters in job
+  then follows a running job every 2 seconds, keeping the last 256 KiB.
+  If the log is temporarily unavailable, the app tries again every
+  2 seconds or when you refresh, even after the job finishes.
+  Control characters and invisible format characters in job
   output (text-direction overrides, zero-width characters, the byte order
   mark) are shown as escapes (`\u{1b}`, `\u{202e}`, `\u{200b}`), never
   interpreted. The same goes for names and errors from the orchestrator.
