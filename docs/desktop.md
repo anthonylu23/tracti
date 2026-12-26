@@ -17,9 +17,10 @@ hours and after waking. **Settings → Updates → Check for Updates** runs
 the same check on demand. **Refresh** still syncs usage only.
 
 - **Update channel** defaults to **Stable**. Choose **Development** for
-  preview builds from `main` when enabled by the publisher. The most recent
-  successful preview may predate Stable. Check the linked commit before
-  switching channels. The same choice applies to an included CLI. Switching
+  preview builds from `main` when enabled by the publisher. Going
+  back to Stable takes effect at the next stable release. To return sooner,
+  see [going back to an earlier version](install.md#going-back-to-an-earlier-version).
+  Check the linked commit before switching channels. The same choice applies to an included CLI. Switching
   cancels any pending download and turns off auto-update. Re-enable it separately for the new channel.
   If the update is already installed, restart before switching.
 - Choose **Update and Restart** in the sidebar or Settings to download,

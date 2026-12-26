@@ -51,3 +51,14 @@ if TRACTI_BUILD_VERSION=0.1.5-dev.45 "$publisher"; then exit 1; fi
 rm tracti-desktop-v*-aarch64-apple-darwin.tar.gz
 if "$publisher"; then exit 1; fi
 test "$(wc -l < calls)" -eq 1
+
+# git ls-remote --exit-code: 0 finds the release tag, 2 does not, 128 fails.
+cat > git <<'STUB'
+#!/usr/bin/env bash
+exit "$TAG_STATUS"
+STUB
+chmod +x git
+check=$(dirname "$publisher")/check-development-base.sh
+TAG_STATUS=2 "$check" 0.1.5
+if TAG_STATUS=0 "$check" 0.1.5 2>/dev/null; then exit 1; fi
+if TAG_STATUS=128 "$check" 0.1.5; then exit 1; fi

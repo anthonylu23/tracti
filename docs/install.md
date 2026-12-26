@@ -147,6 +147,21 @@ use the desktop app, repeat the platform install command above. Installed
 hooks and the skill keep working. The skill reads its instructions from
 the installed `tracti`, and hooks run the installed binary by path.
 
+### Going back to an earlier version
+
+An older version cannot open a database that a newer one has migrated. It
+reports that the schema is newer than the build. Before each migration
+tracti copies the database to `tracti.db.vN.bak` in the same directory
+(`~/.local/share/tracti` by default), where N is the schema version it had,
+and keeps the three newest copies.
+
+To go back, quit every running tracti and the desktop app, move
+`tracti.db`, `tracti.db-wal` and `tracti.db-shm` elsewhere, copy the backup
+to `tracti.db` and install the older version. The next scan and sync read
+usage recorded since the copy from the logs and peers that still have it.
+Allocation changes and local meter or resource samples made since then are
+not restored.
+
 ## Uninstall
 
 Remove hooks and the skill before deleting a downloaded binary. For a

@@ -205,6 +205,10 @@ regenerate both lockfiles and run CI on the commit. Push a matching
 checks both versions, builds native Linux and macOS archives for the CLI
 and desktop, and publishes them together with SHA-256 checksums and
 generated notes. The macOS bundle uses the existing ad hoc signature.
+Then set the next patch version on `main`, before merging anything else:
+`X.Y.Z-dev.N` sorts before `X.Y.Z`, so `main` always carries the version it
+is working towards. `scripts/check-development-base.sh` fails a Development
+build whose version already has a release tag.
 
 Development publication is disabled unless the repository Actions
 variable `TRACTI_PUBLISH_DEVELOPMENT` is `true`. A push to `main` must
@@ -668,6 +672,11 @@ scan the machine that owns the logs to send repairs to peers.
 
 Schema changes are new entries appended to `MIGRATIONS` in
 `tracti-store/src/schema.rs`; an applied migration is never edited.
+An older build refuses a newer schema. Before migrating, `Store::open`
+copies the database to `tracti.db.vN.bak` beside it, N being the schema it
+had, and keeps the three newest. If the copy fails, the database is not
+migrated. The copy has no database id, so peers pull a restored database
+from the start instead of skipping rows recorded after the restore.
 
 ## Invariants
 

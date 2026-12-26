@@ -7,6 +7,7 @@
 //! recomputes it).
 
 pub mod alloc;
+mod backup;
 pub mod calib;
 pub mod efficiency;
 pub mod history;
@@ -98,6 +99,8 @@ impl Store {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        backup::before_upgrade(&conn, path)?;
         Self::init(conn)
     }
 
