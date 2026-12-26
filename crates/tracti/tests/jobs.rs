@@ -2060,7 +2060,11 @@ fn late_stop_after_collection_retires_the_lock_again() {
             digest: l.resolved.digest.clone(),
             grace_period: 1
         }),
-        AgentReply::Refused(_)
+        AgentReply::Stopped {
+            started_at: Some(_),
+            exit: Some(ExitStatus { code: 0, .. }),
+            ..
+        }
     ));
     assert!(!lock.exists());
     assert!(matches!(a.call(fence(&l)), AgentReply::Fenced { .. }));
