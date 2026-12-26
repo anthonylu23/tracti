@@ -1489,6 +1489,9 @@ impl JobsApi for Orchestrator {
                 JobState::Queued => {
                     record.job.state = job_transition(record.job.state, JobState::Cancelled)?;
                     record.job.pending = None;
+                    // This event belongs to the queue alone. Leave any
+                    // earlier attempts untouched in the database.
+                    record.attempts.clear();
                 }
                 state if terminal(state) => return Ok((record, false)),
                 JobState::CancelRequested => (),

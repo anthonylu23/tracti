@@ -858,6 +858,11 @@ fn cancellation_consumes_an_unsent_reservation_before_batch_delivery() {
         AttemptState::NotSent
     );
     q.remove(second).unwrap();
+    let stats = q.stats(&JobStatsQuery::default()).unwrap();
+    assert_eq!(
+        stats.nodes["node"].attempts.get(&AttemptState::NotSent),
+        Some(&1)
+    );
     assert!(q.get(second).is_err());
     assert_eq!(w.starts(), 1);
 }

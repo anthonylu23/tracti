@@ -190,14 +190,15 @@ impl Db<'_> {
             // acknowledgement clears the flag and appends another event.
             "SELECT e.job,e.attempt FROM events e JOIN attempts a
              ON (a.job,a.number)=(e.job,e.attempt)
-             WHERE e.seq>? AND e.state IN (?,?,?) AND a.fence_pending=0 AND e.reason<>?",
+             WHERE e.seq>? AND e.state IN (?,?,?) AND a.fence_pending=0 AND e.reason<>? AND a.state<>?",
         )?;
         let mut rows = stmt.query(params![
             sequence,
             json(&JobState::Cancelled)?,
             json(&JobState::ManuallyLost)?,
             json(&JobState::ForcedLost)?,
-            TIMING
+            TIMING,
+            json(&AttemptState::NotSent)?
         ])?;
         let mut stopped = BTreeSet::new();
         while let Some(row) = rows.next()? {
@@ -782,12 +783,7 @@ impl Db<'_> {
                 i64::try_from(record.job.id.0)?,
                 now.timestamp_millis(),
                 json(&record.job.state)?,
-                record
-                    .attempts
-                    .last()
-                    .filter(|a| record.job.state != JobState::Cancelled
-                        || a.state == AttemptState::Cancelled)
-                    .map(|a| a.id.number),
+                record.attempts.last().map(|a| a.id.number),
                 json(&reason)?
             ],
         )?;
