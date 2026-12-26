@@ -604,6 +604,61 @@ impl Cli<'_> {
             .ok_or_else(|| anyhow::anyhow!("stop not confirmed"))
     }
 
+    // Only for a container observed created after an ambiguous start.
+    // Require both ends of its lifetime in the daemon's bounded history.
+    // An empty or expired history cannot establish non-execution.
+    pub fn removed_run(&self, id: &str) -> Result<Option<(DateTime<Utc>, ExitStatus)>> {
+        ensure!(valid_digest(id));
+        let out = run(
+            self.command("events")?.args([
+                "--filter=type=container",
+                &format!("--filter=container={id}"),
+                "--since=1",
+                &format!("--until={}", Utc::now().to_rfc3339()),
+                "--format",
+                r#"{{.Action}} {{.Actor.ID}} {{.TimeNano}} {{index .Actor.Attributes "exitCode"}}"#,
+            ]),
+            VERIFY,
+        )?;
+        let mut created = false;
+        let mut destroyed = false;
+        let mut start = None;
+        let mut exit = None;
+        let mut oom = false;
+        for line in std::str::from_utf8(&out)?.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let action = fields.next();
+            ensure!(fields.next() == Some(id) && !destroyed);
+            let at = DateTime::from_timestamp_nanos(fields.next().unwrap_or_default().parse()?);
+            match action {
+                Some("create") => {
+                    ensure!(!created);
+                    created = true;
+                }
+                _ if !created => anyhow::bail!("missing create event"),
+                Some("start") => ensure!(start.replace(at).is_none()),
+                Some("oom") => oom = true,
+                Some("die") => {
+                    ensure!(exit.is_none() && start.is_some_and(|s| s <= at));
+                    exit = Some(ExitStatus {
+                        code: fields.next().unwrap_or_default().parse()?,
+                        oom,
+                        oom_evidence: if oom {
+                            OomEvidence::Event
+                        } else {
+                            OomEvidence::Unknown
+                        },
+                        finished_at: at,
+                    });
+                }
+                Some("destroy") => destroyed = true,
+                _ => (),
+            }
+        }
+        ensure!(destroyed && start.is_some() == exit.is_some());
+        Ok(start.zip(exit))
+    }
+
     pub fn remove(&self, owned: &Owned) -> Result<()> {
         self.remove_id(&owned.id)
     }

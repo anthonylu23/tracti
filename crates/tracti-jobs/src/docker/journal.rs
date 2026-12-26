@@ -41,6 +41,10 @@ pub(super) enum Record {
     Fenced {
         accepted: Option<String>,
     },
+    Removed {
+        digest: String,
+        run: Option<(chrono::DateTime<chrono::Utc>, ExitStatus)>,
+    },
     Accepted {
         digest: String,
         reservation: Reservation,
@@ -52,6 +56,7 @@ pub(super) enum Record {
         stopped: bool,
         stopping: bool,
         removing_created: bool,
+        start_requested: bool,
     },
     Collecting {
         digest: String,
@@ -70,7 +75,8 @@ impl Record {
     pub fn digest(&self) -> Option<&str> {
         match self {
             Self::Fenced { accepted } => accepted.as_deref(),
-            Self::Accepted { digest, .. }
+            Self::Removed { digest, .. }
+            | Self::Accepted { digest, .. }
             | Self::Collecting { digest, .. }
             | Self::CleanupFailed { digest, .. }
             | Self::Collected { digest } => Some(digest),

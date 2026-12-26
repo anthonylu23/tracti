@@ -86,9 +86,20 @@ elif op == 'ps':
         elif mode == 'bad-filter':
             emit([cid, labels.get('tracti.worker', ''), labels.get('tracti.controller', '')])
 elif op == 'events':
-    assert 'type=container' in options('filter') and 'event=oom' in options('filter')
+    assert 'type=container' in options('filter')
     cid, = [v.split('=',1)[1] for v in options('filter') if v.startswith('container=')]
     assert len(cid)==64
+    if 'event=oom' not in options('filter'):
+        assert '.TimeNano' in args[-1] and 'exitCode' in args[-1]
+        assert not (root / (cid + '.container')).exists()
+        end = time.time_ns() // 1000000 * 1000000
+        if mode != 'expired-events':
+            print('create', cid, end - 3000000000)
+        if (root / 'pending-start').exists():
+            print('start', cid, end - 2000000000)
+            print('die', cid, end - 1000000000, 9)
+        print('destroy', cid, end)
+        sys.exit(0)
     if (root / 'oom').exists():
         mode = (root / 'oom').read_text()
         if mode == 'event':
@@ -171,6 +182,12 @@ else:
         if mode == 'logs-error':
             sys.exit(1)
     elif op == 'rm':
+        if (root / 'pending-start').exists():
+            # The daemon handles the in-flight start and the job exits
+            # after the worker observed created but before it handles rm.
+            (root / 'starts').write_text(cid + '\n')
+            state.update(Status='exited', StartedAt=now, FinishedAt='2026-12-20T00:00:01Z', ExitCode=9)
+            path.write_text(json.dumps(data))
         assert state['Status'] != 'running'
         path.unlink()
         if mode != 'lost-remove':
@@ -179,6 +196,9 @@ else:
         assert op in ('start', 'stop')
         if op == 'start':
             assert state['Status'] == 'created'
+            if mode == 'defer-start':
+                (root / 'pending-start').touch()
+                sys.exit(1)
             if mode == 'start-error':
                 sys.exit(1)
             state.update(Status='running', StartedAt=now)

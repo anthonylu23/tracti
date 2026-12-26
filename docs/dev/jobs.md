@@ -1335,6 +1335,14 @@ pre-integration test journals. Use matching builds for protocol 1.
   separately from a live stop. If removal loses its reply, Stop can finish
   on replay after independent confirmation of absence. Otherwise a missing
   accepted attempt needs Fence for loss resolution.
+  Record start intent before invoking Docker. If the container still looks
+  created after an ambiguous start, it can run and exit between inspection
+  and removal. After removal, require event history from create through
+  destroy for that full ID. Use the start and die event times and exit
+  code if it ran. Journal this result before replying, including when a
+  retry confirms removal. Incomplete history leaves the stop or fence
+  unresolved. Event times can differ from container state timestamps.
+  This recovery path has only been tested with the Docker stand-in.
   Ambiguous CLI failures return no positive acknowledgement. Reconcile
   with Inspect before making any terminal decision.
 - Collect accepts a matching exited, dead or removing container. It records

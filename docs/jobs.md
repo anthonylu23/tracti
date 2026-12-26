@@ -298,7 +298,10 @@ attempt, the worker removes it on discovery without starting it. A remote
 `cancel_requested`, running `cancel` again leaves the pending stop alone.
 The scheduler retries stops that the worker has not confirmed. If Docker
 removed a never-started container but lost the reply, the worker checks
-that it is gone before confirming cancellation. Use
+that it is gone before confirming cancellation. If a delayed start could
+have taken effect during removal, the worker also checks Docker's event
+history for a run. Missing or expired history can leave the stop or fence
+unconfirmed even after removal. Use
 `show ID` to follow progress or `wait ID` to poll for the outcome;
 neither of them drives the queue.
 

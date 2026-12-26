@@ -559,3 +559,93 @@ fn stop_intent_for_a_live_container_is_not_proof_of_removal() {
     w.vanish(container.attempt);
     assert_eq!(dispatch(&w, stop).unwrap(), super::CONFLICT);
 }
+
+#[test]
+fn a_start_and_fast_exit_during_removal_survive_fence_replay() {
+    for lost in [false, true] {
+        let w = common::worker();
+        dispatch(&w, AgentCommand::Enroll).unwrap();
+        let cmd = launch(1, common::request("late-start"));
+        let AgentCommand::Launch(l) = &cmd else {
+            unreachable!()
+        };
+        let attempt = l.attempt;
+        let fence = AgentCommand::Fence {
+            attempt,
+            digest: l.resolved.digest.clone(),
+            grace_period: 0,
+        };
+        let fault = w.dir.path().join("fault");
+        fs::write(&fault, "defer-start").unwrap();
+        assert_eq!(dispatch(&w, cmd), Err(TransportError::Lost));
+        fs::remove_file(&fault).unwrap();
+        assert_eq!(w.starts(), 0);
+        if lost {
+            fs::write(&fault, "lost-remove").unwrap();
+            assert_eq!(dispatch(&w, fence.clone()), Err(TransportError::Lost));
+            fs::remove_file(&fault).unwrap();
+        }
+        let reply = dispatch(&w, fence.clone()).unwrap();
+        assert_eq!(w.starts(), 1);
+        assert!(!w.container(attempt).exists());
+        let AgentReply::Fenced {
+            started_at: Some(start),
+            exit: Some(ref exit),
+            ..
+        } = reply
+        else {
+            panic!("lost execution evidence: {reply:?}")
+        };
+        assert_eq!(exit.code, 9);
+        assert_eq!((exit.finished_at - start).num_milliseconds(), 1000);
+        assert_eq!(dispatch(&w, fence).unwrap(), reply);
+    }
+}
+
+#[test]
+fn ambiguous_start_needs_complete_history_and_charges_the_confirmed_run_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = common::worker();
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let offset = now.clone();
+    let q = crate::Orchestrator::open(
+        dir.path(),
+        OrchestratorSettings {
+            controller_id: "owner".into(),
+            max_queued_per_submitter: 2,
+            max_running_per_submitter: 2,
+            bypass_limit: 1,
+            max_launch_refusals: 1,
+        },
+        [("node".into(), w.clone() as Arc<dyn Worker>)].into(),
+        Arc::new(move || common::clock()() + chrono::Duration::milliseconds(offset.load(SeqCst))),
+    )
+    .unwrap();
+    q.add_node(&JobNodeInput {
+        name: "node".into(),
+        ssh: "local".into(),
+        command: None,
+    })
+    .unwrap();
+    let fault = w.dir.path().join("fault");
+    fs::write(&fault, "defer-start").unwrap();
+    let job = q.submit(&common::request("late")).unwrap().id;
+    let attempt = AttemptId { job, number: 1 };
+    q.tick().unwrap();
+    // Include the synthetic Docker event times in the dispatch/receipt window.
+    now.store(60_000, SeqCst);
+    fs::write(&fault, "expired-events").unwrap();
+    assert!(q.resolve_lost(attempt).is_err());
+    assert_eq!(q.get(job).unwrap().job.state, JobState::Uncertain);
+    fs::remove_file(fault).unwrap();
+    q.resolve_lost(attempt).unwrap();
+    q.tick().unwrap();
+    let d = q.get(job).unwrap();
+    assert_eq!(d.job.state, JobState::ManuallyLost);
+    assert_eq!(d.attempts[0].exit.as_ref().unwrap().code, 9);
+    assert_eq!(
+        q.stats(&JobStatsQuery::default()).unwrap().nodes["node"].core_ms,
+        1000
+    );
+    q.remove(job).unwrap();
+}
