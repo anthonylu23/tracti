@@ -554,7 +554,11 @@ impl Cli<'_> {
                     && state.pid == 0
                     && state.finished_at.year() == 1
             );
-            self.remove_id(&id)?;
+            // A concurrent inventory may have removed it, or rm may have
+            // succeeded without a reply. Verify disappearance independently.
+            if self.remove_id(&id).is_err() {
+                ensure!(!self.ids(None)?.contains(&id));
+            }
             return Ok(None);
         }
         let Some(Record::Accepted { reservation, .. } | Record::Collecting { reservation, .. }) =

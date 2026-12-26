@@ -479,7 +479,7 @@ fn a_create_published_after_fencing_is_removed_without_hiding_other_jobs() {
             Err(TransportError::Lost)
         );
         assert!(w.container(attempt).exists());
-        fs::remove_file(&fault).unwrap();
+        fs::write(&fault, if collect_first { "lost-remove" } else { "" }).unwrap();
         let AgentReply::Inventory(inv) = dispatch(&w, AgentCommand::Inspect).unwrap() else {
             panic!()
         };
