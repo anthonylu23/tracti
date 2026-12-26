@@ -38,6 +38,8 @@ pub struct DockerWorker {
     devices: fn(Option<bool>) -> Vec<GpuEvidence>,
     log_window: Option<std::sync::Mutex<Option<LogWindow>>>,
     sample: Box<dyn Fn(Vec<GpuEvidence>) -> Result<AdmissionEvidence> + Send + Sync>,
+    #[cfg(test)]
+    snapshot_delay: Duration,
 }
 
 struct LogWindow {
@@ -54,6 +56,8 @@ impl DockerWorker {
             config,
             docker: std::env::var_os("TRACTI_DOCKER").unwrap_or_else(|| "docker".into()),
             sample: Box::new(evidence::sample),
+            #[cfg(test)]
+            snapshot_delay: Duration::ZERO,
             devices: evidence::devices,
             log_window: None,
             getent: "/usr/bin/getent".into(),
@@ -115,6 +119,7 @@ impl DockerWorker {
     }
 
     fn exchange(&self, request: AgentRequest) -> Result<AgentReply> {
+        let deadline = Instant::now() + crate::process::budget(&request.command);
         let mut session = if matches!(request.command, AgentCommand::Hello) {
             self.session(None, Journal::snapshot(&self.root)?)?
         } else {
@@ -193,7 +198,7 @@ impl DockerWorker {
                     );
                 }
             }
-            command => session.execute(command),
+            command => session.execute(command, deadline),
         }
     }
 }
@@ -240,6 +245,11 @@ fn operation_lock(path: &Path) -> Result<File> {
 
 type Containers = BTreeMap<AttemptId, cli::Owned>;
 
+enum Scope {
+    Job(AttemptId),
+    Worker { deadline: Instant },
+}
+
 impl Session<'_> {
     fn unlock(&mut self) {
         drop(self.lock.take());
@@ -278,13 +288,14 @@ impl Session<'_> {
 
     fn snapshot<T>(
         &mut self,
-        target: Option<AttemptId>,
+        scope: Scope,
         probe: impl Fn(&Self, &mut Containers) -> Result<T>,
     ) -> Result<(Containers, T)> {
-        // Several stops and collections can each invalidate a worker-wide
-        // sample more than once. Leave time for the rest of Inspect (120s)
-        // or Launch (180s). A single job keeps its short retry bound.
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let target = match scope {
+            Scope::Job(attempt) => Some(attempt),
+            Scope::Worker { .. } => None,
+        };
+        let retry_until = Instant::now() + Duration::from_secs(30);
         let mut tries = 0;
         loop {
             tries += 1;
@@ -325,9 +336,14 @@ impl Session<'_> {
             if stable {
                 return Ok((all, sample?));
             }
-            let retry = match target {
-                Some(_) => tries < 4,
-                None => Instant::now() < deadline,
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = now + self.worker.snapshot_delay;
+            let retry = match scope {
+                Scope::Job(_) => tries < 4,
+                // One slow relock can consume the whole retry window.
+                // Allow a second sample within the exchange budget.
+                Scope::Worker { deadline } => now < deadline && (tries == 1 || now < retry_until),
             };
             ensure!(retry, "worker snapshot changed repeatedly");
         }
@@ -335,14 +351,14 @@ impl Session<'_> {
 
     fn find(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
         Ok(self
-            .snapshot(Some(attempt), |_, _| Ok(()))?
+            .snapshot(Scope::Job(attempt), |_, _| Ok(()))?
             .0
             .remove(&attempt))
     }
 
     fn find_for_cleanup(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
         let name = attempt.container_name();
-        let (mut all, ()) = self.snapshot(Some(attempt), |session, all| {
+        let (mut all, ()) = self.snapshot(Scope::Job(attempt), |session, all| {
             if all.is_empty()
                 && (session.journal.container_ids.contains_key(&name)
                     || session
@@ -474,7 +490,7 @@ impl Session<'_> {
         Ok(chunk)
     }
 
-    fn execute(&mut self, command: AgentCommand) -> Result<AgentReply> {
+    fn execute(&mut self, command: AgentCommand, deadline: Instant) -> Result<AgentReply> {
         use AgentCommand::*;
         match command {
             Inspect => {
@@ -498,7 +514,7 @@ impl Session<'_> {
                     self.retention,
                     std::time::SystemTime::now(),
                 );
-                let (all, status) = self.snapshot(None, Self::status)?;
+                let (all, status) = self.snapshot(Scope::Worker { deadline }, Self::status)?;
                 let mut containers: Vec<_> = self.journal.missing_exits(&all).collect();
                 containers.extend(all.into_values().map(|o| o.container));
                 let WorkerStatus {
@@ -519,7 +535,7 @@ impl Session<'_> {
                 let file = File::open(self.root.join("inventory").join(&snapshot))?;
                 crate::inventory::page(snapshot, offset, file)
             }
-            Launch(launch) => self.launch(*launch),
+            Launch(launch) => self.launch(*launch, deadline),
             Stop {
                 attempt,
                 digest,
@@ -623,7 +639,7 @@ impl Session<'_> {
         }
     }
 
-    fn launch(&mut self, launch: Launch) -> Result<AgentReply> {
+    fn launch(&mut self, launch: Launch, deadline: Instant) -> Result<AgentReply> {
         let attempt = launch.attempt;
         let name = attempt.container_name();
         let resolved = &launch.resolved;
@@ -661,12 +677,13 @@ impl Session<'_> {
             self.record(attempt, Record::Fenced)?;
             return Ok(AgentReply::Invalid);
         }
-        let (mut all, (status, prepared)) = self.snapshot(None, |session, all| {
-            let prepared = (session.policy.enabled
-                && !session.journal.attempts.contains_key(&name))
-            .then(|| session.cli().prepare(&launch, &session.policy));
-            Ok((session.status(all)?, prepared))
-        })?;
+        let (mut all, (status, prepared)) =
+            self.snapshot(Scope::Worker { deadline }, |session, all| {
+                let prepared = (session.policy.enabled
+                    && !session.journal.attempts.contains_key(&name))
+                .then(|| session.cli().prepare(&launch, &session.policy));
+                Ok((session.status(all)?, prepared))
+            })?;
         if let Some(previous) = self.journal.attempts.get(&name) {
             if matches!(
                 previous,

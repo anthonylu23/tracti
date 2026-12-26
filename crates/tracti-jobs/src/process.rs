@@ -345,7 +345,7 @@ impl ProcessWorker {
     }
 }
 
-fn budget(command: &AgentCommand) -> Duration {
+pub(crate) fn budget(command: &AgentCommand) -> Duration {
     use AgentCommand::*;
     match command {
         Launch(_) => Duration::from_secs(180),

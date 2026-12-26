@@ -1413,7 +1413,11 @@ pre-integration test journals. Use matching builds for protocol 1.
   Inventory and host probes run outside it. The worker rereads the journal
   and policy under lock and verifies the state directory, worker and controller.
   Launch and Inspect repeat the sample if any journal entry or the worker
-  policy changed. They stop retrying after 30 seconds.
+  policy changed. They retry for 30 seconds from the start of sampling.
+  If the first sample alone takes that long, allow one more sample
+  while the exchange still has time. Count from request handling,
+  including the first lock wait, against the 120 seconds for Inspect
+  or 180 seconds for Launch. The transport enforces its own deadline.
   Stop, Fence, Collect, Wait, logs and outputs check only the requested job
   across all its attempts. Changes to its records, run evidence, container
   IDs, late creates or writer protections require a new sample. These calls

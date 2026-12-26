@@ -55,6 +55,7 @@ impl TestWorker {
         let evidence = Arc::new(Mutex::new(live));
         let sample = evidence.clone();
         let worker = DockerWorker {
+            snapshot_delay: std::time::Duration::ZERO,
             root,
             config,
             docker: docker.into(),
@@ -241,7 +242,7 @@ fn job_snapshot_tracks_runs_and_late_creates_across_attempts() {
 // listings. Check the new fences survive the operation's own journal writes.
 fn during_unrelated_writes(w: &TestWorker, command: AgentCommand, batches: usize) -> AgentReply {
     fs::write(w.dir.path().join("fault"), "journal-churn").unwrap();
-    let reply = w.worker.lock().unwrap().execute(command).unwrap();
+    let reply = dispatch(w, command).unwrap();
     let journal = w.worker.lock().unwrap().journal;
     assert_eq!(journal.attempts.len(), 1 + 5 * batches);
     for i in 2..2 + 5 * batches {
@@ -251,6 +252,86 @@ fn during_unrelated_writes(w: &TestWorker, command: AgentCommand, batches: usize
         ));
     }
     reply
+}
+
+// Run a competing worker synchronously between inventory and relock.
+// Advance only the retry clock, so the first sample costs 31 seconds.
+fn slow_worker(write: impl Fn(&DockerWorker, usize) + Send + Sync + 'static) -> TestWorker {
+    let mut w = Arc::try_unwrap(common::worker()).ok().unwrap();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let mut other = DockerWorker::new(w.worker.root.clone(), w.worker.config.clone());
+    other.docker = w.worker.docker.clone();
+    other.devices = |_| vec![];
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let live = w.evidence.clone();
+    w.worker.snapshot_delay = std::time::Duration::from_secs(31);
+    w.worker.sample = Box::new(move |_| {
+        write(&other, count.fetch_add(1, SeqCst) + 1);
+        Ok(live.lock().unwrap().clone())
+    });
+    w
+}
+
+fn write_fence(worker: &DockerWorker, job: u64) {
+    let attempt = AttemptId {
+        job: JobId(job),
+        number: 1,
+    };
+    worker
+        .lock()
+        .unwrap()
+        .record(attempt, super::Record::Fenced)
+        .unwrap();
+}
+
+fn start_competing_launch(worker: &DockerWorker, cmd: AgentCommand) {
+    let deadline = std::time::Instant::now() + crate::process::budget(&cmd);
+    assert!(matches!(
+        worker.lock().unwrap().execute(cmd, deadline),
+        Ok(AgentReply::Launched { .. })
+    ));
+}
+
+#[test]
+fn slow_first_sample_retries_after_one_unrelated_write() {
+    for cmd in [AgentCommand::Inspect, launch(10, common::request("launch"))] {
+        let w = slow_worker(|worker, n| {
+            if n == 1 {
+                write_fence(worker, 1);
+            }
+        });
+        let reply = dispatch(&w, cmd.clone());
+        assert!(
+            matches!(
+                (&cmd, &reply),
+                (AgentCommand::Inspect, Ok(AgentReply::Inventory(_)))
+                    | (AgentCommand::Launch(_), Ok(AgentReply::Launched { .. }))
+            ),
+            "{reply:?}"
+        );
+        let calls = fs::read_to_string(w.dir.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("\"info\"").count(), 2);
+        assert!(matches!(
+            w.worker.lock().unwrap().journal.attempts["tracti-1-a1"],
+            super::Record::Fenced
+        ));
+    }
+}
+
+#[test]
+fn slow_launch_rechecks_capacity_taken_during_the_first_sample() {
+    let w = slow_worker(|worker, n| {
+        if n == 1 {
+            let mut req = common::request("holder");
+            req.spec.resources.cpus = 4;
+            start_competing_launch(worker, launch(1, req));
+        }
+    });
+    assert_eq!(
+        dispatch(&w, launch(10, common::request("waiting"))),
+        Ok(AgentReply::Refused(PendingReason::CpuPool))
+    );
+    assert_eq!(w.starts(), 1);
 }
 
 #[test]
