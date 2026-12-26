@@ -18,6 +18,10 @@ use std::{
 use tracti_model::jobs::*;
 use tracti_tailnet::child::{ManagedChild, SpawnManaged};
 
+// A single-exchange agent can rely on its local parent to retire the
+// whole group, even when the parent aborts the exchange mid-command.
+const EXCHANGE_PARENT: &str = "TRACTI_JOBS_EXCHANGE_PARENT";
+
 /// One lifetime for both the scheduler and the HTTP queue. The lock
 /// covers only spawn, registration and group termination. Neither SQLite
 /// nor a blocking wait for a child can delay shutdown while holding it.
@@ -46,36 +50,45 @@ impl JobShutdown {
             return Err(TransportError::NotSent);
         }
         // Ctrl-C belongs to the foreground client, which issues Stop.
-        let mut leader = command
+        let leader = command
             .process_group(0)
             .spawn_managed()
             .map_err(|_| TransportError::Unreachable)?;
         let group = Pid::from_raw(leader.id() as i32).expect("positive child pid");
         groups.insert(group);
-        Ok(Child {
-            stdin: leader.stdin.take(),
-            stdout: leader.stdout.take(),
-            stderr: leader.stderr.take(),
-            leader,
-            group: Some(group),
-            owner: self.clone(),
-        })
+        Ok(Child::new(leader, Some((group, self.clone()))))
     }
 }
 
 pub(crate) struct Child {
     leader: ManagedChild,
-    group: Option<Pid>,
-    owner: Arc<JobShutdown>,
+    group: Option<(Pid, Arc<JobShutdown>)>,
     stdin: Option<std::process::ChildStdin>,
     pub(crate) stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
 }
 
 impl Child {
-    /// A worker helper has a single owner and no external shutdown handle.
-    /// Use the same group lifetime and reaper as the agent transport.
+    fn new(mut leader: ManagedChild, group: Option<(Pid, Arc<JobShutdown>)>) -> Self {
+        Self {
+            stdin: leader.stdin.take(),
+            stdout: leader.stdout.take(),
+            stderr: leader.stderr.take(),
+            leader,
+            group,
+        }
+    }
+
     pub(crate) fn helper(command: &mut Command) -> io::Result<Self> {
+        use rustix::process::{getpgrp, getpid, getppid};
+        let parent = std::env::var(EXCHANGE_PARENT)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .and_then(Pid::from_raw);
+        if parent.is_some() && parent == getppid() && getpgrp() == getpid() {
+            return Ok(Self::new(command.spawn_managed()?, None));
+        }
+        // Standalone, remote and persistent agents have no such owner.
         Arc::new(JobShutdown::default())
             .spawn(command)
             .map_err(|_| io::Error::other("worker subprocess unavailable"))
@@ -85,8 +98,8 @@ impl Child {
         // Pin the leader's PID until no shutdown path can signal the
         // group. A successful leader may also leave descendants behind.
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        if let Some(group) = self.group
-            && waitid(WaitId::Pid(group), flags)?.is_none()
+        if let Some((group, _)) = &self.group
+            && waitid(WaitId::Pid(*group), flags)?.is_none()
         {
             return Ok(None);
         }
@@ -95,8 +108,8 @@ impl Child {
     }
 
     fn retire(&mut self) {
-        if let Some(group) = self.group.take() {
-            let mut groups = self.owner.groups.lock().unwrap();
+        if let Some((group, owner)) = self.group.take() {
+            let mut groups = owner.groups.lock().unwrap();
             groups.remove(&group);
             let _ = kill_process_group(group, Signal::KILL);
         }
@@ -105,6 +118,11 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
+        if self.group.is_none() {
+            // Also end an inherited helper immediately on a local timeout.
+            // kill() is a no-op if try_wait has already reaped it.
+            let _ = self.leader.kill();
+        }
         // ManagedChild can reap only after the registration is gone.
         self.retire();
     }
@@ -210,6 +228,7 @@ impl ProcessWorker {
             cmd.arg(script);
         }
         cmd.args(["jobs", "agent"])
+            .env(EXCHANGE_PARENT, std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

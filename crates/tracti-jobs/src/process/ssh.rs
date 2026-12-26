@@ -3,6 +3,7 @@ mod diagnostics;
 mod probe;
 enum Mode {
     Normal,
+    Bulk,
     Diagnostic,
     Loss,
 }
@@ -60,7 +61,7 @@ impl Endpoint {
         }
     }
     fn spawn(&self) -> Result<Child, TransportError> {
-        self.spawn_for(Mode::Normal)
+        self.spawn_for(Mode::Bulk)
     }
     fn spawn_for(&self, mode: Mode) -> Result<Child, TransportError> {
         if !valid(&self.destination) || !private_key(&self.identity) || self.revoked() {
@@ -73,6 +74,11 @@ impl Endpoint {
             .env("SHELL", "/bin/sh")
             .env_remove("ENV")
             .env_remove("BASH_ENV");
+        // A local transport may exec the agent directly. OpenSSH does
+        // not forward this marker to a remote agent.
+        if !matches!(mode, Mode::Bulk) {
+            command.env(EXCHANGE_PARENT, std::process::id().to_string());
+        }
         if matches!(mode, Mode::Loss) {
             command.args([
                 "-o",
@@ -120,7 +126,7 @@ impl Endpoint {
             .arg("tracti jobs agent --forced")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if matches!(mode, Mode::Normal) {
+            .stderr(if matches!(mode, Mode::Normal | Mode::Bulk) {
                 Stdio::null()
             } else {
                 Stdio::piped()
