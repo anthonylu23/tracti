@@ -180,6 +180,26 @@ impl Fixture {
         self.until(|| jobs.iter().all(|&job| self.state(job) == JobState::Running));
         jobs
     }
+
+    fn force_loss(&self, lost: JobId) {
+        fs::remove_file(
+            self.scheduler
+                .directory
+                .join(format!("{}.container", lost.0)),
+        )
+        .unwrap();
+        self.until(|| self.state(lost) == JobState::Uncertain);
+        // Seed the committed loss directly. There is no network probe here.
+        let attempt = self.scheduler.get(lost).unwrap().attempts[0].id;
+        self.scheduler
+            .finish_resolution(
+                attempt,
+                &self.scheduler.nodes().unwrap()[0],
+                Some(LossEvidence::TransportUnreachable),
+                None,
+            )
+            .unwrap();
+    }
 }
 
 #[test]
@@ -443,24 +463,51 @@ fn pending_cancellation_does_not_wait_for_a_stalled_inspection() {
 fn a_pending_forced_fence_blocks_placement_but_not_other_observations() {
     run(|f| {
         let [lost, live, cancel, ..] = f.running();
-        fs::remove_file(f.scheduler.directory.join("1.container")).unwrap();
-        f.until(|| f.state(lost) == JobState::Uncertain);
-        // Seed the committed loss directly. There is no network probe here.
-        let attempt = f.scheduler.get(lost).unwrap().attempts[0].id;
-        f.scheduler
-            .finish_resolution(
-                attempt,
-                &f.scheduler.nodes().unwrap()[0],
-                Some(LossEvidence::TransportUnreachable),
-                None,
-            )
-            .unwrap();
+        f.force_loss(lost);
         let waiting = f.submit("waiting", false);
         f.until(|| f.count("fencing") == 1);
         f.client.cancel(cancel).unwrap();
         f.until(|| f.state(cancel) == JobState::Cancelled);
         assert_eq!(f.state(live), JobState::Running);
         assert_eq!(f.state(waiting), JobState::Queued);
+        assert_eq!(f.count("fencing"), 1);
+    });
+}
+
+#[test]
+fn placement_waits_for_an_inspection_started_after_fence_confirmation() {
+    inspect_across_fence(false);
+}
+
+#[test]
+fn a_live_row_observed_before_confirmation_does_not_rearm_the_fence() {
+    inspect_across_fence(true);
+}
+
+fn inspect_across_fence(live: bool) {
+    run(|f| {
+        let [lost, ..] = f.running();
+        let path = f.scheduler.directory.join("1.container");
+        let row = fs::read(&path).unwrap();
+        f.force_loss(lost);
+        f.until(|| f.count("fencing") == 1);
+        if live {
+            fs::write(&path, row).unwrap();
+        }
+        f.mark("pause-replies");
+        f.until(|| f.count("sampled") == 1);
+        let waiting = f.submit("waiting", false);
+        if live {
+            fs::remove_file(path).unwrap();
+        }
+        f.mark("confirm-fence");
+        f.until(|| !f.scheduler.get(lost).unwrap().attempts[0].fence_pending);
+        f.mark("reply-1");
+        f.until(|| f.count("sampled") == 2);
+        assert_eq!(f.state(waiting), JobState::Queued);
+        assert!(f.scheduler.get(waiting).unwrap().attempts.is_empty());
+        f.mark("reply-2");
+        f.until(|| f.state(waiting) == JobState::Running);
         assert_eq!(f.count("fencing"), 1);
     });
 }

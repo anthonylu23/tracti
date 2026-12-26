@@ -997,6 +997,10 @@ destination cannot clear the fence or take the reserved worker's place.
 When the worker returns, a tick sends Fence even if inventory is empty,
 since delivery may be delayed. A matching acknowledgement clears the
 pending flag and the scheduler inspects the node again before placement.
+Capture pending fences with the worker's attempt IDs before Inspect.
+An inspection begun with a pending fence can reconcile other jobs, but
+cannot authorize placement or contradict a later acknowledgement of that
+fence, even if the reply arrives after confirmation.
 A lost acknowledgement leaves the flag set for the next tick. If the
 worker later reports a matching live container for a forced loss, restore
 the flag and repeat the fence and stop through the current verified route

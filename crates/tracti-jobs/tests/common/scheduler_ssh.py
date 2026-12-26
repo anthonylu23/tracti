@@ -63,7 +63,11 @@ for line in sys.stdin:
         reply = dict(launched=dict(container=c, evidence=host))
     elif 'fence' in cmd:
         record('fencing')
-        time.sleep(30)
+        while not (root / 'confirm-fence').exists():
+            time.sleep(.01)
+        fence = cmd['fence']
+        reply = dict(fenced=dict(attempt=fence['attempt'], digest=fence['digest'],
+                                 execution='unknown', oom_evidence='unknown'))
     elif 'stop' in cmd:
         attempt = cmd['stop']['attempt']
         job = attempt['job']

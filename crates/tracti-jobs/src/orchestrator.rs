@@ -439,9 +439,12 @@ impl Orchestrator {
             unconfirmed: Arc::new(unconfirmed),
             received,
             generation: node.generation,
+            // Confirmation can commit before the reply arrives, even if
+            // the inventory contains no trace of the lost attempt.
+            blocked: (scheduling && !boundary.pending_fences.is_empty())
+                .then_some(PendingReason::InventoryConflict),
             boundary,
             inventory,
-            blocked: None,
             artifacts: BTreeMap::new(),
         })
     }
@@ -1191,10 +1194,11 @@ impl Orchestrator {
                 continue;
             }
             if !a.fence_pending {
-                if !inv
-                    .containers
-                    .iter()
-                    .any(|c| matches(a, c) && c.exit.is_none())
+                if fleet[route].boundary.pending_fences.contains(&a.id)
+                    || !inv
+                        .containers
+                        .iter()
+                        .any(|c| matches(a, c) && c.exit.is_none())
                 {
                     continue;
                 }

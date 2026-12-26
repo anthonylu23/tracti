@@ -173,6 +173,7 @@ pub(crate) struct Observation {
 pub(crate) struct InventoryBoundary {
     pub sequence: i64,
     pub attempts: BTreeSet<AttemptId>,
+    pub pending_fences: BTreeSet<AttemptId>,
     pub limit: u64,
 }
 
@@ -184,23 +185,29 @@ impl Db<'_> {
             .0
             .query_one("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))?;
         let mut stmt = self.0.prepare(
-            "SELECT job,number,length(CAST(reservation AS BLOB)) FROM attempts WHERE worker_id=?",
+            "SELECT job,number,length(CAST(reservation AS BLOB)),fence_pending FROM attempts WHERE worker_id=?",
         )?;
         let mut rows = stmt.query([worker])?;
         let mut attempts = BTreeSet::new();
+        let mut pending_fences = BTreeSet::new();
         // Two frames for capabilities and evidence, plus the reservation
         // and 1 KiB for each attempt's identity, timestamps and status.
         let mut limit = 2 * MAX_FRAME_BYTES as u64;
         while let Some(row) = rows.next()? {
-            attempts.insert(AttemptId {
+            let id = AttemptId {
                 job: JobId(row.get::<_, i64>(0)?.try_into()?),
                 number: row.get(1)?,
-            });
+            };
+            attempts.insert(id);
+            if row.get(3)? {
+                pending_fences.insert(id);
+            }
             limit += 1024 + u64::try_from(row.get::<_, i64>(2)?)?;
         }
         Ok(InventoryBoundary {
             sequence,
             attempts,
+            pending_fences,
             limit,
         })
     }
