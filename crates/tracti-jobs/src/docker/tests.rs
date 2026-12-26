@@ -436,3 +436,59 @@ fn locked_default_paths_ignore_environment() {
             .success()
     );
 }
+
+#[test]
+fn a_create_published_after_fencing_is_removed_without_hiding_other_jobs() {
+    for collect_first in [false, true] {
+        let w = common::worker();
+        dispatch(&w, AgentCommand::Enroll).unwrap();
+        let cmd = launch(1, common::request("late-create"));
+        let AgentCommand::Launch(l) = &cmd else {
+            unreachable!()
+        };
+        let attempt = l.attempt;
+        let digest = l.resolved.digest.clone();
+        let fault = w.dir.path().join("fault");
+        fs::write(&fault, "defer-create").unwrap();
+        assert_eq!(dispatch(&w, cmd.clone()), Err(TransportError::Lost));
+        fs::remove_file(&fault).unwrap();
+        let fence = AgentCommand::Fence {
+            attempt,
+            digest: digest.clone(),
+            grace_period: 0,
+        };
+        let collect = AgentCommand::Collect { attempt, digest };
+        assert!(matches!(
+            dispatch(&w, fence.clone()).unwrap(),
+            AgentReply::Fenced { .. }
+        ));
+        if collect_first {
+            assert_eq!(
+                dispatch(&w, collect.clone()).unwrap(),
+                AgentReply::Collected
+            );
+        }
+        assert!(matches!(
+            dispatch(&w, launch(2, common::request("other"))).unwrap(),
+            AgentReply::Launched { .. }
+        ));
+        fs::rename(w.dir.path().join("pending"), w.container(attempt)).unwrap();
+        fs::write(&fault, "bad-inspect").unwrap();
+        assert_eq!(dispatch(&w, AgentCommand::Inspect), Err(TransportError::Lost));
+        assert!(w.container(attempt).exists());
+        fs::remove_file(&fault).unwrap();
+        let AgentReply::Inventory(inv) = dispatch(&w, AgentCommand::Inspect).unwrap() else {
+            panic!()
+        };
+        assert_eq!(inv.containers.len(), 1);
+        assert_eq!(inv.containers[0].attempt.job, JobId(2));
+        assert!(!w.container(attempt).exists());
+        assert!(matches!(
+            dispatch(&w, fence).unwrap(),
+            AgentReply::Fenced { .. }
+        ));
+        assert_eq!(dispatch(&w, collect).unwrap(), AgentReply::Collected);
+        assert_eq!(dispatch(&w, cmd).unwrap(), super::CONFLICT);
+        assert_eq!(w.starts(), 1);
+    }
+}

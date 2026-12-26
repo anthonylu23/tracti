@@ -448,7 +448,7 @@ impl Cli<'_> {
             ensure!(!self.ids(None)?.iter().any(|listed| listed == id));
             return Ok(None);
         }
-        Ok(Some(self.decode_inspection(&out, id)?))
+        self.verify_or_retire(&out, id)
     }
 
     // A missing listing is insufficient evidence for a fence or deletion.
@@ -483,7 +483,9 @@ impl Cli<'_> {
                 );
                 continue;
             }
-            let owned = self.decode_inspection(&bytes, target)?;
+            let Some(owned) = self.verify_or_retire(&bytes, target)? else {
+                continue;
+            };
             ensure!(owned.container.attempt == attempt);
             if let Some(previous) = &found {
                 ensure!(previous.id == owned.id);
@@ -493,7 +495,7 @@ impl Cli<'_> {
         Ok(found)
     }
 
-    fn decode_inspection(&self, out: &[u8], target: &str) -> Result<Owned> {
+    fn verify_or_retire(&self, out: &[u8], target: &str) -> Result<Option<Owned>> {
         type Inspection = (String, String, BTreeMap<String, String>, State, Vec<Mount>);
         let (id, name, labels, state, mut mounts): Inspection = serde_json::from_slice(out)?;
         ensure!(valid_digest(&id));
@@ -514,24 +516,31 @@ impl Cli<'_> {
                 .get(&name)
                 .is_none_or(|recorded| recorded == &id)
         );
-        let Some(
-            Record::Accepted {
-                digest,
-                reservation,
-                ..
-            }
-            | Record::Collecting {
-                digest,
-                reservation,
-            },
-        ) = self.journal.attempts.get(&name)
-        else {
-            anyhow::bail!("unrecognized attempt")
-        };
+        let record = self.journal.attempts.get(&name);
+        let digest = record
+            .and_then(Record::digest)
+            .ok_or_else(|| anyhow::anyhow!("unrecognized attempt"))?;
         for (key, value) in self.labels(attempt, digest) {
             ensure!(label(key)? == &value);
         }
         let mut started_at = (state.started_at.year() > 1).then_some(state.started_at);
+        if self.journal.late_creates.contains(&name) {
+            // Only the original launch could start it, and it never got
+            // past create. A fence is permanent even after collection.
+            ensure!(
+                state.status == "created"
+                    && started_at.is_none()
+                    && state.pid == 0
+                    && state.finished_at.year() == 1
+            );
+            self.remove_id(&id)?;
+            return Ok(None);
+        }
+        let Some(Record::Accepted { reservation, .. } | Record::Collecting { reservation, .. }) =
+            record
+        else {
+            anyhow::bail!("unexpected container")
+        };
         let mut unconfirmed_status = None;
         let exit = match state.status.as_str() {
             "created" if started_at.is_none() => None,
@@ -553,21 +562,21 @@ impl Cli<'_> {
         };
         let pid = (state.pid != 0 && started_at.is_some() && exit.is_none()).then_some(state.pid);
         mounts.sort_by(|a, b| a.destination.cmp(&b.destination));
-        Ok(Owned {
+        Ok(Some(Owned {
             pid,
             id,
             mounts,
             container: Container {
                 attempt,
                 name,
-                digest: digest.clone(),
+                digest: digest.to_owned(),
                 reservation: reservation.clone(),
                 resident: None,
                 unconfirmed_status,
                 started_at,
                 exit,
             },
-        })
+        }))
     }
 
     pub fn inventory(&self, target: Option<AttemptId>) -> Result<BTreeMap<AttemptId, Owned>> {
@@ -596,8 +605,12 @@ impl Cli<'_> {
     }
 
     pub fn remove(&self, owned: &Owned) -> Result<()> {
-        let out = run(self.command("rm")?.args(["--volumes", &owned.id]), MUTATE)?;
-        ensure!(std::str::from_utf8(&out)?.trim() == owned.id);
+        self.remove_id(&owned.id)
+    }
+
+    fn remove_id(&self, id: &str) -> Result<()> {
+        let out = run(self.command("rm")?.args(["--volumes", id]), MUTATE)?;
+        ensure!(std::str::from_utf8(&out)?.trim() == id);
         Ok(())
     }
 

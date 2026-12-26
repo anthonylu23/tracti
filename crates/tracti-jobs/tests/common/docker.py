@@ -113,6 +113,9 @@ elif op == 'create':
         mounts.append(dict(Type='bind', Source=fields['src'], Destination=fields['dst'],
                            RW='readonly' not in m.split(',')))
     state = dict(Status='created', Pid=0, StartedAt=zero, FinishedAt=zero, ExitCode=0, OOMKilled=False)
+    if mode == 'defer-create':
+        (root / 'pending').write_text(json.dumps([cid, '/' + name, labels, state, mounts]))
+        sys.exit(1)
     with (root / (cid + '.container')).open('x') as f:
         json.dump([cid, '/' + name, labels, state, mounts], f)
     if mode == 'hang-create':

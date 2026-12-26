@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -24,6 +24,8 @@ pub(super) struct Journal {
     // response can leave only the deterministic name to inspect.
     #[serde(default)]
     pub container_ids: BTreeMap<String, String>,
+    // Accepted create with no known ID when fenced. Keep through collection.
+    pub late_creates: BTreeSet<String>,
     // Retire the container without erasing the protection of files it left behind.
     retired: BTreeMap<String, Protection>,
 }
@@ -144,6 +146,7 @@ impl Journal {
                     controller: None,
                     attempts: BTreeMap::new(),
                     container_ids: BTreeMap::new(),
+                    late_creates: BTreeSet::new(),
                     retired: BTreeMap::new(),
                 };
                 state.save(root)?;

@@ -863,6 +863,13 @@ impl Session<'_> {
                 )
             ) {
                 let accepted = known.map(str::to_owned);
+                if matches!(
+                    self.journal.attempts.get(&name),
+                    Some(Record::Accepted { .. })
+                ) && !self.journal.container_ids.contains_key(&name)
+                {
+                    self.journal.late_creates.insert(name);
+                }
                 self.record(attempt, Record::Fenced { accepted })?;
             }
             None

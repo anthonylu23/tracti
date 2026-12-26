@@ -291,7 +291,9 @@ reaches a terminal state. Docker rotates logs, so offsets can shift.
 unsent reservation immediately if the queue still has proof that delivery
 has not begun. Once delivery begins, cancellation requests a fenced stop. A *fence* is a lasting
 record on the worker that an attempt must never start, so a launch
-request that arrives late cannot start it after the stop. A remote
+request that arrives late cannot start it after the stop. If Docker
+finishes creating a container after the worker has fenced the missing
+attempt, the worker removes it on discovery without starting it. A remote
 `cancel` returns once the queue has recorded the change. While the job is
 `cancel_requested`, running `cancel` again leaves the pending stop alone.
 The scheduler retries stops that the worker has not confirmed. Use

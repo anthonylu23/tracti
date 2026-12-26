@@ -1323,6 +1323,10 @@ pre-integration test journals. Use matching builds for protocol 1.
   observation, including immediately after start.
   A Docker `created` observation has neither start nor exit. A replay may
   observe the same container, including a fast exit. It cannot start it.
+  If Fence confirms absence after acceptance with no known container ID,
+  remember that a create can still arrive. Keep that fact through collection.
+  On discovery, verify the name, labels and never-started state, then
+  remove that container by full ID and leave the fence in place.
 - Stop and Fence persist `stopping` before releasing the launch lock for
   Docker removal or the grace wait. Replays are refused during this interval.
   The worker reacquires the lock to confirm the result. Retry after an
