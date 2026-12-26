@@ -262,6 +262,7 @@ pub(crate) struct SshWorker {
     endpoint: Endpoint,
     session: Mutex<Option<mpsc::SyncSender<Exchange>>>,
     failures: Mutex<(u32, Instant)>,
+    maintenance: Mutex<(u32, Instant)>,
 }
 
 impl SshWorker {
@@ -280,6 +281,7 @@ impl SshWorker {
             },
             session: Mutex::default(),
             failures: Mutex::new((0, Instant::now())),
+            maintenance: Mutex::new((0, Instant::now())),
         }
     }
 
@@ -341,7 +343,13 @@ impl SshWorker {
         use AgentCommand::*;
         let end = Instant::now() + budget(&request.command);
         let hello = matches!(request.command, Hello);
-        if !hello && Instant::now() < self.failures.lock().unwrap().1 {
+        // Maintenance runs first on each tick. Its failures must never
+        // consume the next slot for Inspect, inventory pages or dispatch.
+        let backoff = match request.command {
+            Stop { .. } | Fence { .. } | Collect { .. } => &self.maintenance,
+            _ => &self.failures,
+        };
+        if !hello && Instant::now() < backoff.lock().unwrap().1 {
             return Err(TransportError::NotSent);
         }
         let mut bytes = serde_json::to_vec(&request).map_err(|_| TransportError::InvalidFrame)?;
@@ -361,7 +369,7 @@ impl SshWorker {
             }
             _ => self.endpoint.one(&frame, diagnostic),
         };
-        let mut failures = self.failures.lock().unwrap();
+        let mut failures = backoff.lock().unwrap();
         if result.is_err() {
             let delay = (1u64 << failures.0.min(5)).min(30);
             *failures = (
@@ -378,6 +386,102 @@ impl SshWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_backoff_leaves_inspect_and_pages_available() {
+        use std::os::unix::fs::PermissionsExt;
+        // Isolate the SSH override from other tests. Only the child issues calls.
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("TRACTI_FIXTURE_BACKOFF").is_none() {
+            let fixture = dir.path().join("fixture");
+            std::fs::write(
+                &fixture,
+                r#"#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req["command"]
+    if op == "inspect":
+        caps = dict(worker_id="box", enabled=True, docker=True, pool=dict(cpus=2,memory=4096),
+                    reserve=0, allowed_images=[], volumes={}, gpu_devices=[])
+        host = dict(free_memory=4096, pressured=False, devices=[])
+        reply = dict(inventory=dict(capabilities=caps, evidence=host, containers=[]))
+    elif "inventory_page" in op:
+        reply = dict(inventory_page=dict(snapshot="a"*64, offset=0, total=1, bytes="YQ=="))
+    else:
+        sys.exit(1)
+    print(json.dumps(dict(protocol=1, request_id=req["request_id"], reply=reply)), flush=True)
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .env("TRACTI_SSH", &fixture)
+                    .env("TRACTI_FIXTURE_BACKOFF", &fixture)
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        assert_eq!(
+            std::env::var_os("TRACTI_SSH"),
+            std::env::var_os("TRACTI_FIXTURE_BACKOFF")
+        );
+        let key = dir.path().join(KEY);
+        std::fs::write(&key, b"synthetic").unwrap();
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let attempt = AttemptId {
+            job: JobId(1),
+            number: 1,
+        };
+        let digest = "a".repeat(64);
+        for failed in [
+            AgentCommand::Collect {
+                attempt,
+                digest: digest.clone(),
+            },
+            AgentCommand::Stop {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            },
+            AgentCommand::Fence {
+                attempt,
+                digest: digest.clone(),
+                grace_period: 0,
+            },
+        ] {
+            let worker = SshWorker::new(dir.path(), "user@box", Arc::default(), None);
+            let call = |command| {
+                worker
+                    .call(AgentRequest {
+                        protocol: JOBS_AGENT_PROTOCOL,
+                        controller_id: "owner".into(),
+                        worker_id: Some("box".into()),
+                        request_id: 42,
+                        command,
+                    })
+                    .map(|r| r.reply)
+            };
+            assert_eq!(call(failed.clone()), Err(TransportError::Lost));
+            let sample = call(AgentCommand::Inspect);
+            assert!(
+                matches!(sample, Ok(AgentReply::Inventory(_))),
+                "{failed:?}: {sample:?}"
+            );
+            assert!(matches!(
+                call(AgentCommand::InventoryPage {
+                    snapshot: digest.clone(),
+                    offset: 0
+                }),
+                Ok(AgentReply::InventoryPage { .. })
+            ));
+            assert_eq!(call(failed), Err(TransportError::NotSent));
+        }
+    }
 
     #[test]
     fn multiple_frames_in_a_reused_session_are_rejected() {

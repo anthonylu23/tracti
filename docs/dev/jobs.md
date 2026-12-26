@@ -583,7 +583,9 @@ each maintenance task's captured binding through Stop, Fence and Collect
 and verify it again in the result transaction.
 
 A handle backs off failed destinations exponentially from one to 30
-seconds. Hello bypasses backoff. Once a production scheduler sees SSH,
+seconds. Stop, Fence and Collect share a separate backoff so their
+failures cannot suppress Inspect, inventory pages or dispatch. Hello
+bypasses backoff. Once a production scheduler sees SSH,
 run one maintenance task per enrolled generation for stop retries, due
 collection, pending loss requests, inspection, fence recovery and staging.
 Poll results across ticks with one fleet-wide grace of at most 40 ms for new work. Each
