@@ -287,27 +287,26 @@ impl Journal {
         }
     }
 
-    pub fn same_job(&self, other: &Self, job: JobId) -> bool {
+    // A log or output read can span a newly observed exit. Its container
+    // identity and the protections of every writer must still match.
+    pub fn same_read_sources(&self, other: &Self, job: JobId) -> bool {
         let prefix = format!("tracti-{}-a", job.0);
         self.worker_id == other.worker_id
             && self.controller == other.controller
+            && same_entries(&self.attempts, &other.attempts, &prefix)
+            && same_entries(&self.container_ids, &other.container_ids, &prefix)
+            && same_entries(&self.retired, &other.retired, &prefix)
+    }
+
+    pub fn same_job(&self, other: &Self, job: JobId) -> bool {
+        let prefix = format!("tracti-{}-a", job.0);
+        self.same_read_sources(other, job)
+            && same_entries(&self.runs, &other.runs, &prefix)
             && self
-                .attempts
+                .late_creates
                 .iter()
-                .filter(|(key, _)| key.starts_with(&prefix))
-                .eq(other
-                    .attempts
-                    .iter()
-                    .filter(|(key, _)| key.starts_with(&prefix)))
-            && self
-                .container_ids
-                .iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
-                .eq(other
-                    .container_ids
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix)))
-            && self.writers(job).eq(other.writers(job))
+                .filter(|k| k.starts_with(&prefix))
+                .eq(other.late_creates.iter().filter(|k| k.starts_with(&prefix)))
     }
 
     pub fn writers(&self, job: JobId) -> impl Iterator<Item = &Protection> {
@@ -348,4 +347,11 @@ impl Journal {
         File::open(root)?.sync_all()?;
         Ok(())
     }
+}
+
+fn same_entries<T: Eq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>, prefix: &str) -> bool {
+    let belongs = |(key, _): &(&String, &T)| key.starts_with(prefix);
+    a.range(prefix.to_owned()..)
+        .take_while(belongs)
+        .eq(b.range(prefix.to_owned()..).take_while(belongs))
 }

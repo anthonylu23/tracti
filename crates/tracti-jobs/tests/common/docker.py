@@ -52,6 +52,22 @@ if mode == 'pause-' + op or (op == 'rm' and mode == 'pause-lost-remove'):
 
 if op == 'info' and mode == 'info-error':
     sys.exit(1)
+if op == 'ps' and mode == 'journal-churn':
+    # Publish five fences for job 1 during each of the first five listings.
+    # The listing cannot finish before the writes, even on a busy machine.
+    marker = root / 'changes'
+    n = int(marker.read_text()) if marker.exists() else 0
+    if n < 5:
+        with (root / 'state/launch.lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = root / 'state/journal.json'
+            journal = json.loads(path.read_text())
+            for attempt in range(2 + 5*n, 7 + 5*n):
+                journal['attempts'][f'tracti-1-a{attempt}'] = 'Fenced'
+                tmp = path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(journal))
+                tmp.replace(path)
+        marker.write_text(str(n + 1))
 if op == 'ps' and mode == 'churn':
     marker = root / 'changes'
     n = int(marker.read_text()) if marker.exists() else 0

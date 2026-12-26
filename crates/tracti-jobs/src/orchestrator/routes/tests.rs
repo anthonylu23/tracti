@@ -626,6 +626,50 @@ fn cancellation_fences_its_own_held_launch_and_frees_capacity() {
 }
 
 #[test]
+fn cancelling_the_first_launch_still_lets_the_second_job_in_the_batch_run() {
+    run(|f| {
+        let reserved = || f.scheduler.nodes().unwrap()[0].reserved.clone().unwrap();
+        let first = f.submit("first", false);
+        let second = f.submit("second", false);
+        f.mark(&format!("hold-launch-{}", first.0));
+        f.until(|| f.count("held-launches") == 1);
+        let batch = f.scheduler.remote.deliveries.lock().unwrap()["box"]
+            .ids
+            .clone();
+        assert_eq!(
+            batch.iter().map(|id| id.job).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(f.state(second), JobState::Dispatching);
+
+        f.client.cancel(first).unwrap();
+        f.until(|| f.state(first) == JobState::Cancelled);
+        assert_eq!(f.state(second), JobState::Dispatching);
+        f.mark("release-launches");
+        f.until(|| f.state(second) == JobState::Running);
+        assert_eq!(f.count("late-refusals"), 1);
+        assert_eq!(reserved().cpus, 1);
+
+        f.client.cancel(second).unwrap();
+        f.until(|| f.state(second) == JobState::Cancelled);
+        for id in [first, second] {
+            let attempts = f.scheduler.get(id).unwrap().attempts;
+            assert_eq!(f.state(id), JobState::Cancelled);
+            assert_eq!(attempts.last().unwrap().state, AttemptState::Cancelled);
+            assert!(attempts.iter().all(|a| a.state != AttemptState::Uncertain));
+        }
+        assert_eq!(
+            reserved(),
+            Reservation {
+                cpus: 0,
+                memory: 0,
+                devices: vec![]
+            }
+        );
+    });
+}
+
+#[test]
 fn a_lost_route_during_delivery_retries_stops_without_reconciling_the_launch() {
     run(|f| {
         let other = f.submit("other", false);

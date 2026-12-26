@@ -221,6 +221,94 @@ fn launch(job: u64, req: SubmitJob) -> AgentCommand {
 }
 
 #[test]
+fn job_snapshot_tracks_runs_and_late_creates_across_attempts() {
+    let w = common::worker();
+    let before = w.worker.lock().unwrap().journal;
+    let mut after = w.worker.lock().unwrap().journal;
+    let job = JobId(1);
+    let name = AttemptId { job, number: 2 }.container_name();
+    after.runs.insert(name.clone(), super::Run::default());
+    assert!(!before.same_job(&after, job));
+    assert!(before.same_read_sources(&after, job));
+    assert!(before.same_job(&after, JobId(10)));
+    after.runs.clear();
+    after.late_creates.insert(name);
+    assert!(!before.same_job(&after, job));
+    assert!(before.same_job(&after, JobId(10)));
+}
+
+// The Docker stand-in fences five other attempts per listing for five
+// listings. Check the new fences survive the operation's own journal writes.
+fn during_unrelated_writes(w: &TestWorker, command: AgentCommand, batches: usize) -> AgentReply {
+    fs::write(w.dir.path().join("fault"), "journal-churn").unwrap();
+    let reply = w.worker.lock().unwrap().execute(command).unwrap();
+    let journal = w.worker.lock().unwrap().journal;
+    assert_eq!(journal.attempts.len(), 1 + 5 * batches);
+    for i in 2..2 + 5 * batches {
+        assert!(matches!(
+            journal.attempts[&format!("tracti-1-a{i}")],
+            super::Record::Fenced
+        ));
+    }
+    reply
+}
+
+#[test]
+fn launch_retries_until_unrelated_writes_settle() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let cmd = launch(10, common::request("launch"));
+    let AgentReply::Launched { container, .. } = during_unrelated_writes(&w, cmd, 5) else {
+        panic!("launch refused");
+    };
+    assert!(w.container(container.attempt).exists());
+    assert_eq!(w.starts(), 1);
+    assert!(matches!(dispatch(&w, AgentCommand::Inspect),
+        Ok(AgentReply::Inventory(i)) if i.containers == [container]));
+}
+
+#[test]
+fn stop_ignores_unrelated_writes() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(10, common::request("stop"))).unwrap()
+    else {
+        panic!()
+    };
+    let stop = AgentCommand::Stop {
+        attempt: container.attempt,
+        digest: container.digest,
+        grace_period: 0,
+    };
+    assert!(matches!(
+        during_unrelated_writes(&w, stop, 1),
+        AgentReply::Stopped { attempt, exit: Some(_), .. } if attempt == container.attempt
+    ));
+}
+
+#[test]
+fn collect_ignores_unrelated_writes() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(10, common::request("collect"))).unwrap()
+    else {
+        panic!()
+    };
+    w.finish(container.attempt, 0);
+    let collect = AgentCommand::Collect {
+        attempt: container.attempt,
+        digest: container.digest,
+    };
+    assert_eq!(
+        during_unrelated_writes(&w, collect, 1),
+        AgentReply::Collected
+    );
+    assert!(!w.container(container.attempt).exists());
+}
+
+#[test]
 fn stopping_an_unseen_attempt_refuses_its_late_launch_before_create() {
     let w = common::worker();
     dispatch(&w, AgentCommand::Enroll).unwrap();

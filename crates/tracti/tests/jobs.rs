@@ -1761,7 +1761,21 @@ fn deep_collection_with_a_low_descriptor_limit() {
 }
 
 #[test]
-fn snapshot_churn_has_a_retry_budget_even_for_wait() {
+fn same_job_changes_have_a_retry_budget_even_for_wait() {
+    let a = Agent::enrolled();
+    let l = job(1, "");
+    run_job(&a, &l);
+    a.write("fault", "journal-churn");
+    let result = a.call(AgentCommand::Wait {
+        attempt: l.attempt,
+        timeout_ms: 0,
+    });
+    assert_eq!(result, AgentReply::Refused(PendingReason::Unreachable));
+    assert_eq!(fs::read_to_string(a.path("changes")).unwrap(), "4");
+}
+
+#[test]
+fn policy_changes_invalidate_inspect_but_leave_wait_alone() {
     let a = Agent::enrolled();
     let l = job(1, "");
     run_job(&a, &l);
@@ -1770,14 +1784,12 @@ fn snapshot_churn_has_a_retry_budget_even_for_wait() {
         attempt: l.attempt,
         timeout_ms: 0,
     });
-    assert_eq!(result, AgentReply::Refused(PendingReason::Unreachable));
-    assert!(
-        fs::read_to_string(a.path("changes"))
-            .unwrap()
-            .parse::<usize>()
-            .unwrap()
-            <= 4
-    );
+    assert!(matches!(result, AgentReply::Observed(c) if c.attempt == l.attempt));
+    assert_eq!(fs::read_to_string(a.path("changes")).unwrap(), "1");
+    let AgentReply::Inventory(i) = a.call(AgentCommand::Inspect) else {
+        panic!("inspection failed after policy settled")
+    };
+    assert_eq!(i.capabilities.reserve, 12);
 }
 
 #[test]

@@ -247,7 +247,8 @@ impl Session<'_> {
 
     // A different process may have enrolled, launched or fenced an attempt
     // while this one was in Docker. Never overwrite that process's journal.
-    fn relock(&mut self) -> Result<bool> {
+    // Return the old session so the caller can check what it sampled.
+    fn relock(&mut self) -> Result<Self> {
         debug_assert!(self.lock.is_none());
         let fresh = self.worker.lock()?;
         ensure!(
@@ -255,9 +256,7 @@ impl Session<'_> {
                 && fresh.journal.worker_id == self.journal.worker_id
                 && fresh.journal.controller == self.journal.controller
         );
-        let unchanged = fresh.journal == self.journal && fresh.policy == self.policy;
-        *self = fresh;
-        Ok(unchanged)
+        Ok(std::mem::replace(self, fresh))
     }
 
     // Serialize potentially long mutations of a single job. Never acquire
@@ -282,9 +281,13 @@ impl Session<'_> {
         target: Option<AttemptId>,
         probe: impl Fn(&Self, &mut Containers) -> Result<T>,
     ) -> Result<(Containers, T)> {
-        // Bound contention, including during Wait. An unstable snapshot
-        // is unavailable, never evidence for an admission decision.
-        for _ in 0..4 {
+        // Several stops and collections can each invalidate a worker-wide
+        // sample more than once. Leave time for the rest of Inspect (120s)
+        // or Launch (180s). A single job keeps its short retry bound.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut tries = 0;
+        loop {
+            tries += 1;
             self.unlock();
             let mut all = Containers::new();
             // A later row or host probe can invalidate the whole sample.
@@ -293,7 +296,11 @@ impl Session<'_> {
                 .cli()
                 .inventory(target, &mut all)
                 .and_then(|()| probe(self, &mut all));
-            let stable = self.relock()?;
+            let before = self.relock()?;
+            let stable = match target {
+                Some(attempt) => before.journal.same_job(&self.journal, attempt.job),
+                None => before.journal == self.journal && before.policy == self.policy,
+            };
             let mut changed = false;
             for owned in all.values_mut() {
                 let c = &mut owned.container;
@@ -315,12 +322,15 @@ impl Session<'_> {
             if changed {
                 self.journal.save(&self.root)?;
             }
-            if !stable {
-                continue;
+            if stable {
+                return Ok((all, sample?));
             }
-            return Ok((all, sample?));
+            let retry = match target {
+                Some(_) => tries < 4,
+                None => Instant::now() < deadline,
+            };
+            ensure!(retry, "worker snapshot changed repeatedly");
         }
-        anyhow::bail!("worker snapshot changed repeatedly")
     }
 
     fn find(&mut self, attempt: AttemptId) -> Result<Option<cli::Owned>> {
@@ -604,7 +614,8 @@ impl Session<'_> {
                 // Discard a read if another writer could have joined mid-read.
                 let fresh = self.worker.lock()?;
                 ensure!(
-                    self.root == fresh.root && self.journal.same_job(&fresh.journal, attempt.job)
+                    self.root == fresh.root
+                        && self.journal.same_read_sources(&fresh.journal, attempt.job)
                 );
                 Ok(reply)
             }

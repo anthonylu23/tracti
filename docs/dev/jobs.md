@@ -623,7 +623,8 @@ with one fleet-wide grace of at most 40 ms for new work. Keep one
 inspection in flight with its original event sequence and worker attempt IDs.
 After the initial inventory, a slow inspection can span passes while
 stops, requested fences and collections proceed. On each SSH worker
-start all pending stops and fences, including forced fence recovery.
+start all pending stops and requested fences. Recovery of a forced-loss
+fence also requires a completed inspection of the matching worker.
 Allow only one stop or fence at a time per attempt. Separately, run up
 to two collections and two snapshot transfers at a time. Each group
 rotates from its own last start and skips work already running.
@@ -1406,11 +1407,17 @@ pre-integration test journals. Use matching builds for protocol 1.
   after probing status so a concurrent enrollment cannot expose foreign
   capabilities. The CLI receives no lock descriptor.
   Inventory and host probes run outside it. The worker rereads the journal
-  and policy under lock and repeats sampling if either changed. After four
-  unstable snapshots the exchange returns unavailable, including during Wait.
-  Wait releases the lock before sleeping.
+  and policy under lock and verifies the state directory, worker and controller.
+  Launch and Inspect repeat the sample if any journal entry or the worker
+  policy changed. They stop retrying after 30 seconds.
+  Stop, Fence, Collect, Wait, logs and outputs check only the requested job
+  across all its attempts. Changes to its records, run evidence, container
+  IDs, late creates or writer protections require a new sample. These calls
+  give up after four unstable samples. Either limit leaves the exchange
+  unavailable. Wait releases the lock before sleeping.
   Log and output reads, hashing, artifact uploads and output cleanup run
-  outside this lock. Reads discard results if the job changed meanwhile.
+  outside this lock. Discard a read if the job's attempt records, container
+  IDs or writer protections changed during the read.
   A per-job file lock serializes stop, fence and collection for that job.
   After collection, unlink it while holding both locks if only fences
   and retirement markers remain. A late Stop or Fence does the same on
