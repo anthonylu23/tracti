@@ -698,7 +698,7 @@ impl JobsApi for SampleJobs {
             next_offset: if st.corrupt_logs {
                 end as u64 + 7
             } else {
-                end as u64
+                query.offset.max(end as u64)
             },
             eof: end == len,
         })

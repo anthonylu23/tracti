@@ -1190,6 +1190,8 @@ also refer to the original bytes.
   The orchestrator and client reject a nonempty chunk ending past its
   total. An empty EOF past the total is valid after rotation. The same
   offset can refer to different bytes even if the length stays the same.
+  On a shorter total the CLI follower warns on stderr, drops any partial
+  character and reads again from zero. Without a total it keeps the offset.
   `LogQuery::length(attempt)` uses an empty EOF read at `u64::MAX`
   with limit 1. No log bytes can be returned at that offset. For a tail,
   subtract N from the optional total with saturation at zero and read

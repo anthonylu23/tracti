@@ -406,6 +406,43 @@ fn cli_snapshots_plan_submit_status_fetch_and_remove() {
 }
 
 #[test]
+fn follow_restarts_at_zero_and_warns_on_stderr_when_the_log_shrinks() {
+    let f = Fixture::new(false);
+    f.enroll();
+    let _host = f.host();
+    let log = format!("{:056x}{:08x}.log", 1, 1);
+    f.write(&log, "first line\n");
+    f.json(&["submit", "-f", "image.yaml"]);
+    f.until(1, JobState::Running);
+    let mut reader = f
+        .cmd(&["logs", "1", "--follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0; 11];
+    reader
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
+    assert_eq!(&first, b"first line\n");
+    f.write("new.log", "last\n");
+    fs::rename(f.path("new.log"), f.path(&log)).unwrap();
+    f.call(&["cancel", "1"], 0);
+    let result = reader.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"last\n");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr)
+            .matches("skipped")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn cli_cancel_follow_restart_resolution_and_foreground() {
     let f = Fixture::new(false);
     f.enroll();

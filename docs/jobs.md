@@ -286,6 +286,10 @@ writes the original bytes. Use `logs ID --raw` only if you trust
 everything that could have written to the log, because it lets terminal
 control sequences through. Add `--follow` to keep polling until the job
 reaches a terminal state. Docker rotates logs, so offsets can shift.
+If the worker reports a log shorter than the last offset, `logs --follow`
+and `run --local` warn on stderr and replay the retained log from the
+start. You may see repeated lines or miss output. A rotation can go
+undetected if the log has grown back or the worker omits its length.
 
 `cancel ID` cancels a queued job immediately. For a job that has been
 sent to a worker, it requests a fenced stop. A *fence* is a lasting

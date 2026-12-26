@@ -1632,6 +1632,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_log_past_eof_keeps_the_requested_offset() {
+        let sample = SampleJobs::new(Utc::now());
+        let id = sample.running_job();
+        sample.set_log(id, b"last\n".to_vec());
+        let query = LogQuery::length(1);
+        let chunk = sample.logs(id, &query).unwrap();
+        assert!(chunk.valid_for(&query));
+        assert_eq!(chunk.total, Some(5));
+    }
+
+    #[test]
     fn a_log_read_follows_offsets_and_refuses_an_inconsistent_chunk() {
         let s = SampleJobs::new(Utc::now());
         let mut link = opened(&s);

@@ -61,6 +61,8 @@ or unreachable worker can appear as `unreachable` in `excluded` while
 other workers remain eligible. Then use `tracti jobs submit -f job.yaml --json` and the
 returned ID with `tracti jobs wait ID --json`, `tracti jobs logs ID --json`
 (base64 chunks) and `tracti jobs fetch ID --to DIR --json`.
+If `logs --follow` reports rotation on stderr, the retained log starts
+again at zero. Output can repeat or be missing.
 Report a literal secret refusal as withheld data. Fetch stops at a
 refusal and can leave earlier verified files in place. A confirmed OOM
 can fail a job even at exit zero, in which case `wait` returns 137.
