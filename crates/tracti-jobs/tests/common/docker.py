@@ -133,32 +133,23 @@ elif op == 'create':
         stall_reply()
     if mode != 'lost-create':
         print(cid)
-elif op == 'container' and len(args) > 4:
+elif op == 'container':
     assert args[:2] == ['inspect', '--format']
     for cid in args[3:]:
-        data = json.loads((root / (cid + '.container')).read_text())
-        if mode == 'bad-inspect':
-            data[2]['tracti.worker'] = 'wrong'
-        emit(data)
-else:
-    cid = args[-1]
-    if op == 'container' and cid.startswith('tracti-'):
-        path = next((p for p in root.glob('*.container')
-                     if json.loads(p.read_text())[1] == '/' + cid), None)
-    else:
-        assert len(cid) == 64 and int(cid, 16) >= 0
-        path = root / (cid + '.container')
-    if op == 'container':
+        if cid.startswith('tracti-'):
+            path = next((p for p in root.glob('*.container')
+                         if json.loads(p.read_text())[1] == '/' + cid), None)
+        else:
+            assert len(cid) == 64 and int(cid, 16) >= 0
+            path = root / (cid + '.container')
         if mode == 'omit-error':
             print('synthetic daemon error', file=sys.stderr)
             sys.exit(1)
         if path is None or not path.exists():
             print('Error response from daemon: No such container: ' + cid, file=sys.stderr)
             sys.exit(1)
-    data = json.loads(path.read_text())
-    state = data[3]
-    if op == 'container':
-        assert args[0] == 'inspect'
+        data = json.loads(path.read_text())
+        state = data[3]
         if '{{.State.OOMKilled}}' in args:
             print('true' if (root / 'oom').exists() and (root / 'oom').read_text()=='late' else 'false')
             sys.exit(0)
@@ -173,7 +164,13 @@ else:
         if mode in ('bad-inspect', 'omit-label'):
             data[2]['tracti.worker'] = 'wrong'
         emit(data)
-    elif op == 'logs':
+else:
+    cid = args[-1]
+    assert len(cid) == 64 and int(cid, 16) >= 0
+    path = root / (cid + '.container')
+    data = json.loads(path.read_text())
+    state = data[3]
+    if op == 'logs':
         logs = root / (cid + '.log')
         if logs.exists():
             sys.stdout.buffer.write(logs.read_bytes())
