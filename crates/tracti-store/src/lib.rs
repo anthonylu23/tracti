@@ -98,9 +98,11 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        // Copies go beside the file itself, where SQLite keeps the WAL.
-        let path = path.canonicalize()?;
+        // Copies go beside the file itself, where SQLite keeps the WAL. A new
+        // database has no path to resolve and needs no copy.
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let (store, upgraded) = Self::init(conn, |version| backup::create(&path, version))?;
         if let Some(version) = upgraded {
             backup::prune(&path, version);
@@ -208,8 +210,12 @@ impl Store {
             std::hash::Hasher::finish(&h),
             nanos as u64
         );
-        self.meta_set("db_id", &id)?;
-        Ok(id)
+        // Another process may have chosen one first.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('db_id', ?1)",
+            [id],
+        )?;
+        self.meta_get("db_id")?.context("no database id")
     }
 
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {

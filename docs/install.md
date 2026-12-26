@@ -149,6 +149,9 @@ the installed `tracti`, and hooks run the installed binary by path.
 
 ### Going back to an earlier version
 
+Install the older version. If it opens the database, nothing else is needed.
+Most versions share a schema: 0.1.8 and 0.1.9 do.
+
 An older version cannot open a database that a newer one has migrated. It
 reports that the schema is newer than the build. Before each migration
 tracti copies the database to `tracti.db.vN.bak` in the same directory
@@ -156,9 +159,11 @@ tracti copies the database to `tracti.db.vN.bak` in the same directory
 and keeps three copies. If `tracti.db` is a symbolic link, the copies are
 beside the file it points to. Versions before 0.1.9 migrate without a copy.
 
-To go back, quit every running tracti and the desktop app, move
-`tracti.db`, `tracti.db-wal` and `tracti.db-shm` elsewhere, copy the backup
-to `tracti.db` and install the older version. For a symbolic link, replace
+To restore a copy, quit every running tracti, including `tracti serve` and
+the desktop app. Move `tracti.db`, `tracti.db-wal` and `tracti.db-shm`
+elsewhere, copy the backup to `tracti.db`, and only then start the older
+version. A newer one started in between, for example by another machine's
+sync, would migrate the copy again. For a symbolic link, replace
 the file it points to and leave the link. The next scan reads this machine's
 usage since the copy from the logs it still has, and the next sync pulls the
 other machines' usage again. Peers do not send this machine's own usage back.

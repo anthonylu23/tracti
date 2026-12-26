@@ -210,6 +210,30 @@ mod tests {
     }
 
     #[test]
+    fn processes_opening_a_restored_copy_agree_on_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let db = dir.path().join(format!("{i}.db"));
+            let stores: Vec<_> = (0..4).map(|_| Store::open(&db).unwrap()).collect();
+            let start = std::sync::Barrier::new(stores.len());
+            let ids: std::collections::BTreeSet<_> = std::thread::scope(|s| {
+                let ids: Vec<_> = stores
+                    .into_iter()
+                    .map(|mut store| {
+                        let start = &start;
+                        s.spawn(move || {
+                            start.wait();
+                            store.db_id().unwrap()
+                        })
+                    })
+                    .collect();
+                ids.into_iter().map(|id| id.join().unwrap()).collect()
+            });
+            assert_eq!(ids.len(), 1);
+        }
+    }
+
+    #[test]
     fn a_failed_copy_stops_the_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("tracti.db");
