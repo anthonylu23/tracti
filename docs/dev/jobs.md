@@ -40,9 +40,19 @@ reports a busy or locked database, return `Unavailable`. During startup,
 log this once and retry after 500 ms until success or shutdown.
 
 If another scheduler holds the lock, the companion can publish with a
-standby handle. Log once and poll every 500 ms until takeover or shutdown.
+standby handle. Check ownership every 500 ms even after publication.
+Reap a finished scheduler thread and retry ownership with a fresh queue.
 The companion holds the publication guard. On exit, dropping it stops
 the jobs listeners even if usage keeps running.
+
+The scheduler holds a separate exclusive lock on
+`orchestrator/scheduler.ready` while healthy. Exit, panic or two consecutive
+failed ticks release it. A good tick or takeover restores readiness.
+A single failure or a slow tick leaves readiness unchanged. Serving handles
+check readiness at preflight and inside the submission transaction.
+Without a ready scheduler, new submissions return `Unavailable`. Existing
+keys still undergo digest and tombstone checks. Reads, cancellation and
+local enqueueing without a server remain available.
 
 The owner ticks immediately, then every `tick_ms` (default two seconds)
 or on a local queue change. Clients send nonblocking empty Unix datagrams
