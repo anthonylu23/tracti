@@ -226,6 +226,14 @@ on Stable `X.Y.Z` gets no Development build until `main` carries the next
 version. The publisher checks for a release tag again before it publishes,
 and refuses a version lower than the one already in the channel.
 
+**Rust versions.** CI and the release workflow build the root workspace with
+one pinned Rust version, so a new stable release cannot fail an unrelated
+change or alter a published binary. To move it, change `toolchain` in
+`ci.yml` and `release.yml` together, in a commit of its own with any clippy
+fixes it needs. There is no root `rust-toolchain.toml`: people building from
+source need only the `rust-version` in `Cargo.toml`. The desktop workspace
+follows Rune's version instead (see [desktop.md](desktop.md#updating-rune)).
+
 Every sync batch, probes included, carries `MachineInfo.version`.
 `machines()` and probes report it. Only the sync protocol number determines
 compatibility. Release checks leave peers alone.
