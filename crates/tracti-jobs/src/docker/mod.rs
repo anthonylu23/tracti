@@ -819,9 +819,7 @@ impl Session<'_> {
             {
                 self.unlock();
                 if let Ok(Some(owned)) = self.cli().direct(attempt)
-                    && owned.container.unconfirmed_status.is_none()
-                    && owned.container.started_at.is_some()
-                    && owned.container.exit.is_none()
+                    && owned.needs_stop()
                 {
                     let _ = self.cli().stop(&owned, grace);
                 }
@@ -860,6 +858,7 @@ impl Session<'_> {
             self.find_for_cleanup(attempt)?
         };
         // Launch can win the race while find_for_cleanup is sampling.
+        let confirmed_exit = self.journal.exited(&name);
         let record = self.journal.attempts.get_mut(&name);
         if record
             .as_deref()
@@ -868,35 +867,34 @@ impl Session<'_> {
         {
             return Ok(CONFLICT);
         }
-        let removed = if let Some(owned) = owned {
+        let removed = if let Some(mut owned) = owned {
             match record {
                 Some(Record::Accepted { stopping, .. }) => *stopping = true,
-                Some(Record::Collecting { .. }) if owned.collectible() => (),
+                Some(Record::Collecting { .. }) if owned.collectible(confirmed_exit) => (),
                 _ => return Ok(CONFLICT),
             }
             self.journal.save(&self.root)?;
-            self.unlock();
+            if owned.needs_stop() {
+                self.unlock();
+                owned = self.cli().stop(&owned, grace)?;
+                self.relock()?;
+                if self.journal.observe(&mut owned)
+                    && (owned.container.unconfirmed_status.is_some()
+                        || owned.container.exit.is_none())
+                {
+                    self.journal.save(&self.root)?;
+                }
+            }
             // Never try to force-remove a possible live writer. An unconfirmed
             // state cannot stand in for an exit, even with cached evidence.
             let remove = owned.container.unconfirmed_status.is_some()
                 || (owned.container.started_at.is_none() && owned.container.exit.is_none());
             if remove {
+                self.unlock();
                 self.cli().remove(&owned)?;
                 self.relock()?;
             } else {
-                let mut observed = if owned.container.exit.is_some() {
-                    owned
-                } else {
-                    self.cli().stop(&owned, grace)?
-                };
-                self.relock()?;
-                self.journal.observe(&mut observed);
-                if observed.container.exit.is_none()
-                    || observed.container.unconfirmed_status.is_some()
-                {
-                    self.journal.save(&self.root)?;
-                    anyhow::bail!("stop not confirmed");
-                }
+                ensure!(owned.container.exit.is_some(), "stop not confirmed");
                 if let Some(Record::Accepted { stopping, .. }) =
                     self.journal.attempts.get_mut(&name)
                 {
@@ -1012,12 +1010,13 @@ impl Session<'_> {
             return Ok(AgentReply::Collected);
         }
         let owned = self.find_for_cleanup(attempt)?;
+        let confirmed_exit = self.journal.exited(&name);
         match self.journal.attempts.get(&name) {
             Some(Record::Accepted {
                 digest: expected,
                 reservation,
                 ..
-            }) if owned.is_none() && *expected == digest && self.journal.exited(&name) => {
+            }) if owned.is_none() && *expected == digest && confirmed_exit => {
                 self.record(
                     attempt,
                     Record::Collecting {
@@ -1053,7 +1052,7 @@ impl Session<'_> {
                 let Some(item) = &owned else {
                     return Ok(AgentReply::NotFound);
                 };
-                if item.container.digest != digest || !item.collectible() {
+                if item.container.digest != digest || !item.collectible(confirmed_exit) {
                     return Ok(AgentReply::Invalid);
                 }
                 self.record(
@@ -1073,7 +1072,7 @@ impl Session<'_> {
         });
         self.unlock();
         if let Some(item) = owned {
-            ensure!(item.collectible());
+            ensure!(item.collectible(confirmed_exit));
             self.cli().remove(&item)?;
         }
         let cleanup = if last {

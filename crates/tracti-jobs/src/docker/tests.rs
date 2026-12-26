@@ -1287,6 +1287,107 @@ fn dead_container_retains_positive_evidence_through_output_cleanup_failure() {
 }
 
 #[test]
+fn stop_and_fence_stop_verified_writers_even_with_undecodable_state() {
+    for fence in [false, true] {
+        let w = common::worker();
+        dispatch(&w, AgentCommand::Enroll).unwrap();
+        let AgentReply::Launched { container, .. } =
+            dispatch(&w, launch(1, common::request("writer"))).unwrap()
+        else {
+            panic!()
+        };
+        let Container {
+            attempt, digest, ..
+        } = container;
+        edit_state(&w, attempt, |s| s["FinishedAt"] = serde_json::Value::Null);
+        assert_eq!(
+            dispatch(
+                &w,
+                AgentCommand::Collect {
+                    attempt,
+                    digest: digest.clone()
+                }
+            ),
+            Ok(AgentReply::Invalid)
+        );
+        let command = if fence {
+            AgentCommand::Fence {
+                attempt,
+                digest,
+                grace_period: 0,
+            }
+        } else {
+            AgentCommand::Stop {
+                attempt,
+                digest,
+                grace_period: 0,
+            }
+        };
+        // The stand-in requires a full ID and writes a readable exit on stop.
+        let ack = dispatch(&w, command.clone()).unwrap();
+        let exit = match &ack {
+            AgentReply::Fenced { exit, .. } if fence => exit,
+            AgentReply::Stopped { exit, .. } if !fence => exit,
+            _ => panic!("{ack:?}"),
+        };
+        assert_eq!(exit.as_ref().unwrap().code, 143);
+        assert_eq!(dispatch(&w, command).unwrap(), ack);
+    }
+}
+
+#[test]
+fn undecodable_after_stop_requires_proof_of_removal() {
+    let w = common::worker();
+    dispatch(&w, AgentCommand::Enroll).unwrap();
+    let AgentReply::Launched { container, .. } =
+        dispatch(&w, launch(1, common::request("writer"))).unwrap()
+    else {
+        panic!()
+    };
+    let Container {
+        attempt, digest, ..
+    } = container;
+    edit_state(&w, attempt, |s| s["StartedAt"] = serde_json::Value::Null);
+    let command = AgentCommand::Stop {
+        attempt,
+        digest,
+        grace_period: 0,
+    };
+    fs::write(w.dir.path().join("fault"), "lost-remove").unwrap();
+    assert_eq!(dispatch(&w, command.clone()), Err(TransportError::Lost));
+    assert!(!w.container(attempt).exists());
+    assert!(matches!(
+        dispatch(&w, command),
+        Ok(AgentReply::Stopped { .. })
+    ));
+}
+
+#[test]
+fn collection_of_an_undecodable_confirmed_exit_unblocks_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = common::worker();
+    let q = queue_at(&dir, &w);
+    enroll(&q);
+    w.next_launch(LaunchFault::FastExit(0));
+    let job = q.submit(&common::request("done")).unwrap().id;
+    q.tick().unwrap();
+    let done = q.get(job).unwrap();
+    assert_eq!(done.job.state, JobState::Succeeded);
+    let id = done.attempts[0].id;
+    edit_state(&w, id, |s| s["FinishedAt"] = serde_json::Value::Null);
+    let next = q.submit(&common::request("next")).unwrap().id;
+    q.tick().unwrap();
+    assert_eq!(
+        q.get(next).unwrap().job.pending,
+        Some(PendingReason::InventoryConflict)
+    );
+    q.remove(job).unwrap();
+    assert!(!w.container(id).exists());
+    q.tick().unwrap();
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+}
+
+#[test]
 fn undecodable_state_is_local_to_a_verified_attempt() {
     for retained in [true, false] {
         let dir = tempfile::tempdir().unwrap();

@@ -189,12 +189,21 @@ pub(super) struct Owned {
 }
 
 impl Owned {
-    pub fn collectible(&self) -> bool {
+    pub fn needs_stop(&self) -> bool {
+        match self.container.unconfirmed_status.as_deref() {
+            Some("dead" | "removing") => false,
+            Some(_) => true, // Identity is verified, but this could still be a writer.
+            None => self.container.started_at.is_some() && self.container.exit.is_none(),
+        }
+    }
+
+    pub fn collectible(&self, confirmed_exit: bool) -> bool {
         self.container.exit.is_some()
             || matches!(
                 self.container.unconfirmed_status.as_deref(),
                 Some("dead" | "removing")
             )
+            || (self.container.unconfirmed_status.is_some() && confirmed_exit)
     }
 }
 

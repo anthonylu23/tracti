@@ -1405,8 +1405,8 @@ pre-integration test journals. Use matching builds for protocol 1.
 | Collected | Recorded result | S | F | Collected | Refuse | Absent |
 
   On a storage-full error during Stop or Fence, reread the journal and
-  verify the accepted digest, full ID and running state again. Try to
-  stop that writer even if a control file could not be created. Leave
+  verify the accepted digest and full ID again. Try to stop a possible
+  writer even if a control file could not be created. Leave
   the container in place and return `storage_full`. This reply releases
   no capacity. Free space and retry for a durable acknowledgement.
 
@@ -1430,7 +1430,9 @@ pre-integration test journals. Use matching builds for protocol 1.
   capacity for missing history after a confirmed removal. Event timestamps
   can differ from Inspect times.
 
-- Collect accepts a matching exited, dead or removing container. It records
+- Collect accepts a matching exited, dead or removing container. If the
+  state or mounts become unreadable, a confirmed exit in the journal
+  also permits non-forced removal of the verified container. Collect records
   `Collecting` before `docker rm --volumes` and completion after output
   cleanup. A retry can finish cleanup even after the container vanished.
   Completed collection returns `collected` on repetition. Protocol 1 has
@@ -1485,8 +1487,11 @@ confirm the id disappeared before the worker skips it. Unknown ownership,
 malformed identity fields and conflicting labels fail the exchange.
 After verifying identity, report an undecodable state or mount list as
 `unconfirmed_status: "undecodable"` with the recorded reservation and no
-resident credit. Reconcile the other rows even if the damaged row belongs
-to a finished job.
+resident credit. Stop and Fence still try to stop a possible writer by
+its verified full ID. If the state remains unreadable after the stop,
+require successful non-forced removal or independent proof of absence
+before acknowledging it. Reconcile the other rows even if the damaged
+row belongs to a finished job.
 Unrecognized Docker states appear in `unconfirmed_status` and still count
 against capacity. Keep explicit times on dead or removing containers for
 recovery. Their status alone establishes neither endpoint. Fence and Collect can
