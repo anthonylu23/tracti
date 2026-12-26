@@ -869,6 +869,54 @@ fn wait_for_shutdown(f: &Fixture, child: &mut Child, stalled: u32) {
 }
 
 #[test]
+fn foreground_resumes_the_final_log_after_a_temporary_failure() {
+    let f = Fixture::new(false);
+    f.enroll();
+    f.write("fault", "exit:0");
+    let prefix = "x".repeat(MAX_CHUNK_BYTES as usize);
+    let log = format!("{prefix}last line\n");
+    f.write(&format!("{:056x}{:08x}.log", 1, 1), &log);
+    // Lose the second chunk after the CLI has already printed the first.
+    f.write(
+        "docker",
+        &FAKE.replace(
+            "if mode == 'logs-error':",
+            r#"if (root / 'calls').read_text().count('"logs"') == 2:"#,
+        ),
+    );
+    let out = f.call(&["run", "--local", "-f", "image.yaml", "--json"], 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        f.json(&["show", "1"])
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.ends_with(&log), "missing the last line");
+    assert_eq!(stderr.matches(&prefix).count(), 1);
+    assert!(!stderr.contains("still waiting"));
+    let calls = fs::read_to_string(f.path("calls")).unwrap();
+    assert_eq!(calls.matches("\"logs\"").count(), 3);
+}
+
+#[test]
+fn foreground_reports_an_incomplete_log_and_keeps_the_job_result() {
+    let f = Fixture::new(false);
+    f.enroll();
+    f.write("fault", "exit:23");
+    f.write("docker", &FAKE.replace("logs-error", "exit:23"));
+    let out = f.call(&["run", "--local", "-f", "image.yaml", "--json"], 23);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        f.json(&["show", "1"])
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("log incomplete"), "{stderr}");
+    assert!(stderr.contains("tracti jobs logs 1"), "{stderr}");
+    assert!(!stderr.contains("still waiting"));
+    let calls = fs::read_to_string(f.path("calls")).unwrap();
+    assert_eq!(calls.matches("\"logs\"").count(), 7);
+}
+
+#[test]
 fn foreground_stops_unrelated_inventory_on_terminal_state() {
     let f = Fixture::new(false);
     f.enroll();

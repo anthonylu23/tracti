@@ -347,6 +347,12 @@ resume with `jobs wait ID`. A container can also exit 75. In scripts,
 use `wait --json` and check for the final job detail on stdout. Only
 a completed wait prints it.
 
+Once the job finishes, `run --local` uses the same six retries if the
+last log read returns `Unavailable`. It resumes at the last confirmed
+offset. If the log is still incomplete, the command warns on stderr and
+keeps the job's exit status and JSON detail. Use `tracti jobs logs ID`
+on the local queue to read the retained log from the start.
+
 Out-of-memory (OOM) detection is best effort, because Docker can set its
 OOM flag late or not at all. For exit 137 without the flag, the worker
 looks for an OOM event for that container, then checks the flag again if

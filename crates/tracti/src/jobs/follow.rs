@@ -31,33 +31,38 @@ fn finish(detail: &JobDetail, json: bool) -> Result<()> {
     print(json, detail, |d| jobs(std::slice::from_ref(&d.job)))
 }
 
+fn unavailable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| e.kind == ApiErrorKind::Unavailable)
+}
+
+fn retry_unavailable<T>(enabled: bool, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut result = read();
+    for ms in [250, 500, 1000, 2000, 2000, 2000] {
+        if !enabled || !result.as_ref().is_err_and(unavailable) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(ms));
+        result = read();
+    }
+    result
+}
+
 // A complete poll includes the log drain. A working detail request must
 // not replenish the retry budget while every log request is failing.
 fn monitor(id: JobId, follow: bool, mut poll: impl FnMut() -> Result<Option<i32>>) -> Result<i32> {
-    const BACKOFF_MS: [u64; 6] = [250, 500, 1000, 2000, 2000, 2000];
     const TEMPORARY_FAILURE: i32 = 75;
-    let mut delays = BACKOFF_MS.into_iter();
     loop {
-        match poll() {
+        match retry_unavailable(follow, &mut poll) {
             Ok(Some(code)) => return Ok(code),
-            Ok(None) => {
-                delays = BACKOFF_MS.into_iter();
-                thread::sleep(POLL);
-            }
-            Err(error)
-                if follow
-                    && error
-                        .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.kind == ApiErrorKind::Unavailable) =>
-            {
-                let Some(ms) = delays.next() else {
-                    eprintln!(
-                        "tracti jobs: monitoring ended for job {} after repeated unavailability. The job may still be running. Check tracti jobs show {}.",
-                        id.0, id.0
-                    );
-                    return Ok(TEMPORARY_FAILURE);
-                };
-                thread::sleep(Duration::from_millis(ms));
+            Ok(None) => thread::sleep(POLL),
+            Err(error) if follow && unavailable(&error) => {
+                eprintln!(
+                    "tracti jobs: monitoring ended for job {} after repeated unavailability. The job may still be running. Check tracti jobs show {}.",
+                    id.0, id.0
+                );
+                return Ok(TEMPORARY_FAILURE);
             }
             Err(error) => return Err(error),
         }
@@ -231,14 +236,21 @@ pub(super) fn run(
         } else {
             &mut io::stdout()
         };
-        if let Err(error) = cursor.drain(api, &detail, false, writer, Some(interrupt)) {
-            if let Some(e) = error.downcast_ref::<tracti_model::ApiError>()
+        if let Err(error) = retry_unavailable(terminal.is_some(), || {
+            cursor.drain(api, &detail, false, &mut *writer, Some(interrupt))
+        }) {
+            if let Some(e) = error.downcast_ref::<ApiError>()
                 && e.kind == ApiErrorKind::Forbidden
             {
                 if !withheld {
                     eprintln!("tracti jobs: {}", super::clean(&e.message));
                     withheld = true;
                 }
+            } else if terminal.is_some() {
+                eprintln!(
+                    "tracti jobs: log incomplete. Read the retained log with `tracti jobs logs {}` on the local queue.",
+                    id.0
+                );
             } else if !warned {
                 eprintln!("tracti jobs: logs unavailable, still waiting for completion");
                 warned = true;
