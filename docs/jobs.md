@@ -313,13 +313,20 @@ finishes creating a container after the worker has fenced the missing
 attempt, the worker removes it on discovery without starting it. A remote
 `cancel` returns once the queue has recorded the change. While the job is
 `cancel_requested`, running `cancel` again leaves the pending stop alone.
-The scheduler retries stops that the worker has not confirmed. If Docker
-removed a never-started container but lost the reply, the worker checks
-that it is gone before confirming cancellation. If a delayed start could
-have taken effect during removal, the worker also checks Docker's event
-history for a run. Missing or expired history can leave the stop or fence
-unconfirmed even after removal. Use `show ID` to follow progress or
-`wait ID` to poll for the outcome. Neither drives the queue.
+The scheduler retries stops that the worker has not confirmed. If worker
+storage fills up, the worker still tries to stop a verified running job.
+Free space on the worker so it can save the result and confirm the request.
+
+A missing Docker listing alone cannot confirm removal. Once the worker
+verifies that the container is gone and cannot start again, it confirms
+the stop or fence and the queue releases the reservation. The worker
+checks Docker's event history for a delayed start and keeps any start,
+exit and OOM evidence it can verify. Missing history does not hold capacity.
+
+Use `show ID` to follow progress or `wait ID` to poll for the outcome.
+Neither drives the queue. If the queue cannot tell whether a cancelled
+or lost attempt ran, `show ID` says `Execution unknown`. In
+`show ID --json`, the attempt's `execution` field is `unknown`.
 
 Both `wait` and `run` return the container's exit status. Cancellation
 returns 130, a launch failure without a container exit returns 125, and
@@ -346,7 +353,9 @@ looks for an OOM event for that container, then checks the flag again if
 needed. A forced stop can also produce exit 137. Without positive
 evidence, `show` reports `OOM unknown`. In JSON, `oom_evidence` is
 `inspect`, `event` or `unknown`. The older `oom` boolean is true for a
-confirmed OOM; false is inconclusive.
+confirmed OOM. A false value is inconclusive. A later positive OOM finding
+for the same exit updates its cause without changing the recorded times
+or charges.
 
 Every command except the protocol endpoint (`jobs agent`) supports
 `--json`, and the CLI prints the API response. The registration line,
