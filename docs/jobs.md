@@ -289,9 +289,9 @@ reaches a terminal state. Docker rotates logs, so offsets can shift.
 
 `cancel ID` cancels a queued job immediately. It also releases an
 unsent reservation immediately if the queue still has proof that delivery
-has not begun. Once delivery begins, cancellation requests a fenced stop. A *fence* is a lasting
-record on the worker that an attempt must never start, so a launch
-request that arrives late cannot start it after the stop. If Docker
+has not begun. Once delivery begins, cancellation requests a fenced stop.
+A *fence* is a lasting record on the worker that an attempt must never
+start, so a late launch request cannot start it after the stop. If Docker
 finishes creating a container after the worker has fenced the missing
 attempt, the worker removes it on discovery without starting it. A remote
 `cancel` returns once the queue has recorded the change. While the job is
@@ -301,9 +301,8 @@ removed a never-started container but lost the reply, the worker checks
 that it is gone before confirming cancellation. If a delayed start could
 have taken effect during removal, the worker also checks Docker's event
 history for a run. Missing or expired history can leave the stop or fence
-unconfirmed even after removal. Use
-`show ID` to follow progress or `wait ID` to poll for the outcome;
-neither of them drives the queue.
+unconfirmed even after removal. Use `show ID` to follow progress or
+`wait ID` to poll for the outcome. Neither drives the queue.
 
 Both `wait` and `run` return the container's exit status. Cancellation
 returns 130, a launch failure without a container exit returns 125, and

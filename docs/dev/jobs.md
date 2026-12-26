@@ -584,8 +584,8 @@ finishes. Background work retains the scheduler lock. Explicit plan and
 probe requests also query workers concurrently. A plan contacts only
 workers named in placement when that list is nonempty.
 
-Only `PutArtifact`, `ReadOutput`, `Logs` and `InventoryPage` share a serial session per
-handle and generation. Retire it at 256 requests or 15 seconds idle.
+Only `PutArtifact`, `ReadOutput`, `Logs` and `InventoryPage` share a serial
+session per handle and generation. Retire it at 256 requests or 15 seconds idle.
 A bounded queue admits eight waiting frames. One deadline covers
 admission, transmission, response and at most one replay of the same
 frame on a new session. Require the exact request id, protocol and frame
@@ -795,8 +795,9 @@ inspection, discard the sample and retry on the next wake or tick.
 Reconcile outstanding attempts and re-read the queue, enrollment
 generations, drain status and reservations before choosing placements in
 stable order. A snapshot job earns bypass protection only on nodes
-where staging succeeded and draining reservations would let it run. Validate each complete
-launch envelope and commit reservations **before sending any launch**.
+where staging succeeded and draining reservations would let it run.
+Validate each complete launch envelope and commit reservations **before
+sending any launch**.
 
 Each prepared launch has a durable `unsent` row in that transaction.
 Consume the row when rechecking the dispatch immediately before delivery.
@@ -850,7 +851,8 @@ while its dispatch is current.
   and delivery compete for the exact attempt's unsent row under the writer
   lock. If cancellation consumes it, mark the attempt not sent and the job
   cancelled together. Recovery does the same for a pending cancellation
-  with restored proof of non-delivery. Otherwise commit cancel intent first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
+  with restored proof of non-delivery. Otherwise commit cancel intent
+  first. HTTP returns `cancel_requested` and leaves Stop to the scheduler.
   Repeated cancellation in this state changes nothing and sends no Stop.
   A matching stop acknowledgement saves the confirmed start and exit
   if still missing, completes cancellation and releases capacity.
@@ -1142,8 +1144,9 @@ Check node names during enrollment and placement validation. Reject
 oversized identifiers and device lists in Hello or inventory as protocol
 errors before the worker can influence placement, provisional reservations
 or bypass counts. The controller still checks the complete launch frame
-before dispatch. Malformed and oversized frames are protocol errors. Reject an incomplete inventory as a whole. The worker bounds manifests before
-encoding the response. Check frame size before decoding. Log, artifact
+before dispatch. Malformed and oversized frames are protocol errors.
+Reject an incomplete inventory as a whole. The worker bounds manifests
+before encoding the response. Check frame size before decoding. Log, artifact
 and output byte fields use standard padded base64 strings. The 64 KiB chunk limit and 50 MiB
 artifact limit apply to decoded bytes. Offsets, file sizes and digests
 also refer to the original bytes.
@@ -1400,9 +1403,10 @@ the outcome of an operation already submitted to Docker.
 
 `docker ps` always filters by both `tracti.worker` and `tracti.controller`.
 The worker verifies those labels again in the listing before using a
-full 64-digit hex id. Bound each listing row to 1 MiB. Inspect in
-  groups of at most 64 IDs, matching each returned row to its requested
-  ID. If the command fails, check each ID separately. Inspect must confirm the id, owner labels,
+full 64-digit hex id. Bound each listing row to 1 MiB. Inspect in groups
+of at most 64 IDs, matching each returned row to its requested ID. If the
+command fails, check each ID separately. Inspect must confirm the ID,
+owner labels,
 `tracti.job`, `tracti.attempt`, `tracti.digest`, expected name and journal
 entry. A single-attempt lookup also filters by job and attempt. If
 inspection exits unsuccessfully, a fresh owner-filtered listing must
