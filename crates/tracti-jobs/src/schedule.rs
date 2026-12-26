@@ -60,14 +60,18 @@ pub(crate) fn check_inventory(
             || a.state == AttemptState::NotSent
             || a.worker_id != inventory.capabilities.worker_id
             || !matches(a, c)
-            // Only a matching stop acknowledged after the snapshot
-            // boundary can explain an otherwise-live terminal container.
-            || (record.active().is_none() && c.exit.is_none() && c.unconfirmed_status.is_none()
-                && !stopped_since_inspection.contains(&c.attempt))
         {
             return Err(PendingReason::InventoryConflict);
         }
-        unreserved |= c.unconfirmed_status.is_some() && record.active().is_none();
+        if record.active().is_none() {
+            // Forced loss releases the reservation before the worker stops
+            // the container. A later acknowledgement can supersede this row.
+            if c.unconfirmed_status.is_some() || (a.fence_pending && c.exit.is_none()) {
+                unreserved = true;
+            } else if c.exit.is_none() && !stopped_since_inspection.contains(&c.attempt) {
+                return Err(PendingReason::InventoryConflict);
+            }
+        }
     }
     Ok(unreserved)
 }

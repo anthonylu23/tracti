@@ -569,8 +569,10 @@ Prefix each command in this section with `tracti jobs`.
   if the evidence has changed. Both forms of `resolve-lost` accept
   `--yes` to skip the prompt. A forced loss still needs a fresh check,
   and it records the evidence in the job's history. It releases the
-  reservation, and the job is not retried. The worker stays blocked until
-  it confirms the fence, including after you enroll it again.
+  reservation, and the job is not retried. The worker cannot take new
+  jobs until it confirms the fence, even if you enroll it again. While
+  the fence is pending, the scheduler can still record other jobs' exits
+  on that worker.
 
 ## More than one machine
 

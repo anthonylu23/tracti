@@ -1388,6 +1388,50 @@ fn forced_loss_is_durable_and_requires_a_fence_when_the_node_returns() {
 }
 
 #[test]
+fn a_loss_forced_during_inspection_preserves_sibling_exits_despite_a_failed_fence() {
+    let dir = tempdir().unwrap();
+    let gate = Arc::new(Snapshot {
+        w: worker(),
+        armed: false.into(),
+        ready: Barrier::new(2),
+        resume: Barrier::new(2),
+    });
+    let q = Arc::new(open(&dir, gate.clone(), settings()));
+    q.add_node(&node("node")).unwrap();
+    let done = q.submit(&request("done")).unwrap().id;
+    q.tick().unwrap();
+    gate.w.next_launch(LaunchFault::LoseAfter);
+    let lost = q.submit(&request("lost")).unwrap().id;
+    q.tick().unwrap();
+    let next = q.submit(&request("next")).unwrap().id;
+    gate.w.finish(attempt(done), 0);
+
+    gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ticking = q.clone();
+    let task = thread::spawn(move || ticking.tick().unwrap());
+    gate.ready.wait();
+    // Inspect has captured the exit and the still-running lost container.
+    gate.w.set_online(false);
+    q.force_resolve_lost(attempt(lost)).unwrap();
+    gate.w.set_online(true);
+    gate.w.lose_next_stop_reply();
+    gate.resume.wait();
+    task.join().unwrap();
+
+    assert!(q.get(lost).unwrap().attempts[0].fence_pending);
+    assert_eq!(q.get(done).unwrap().job.state, JobState::Succeeded);
+    assert!(q.get(next).unwrap().attempts.is_empty());
+    let plan = q.plan(&request("next")).unwrap();
+    assert!(plan.candidates.is_empty());
+    assert_eq!(plan.pending, Some(PendingReason::InventoryConflict));
+
+    q.tick().unwrap();
+    assert!(!q.get(lost).unwrap().attempts[0].fence_pending);
+    assert_eq!(q.get(lost).unwrap().job.state, JobState::ForcedLost);
+    assert_eq!(q.get(next).unwrap().job.state, JobState::Running);
+}
+
+#[test]
 fn forced_loss_refuses_lost_or_malformed_probe_replies() {
     struct Probe(Arc<TestWorker>, TransportError);
     impl Worker for Probe {

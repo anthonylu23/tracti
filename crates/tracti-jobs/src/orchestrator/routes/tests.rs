@@ -475,6 +475,36 @@ fn a_pending_forced_fence_blocks_placement_but_not_other_observations() {
 }
 
 #[test]
+fn a_live_forced_loss_blocks_placement_without_disrupting_running_jobs() {
+    run(|f| {
+        let [lost, live, ..] = f.running();
+        let path = f.scheduler.directory.join("1.container");
+        let row = fs::read(&path).unwrap();
+        f.force_loss(lost);
+        fs::write(&path, row).unwrap();
+
+        let waiting = f.submit("waiting", false);
+        f.until(|| {
+            f.count("fencing") == 1
+                && f.scheduler.get(waiting).unwrap().job.pending
+                    == Some(PendingReason::InventoryConflict)
+        });
+        assert_eq!(f.state(live), JobState::Running);
+        assert!(f.scheduler.get(waiting).unwrap().attempts.is_empty());
+
+        // A duplicate of the pending attempt still invalidates the sample.
+        let duplicate = f.scheduler.directory.join("duplicate.container");
+        fs::hard_link(&path, &duplicate).unwrap();
+        f.until(|| f.state(live) == JobState::Uncertain);
+        fs::remove_file(duplicate).unwrap();
+        fs::remove_file(path).unwrap();
+        f.mark("confirm-fence");
+        f.until(|| f.state(waiting) == JobState::Running);
+        assert_eq!(f.state(live), JobState::Running);
+    });
+}
+
+#[test]
 fn placement_waits_for_an_inspection_started_after_fence_confirmation() {
     inspect_across_fence(false);
 }
