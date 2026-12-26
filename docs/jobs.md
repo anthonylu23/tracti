@@ -592,7 +592,9 @@ new bearer before it changes the TLS identity. It publishes them
 separately. If the command fails after the identity changes, keep
 `serve` stopped and fix the reported error.
 A directory sync failure means that changes visible now may be lost
-in a crash. Follow the recovery command in the error message.
+in a crash. If the sync after a TLS exchange fails, the previous pair
+stays in a private `.tls-…` directory beside `tls/`. Keep it private.
+Follow the recovery command in the error message.
 
 - If the old bearer is still in place after a combined rotation, run
   `tracti jobs token --rotate` to replace it. The new pin stays in place.

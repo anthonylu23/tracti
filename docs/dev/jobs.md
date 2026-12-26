@@ -317,7 +317,9 @@ require a singly linked regular file owned by the effective user with mode
 private state, orchestrator and TLS directories. Set 0600 on the open
 staged token file before writing. Sync it before any TLS exchange. Sync
 the parent after publishing TLS and before removing the previous pair.
-Then rename the staged bearer and sync the parent again. On failure
+If that sync fails, leave the exchanged directory intact under its
+private staging name. Later commands ignore it.
+After a successful sync, rename the staged bearer and sync the parent again. On failure
 before bearer publication, unlink only that staging name. Report any
 completed change and how to recover, including uncertain durability on
 a directory sync error. A plain token retry syncs
