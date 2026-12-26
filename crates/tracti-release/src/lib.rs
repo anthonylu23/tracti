@@ -65,17 +65,14 @@ pub fn is_newer(tag: &str, current: &str, channel: UpdateChannel) -> bool {
             version.pre.is_empty() && version.cmp_precedence(&installed).is_gt()
         }
         UpdateChannel::Development => {
-            // A deliberate switch from stable may install a development build
-            // of the same base version. Never cross back to an older base.
+            // `main` moves to the next version after a release, so a build of
+            // an installed stable version's own base is older code.
             let Some(run) = version.pre.as_str().strip_prefix("dev.") else {
                 return false;
             };
             tag.starts_with('v')
                 && run.parse::<u64>().is_ok_and(|n| n > 0)
-                && (version.cmp_precedence(&installed).is_gt()
-                    || (installed.pre.is_empty()
-                        && (version.major, version.minor, version.patch)
-                            == (installed.major, installed.minor, installed.patch)))
+                && version.cmp_precedence(&installed).is_gt()
         }
     }
 }
@@ -191,9 +188,15 @@ mod tests {
         let release = entry.newer_than("1.2.3-dev.9", Development).unwrap();
         assert!(release.url().ends_with("/releases/tag/development"));
         assert!(!is_newer(&release.tag, "1.2.2", Stable));
-        assert!(is_newer(&release.tag, "1.2.3", Development));
+        assert!(is_newer(&release.tag, "1.2.2", Development));
         assert!(is_newer("v1.2.3", "1.2.3-dev.10", Stable));
-        for installed in ["1.2.3-dev.10", "1.2.3-dev.11", "1.2.4", "2.0.0-dev.1"] {
+        for installed in [
+            "1.2.3-dev.10",
+            "1.2.3-dev.11",
+            "1.2.3",
+            "1.2.4",
+            "2.0.0-dev.1",
+        ] {
             assert!(!is_newer(&release.tag, installed, Development));
         }
         for bad in [

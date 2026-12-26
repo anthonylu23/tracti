@@ -8,7 +8,7 @@
 set -euo pipefail
 base=$1
 status=0
-git ls-remote --exit-code --tags origin "refs/tags/v$base" >/dev/null || status=$?
+git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$base" >/dev/null || status=$?
 case $status in
   2) ;; # No such tag.
   0)
