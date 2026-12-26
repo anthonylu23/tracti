@@ -316,9 +316,17 @@ finishes creating a container after the worker has fenced the missing
 attempt, the worker removes it on discovery without starting it. A remote
 `cancel` returns once the queue has recorded the change. While the job is
 `cancel_requested`, running `cancel` again leaves the pending stop alone.
-The scheduler retries stops that the worker has not confirmed. If worker
-storage fills up, the worker still tries to stop a verified running job.
-Free space on the worker so it can save the result and confirm the request.
+
+The scheduler retries a failed stop, fence, cleanup or snapshot transfer
+independently of other work on the same worker. If the worker cannot read
+a container's state, it still tries to stop a verified writer. When a
+stopped container disappears, a confirmed exit already saved by the worker
+lets the queue finish the job. An unconfirmed timestamp alone leaves the
+reservation in place.
+
+If worker storage fills up, the worker still tries to stop a verified
+running job. Free space on the worker so it can save the result and
+confirm the request.
 
 A missing Docker listing alone cannot confirm removal. Once the worker
 verifies that the container is gone and cannot start again, it confirms

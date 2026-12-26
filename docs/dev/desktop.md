@@ -157,16 +157,21 @@ skew` when the time is more than 5 seconds ahead of the local clock (up to
 that reads `0s ago`, as in the CLI's `inventory_age`). It has the
 Inventory column, or a line under the node when the window is too narrow
 for one. The probe's diagnostic (escaped) and the Tailscale SSH notice
-follow under the node's row. The board reloads every 5 s while the view
-is shown. While following a log on another view, refresh just the
-selected detail every 5 seconds until the job finishes. The open job's
-log is read every 2 s while it runs, even on
-another view, from the last offset, and kept to 256 KiB. When the detail
-first reports completion, read from that offset through EOF even if a
-poll while the job was running had already reached EOF. Keep the cursor
-on `Unavailable` and retry after 2 seconds or on Refresh until the final
-EOF or a permanent error. Its first read
-uses `LogChunk.total` to start at the last 256 KiB of a longer log
+follow under the node's row. The board reloads every 5 seconds while
+Jobs is visible. While another view is open, check the selected job's
+detail every 5 seconds until it finishes, even if it is still queued
+or the worker withholds the log. Leave the board alone until Jobs is
+visible again.
+
+Follow the log every 2 seconds while the job runs, even in the background.
+Keep the last 256 KiB. When the detail first reports completion, read from
+the saved offset through EOF even if an earlier poll already reached EOF.
+On `Unavailable`, keep the offset and retry every 2 seconds while the job
+runs. After completion, retry the final read automatically up to three
+times at the same interval. If it still fails, keep the error visible
+until **Refresh** resumes the read from that offset.
+
+The first read uses `LogChunk.total` to start at the last 256 KiB of a longer log
 (`LogRead.start`; the tail then begins on a whole line); without a total
 it reads from the start. A reported length below the requested offset
 resets the tail and partial UTF-8 sequence, warns about possible missing
