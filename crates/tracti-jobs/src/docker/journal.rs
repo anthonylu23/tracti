@@ -278,6 +278,10 @@ impl Journal {
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
+        #[cfg(test)]
+        if root.join("full").exists() {
+            return Err(std::io::Error::from(ErrorKind::StorageFull).into());
+        }
         let tmp = root.join("journal.tmp");
         // Discard a leftover stage from an interrupted or older writer.
         // Never reopen it with inherited permissions.

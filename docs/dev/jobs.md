@@ -1385,6 +1385,12 @@ pre-integration test journals. Use matching builds for protocol 1.
 | Cleanup failed | Recorded result | S | F | Retry cleanup | Refuse | Absent |
 | Collected | Recorded result | S | F | Collected | Refuse | Absent |
 
+  On a storage-full error during Stop or Fence, reread the journal and
+  verify the accepted digest, full ID and running state again. Try to
+  stop that writer even if a control file could not be created. Leave
+  the container in place and return `storage_full`. This reply releases
+  no capacity. Free space and retry for a durable acknowledgement.
+
   Record start intent and the full ID before handing start to Docker.
   Persist stopping before releasing the launch lock for a mutation.
   Only a verified exit, successful non-forced removal by full ID or

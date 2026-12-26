@@ -938,6 +938,12 @@ impl Orchestrator {
             }
             let owns_state = current.job.state == JobState::CancelRequested
                 && db.resolving(record.job.id)?.is_none();
+            if matches!(response, Ok((AgentReply::StorageFull, ..))) {
+                eprintln!(
+                    "tracti jobs: worker storage full, stop pending for job {}",
+                    attempt.id.job.0
+                );
+            }
             let failure = response
                 .as_ref()
                 .err()
@@ -1008,6 +1014,15 @@ impl Orchestrator {
                 },
                 order,
             )),
+            Ok((AgentReply::StorageFull, ..)) => {
+                eprintln!(
+                    "tracti jobs: worker storage full, fence pending for job {}",
+                    attempt.id.job.0
+                );
+                Err(ApiError::unavailable(
+                    "worker storage full, fence unconfirmed",
+                ))
+            }
             _ => Err(ApiError::unavailable(
                 "worker did not confirm the attempt fence",
             )),

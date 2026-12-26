@@ -359,6 +359,8 @@ pub enum AgentReply {
     NotFound,
     /// A literal secret matched a requested read. Never include match details.
     SecretWithheld,
+    /// The worker could not durably confirm a Stop or Fence.
+    StorageFull,
     Refused(PendingReason),
     Invalid,
 }

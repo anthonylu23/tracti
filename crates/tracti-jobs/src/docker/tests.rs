@@ -1202,3 +1202,58 @@ fn positive_oom_upgrades_only_the_original_exit_without_retiming() {
         assert_eq!(q.stats(&JobStatsQuery::default()).unwrap(), stats);
     }
 }
+
+#[test]
+fn full_journal_stops_verified_writers_but_withholds_acknowledgement() {
+    for fence in [true, false] {
+        let w = common::worker();
+        dispatch(&w, AgentCommand::Enroll).unwrap();
+        let AgentReply::Launched { container: c, .. } =
+            dispatch(&w, launch(1, common::request("writer"))).unwrap()
+        else {
+            panic!()
+        };
+        let attempt = c.attempt;
+        let cmd = |digest| {
+            if fence {
+                AgentCommand::Fence {
+                    attempt,
+                    digest,
+                    grace_period: 0,
+                }
+            } else {
+                AgentCommand::Stop {
+                    attempt,
+                    digest,
+                    grace_period: 0,
+                }
+            }
+        };
+        let journal = w.worker.root.join("journal.json");
+        let original = fs::read(&journal).unwrap();
+        let full = w.worker.root.join("full");
+        fs::write(&full, []).unwrap();
+        assert_eq!(dispatch(&w, cmd("e".repeat(64))).unwrap(), super::CONFLICT);
+        let state = || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(w.container(attempt)).unwrap())
+                .unwrap()[3]["Status"]
+                .clone()
+        };
+        assert_eq!(state(), "running");
+        let reply = dispatch(&w, cmd(c.digest.clone()));
+        assert_eq!(state(), "exited");
+        assert_eq!(
+            serde_json::to_value(reply.unwrap()).unwrap(),
+            "storage_full"
+        );
+        assert_eq!(fs::read(journal).unwrap(), original);
+        fs::remove_file(full).unwrap();
+        let ack = dispatch(&w, cmd(c.digest.clone())).unwrap();
+        assert!(matches!(
+            ack,
+            AgentReply::Stopped { exit: Some(_), .. } | AgentReply::Fenced { exit: Some(_), .. }
+        ));
+        assert_eq!(dispatch(&w, cmd(c.digest)).unwrap(), ack);
+        assert_eq!(w.starts(), 1);
+    }
+}

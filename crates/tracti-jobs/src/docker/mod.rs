@@ -791,6 +791,45 @@ impl Session<'_> {
         grace: u32,
         fence: bool,
     ) -> Result<AgentReply> {
+        let result = self.durable_stop(attempt, digest.clone(), grace, fence);
+        if let Err(e) = &result
+            && (e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::StorageFull)
+                || e.downcast_ref::<serde_json::Error>()
+                    .and_then(|e| e.io_error_kind())
+                    == Some(ErrorKind::StorageFull))
+        {
+            // Even creating the job lock can fail. Only stop an already
+            // accepted writer, using the immutable ID persisted before start.
+            // Do not remove it or acknowledge anything until a durable retry.
+            self.unlock();
+            let name = attempt.container_name();
+            if self.relock().is_ok()
+                && matches!(self.journal.attempts.get(&name), Some(Record::Accepted {digest: d, ..}) if *d == digest)
+                && self.journal.container_ids.contains_key(&name)
+            {
+                self.unlock();
+                if let Ok(Some(owned)) = self.cli().direct(attempt)
+                    && owned.container.unconfirmed_status.is_none()
+                    && owned.container.started_at.is_some()
+                    && owned.container.exit.is_none()
+                {
+                    let _ = self.cli().stop(&owned, grace);
+                }
+            }
+            return Ok(AgentReply::StorageFull);
+        }
+        result
+    }
+
+    fn durable_stop(
+        &mut self,
+        attempt: AttemptId,
+        digest: String,
+        grace: u32,
+        fence: bool,
+    ) -> Result<AgentReply> {
         let _operation = self.job_lock(attempt.job)?;
         let name = attempt.container_name();
         if !valid_digest(&digest)
