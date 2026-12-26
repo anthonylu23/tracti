@@ -72,6 +72,9 @@ fn copy(db: &Path, tmp: &Path, version: i64) -> Result<()> {
     // one, a restored copy gets a new id and they start over instead of
     // skipping rows recorded after the restore.
     copy.execute("DELETE FROM meta WHERE key = 'db_id'", [])?;
+    // `VACUUM INTO` leaves the mode at its default. Processes opening a
+    // restored copy at once would race to change it, and some would fail.
+    copy.pragma_update(None, "journal_mode", "WAL")?;
     copy.close().map_err(|(_, e)| e)?;
     File::open(tmp)?.sync_all()?;
     Ok(())
@@ -141,6 +144,11 @@ mod tests {
         let copy = backup_path(&db, old);
         assert_eq!(backups(dir.path()), [format!("tracti.db.v{old}.bak")]);
         assert_eq!(version(&copy), old);
+        let journal: String = Connection::open(&copy)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
         let mode = fs::metadata(&copy).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
 

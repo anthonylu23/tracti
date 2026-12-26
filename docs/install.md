@@ -149,26 +149,27 @@ the installed `tracti`, and hooks run the installed binary by path.
 
 ### Going back to an earlier version
 
-Install the older version. If it opens the database, nothing else is needed.
-Most versions share a schema: 0.1.8 and 0.1.9 do.
+1. Install the older version, and the older desktop app if you use it. If it
+   opens the database, you are done. 0.1.8 and 0.1.9 use the same schema.
+2. Otherwise it reports `database schema vX is newer than this build of
+   tracti (vY)`. Quit every tracti that is still running, including
+   `tracti serve` and the desktop app.
+3. Go to the database's directory, `~/.local/share/tracti` by default. If
+   `tracti.db` is a symbolic link, go to the file it points to, use that
+   file's name in the next steps and leave the link alone.
+4. Find the copy `tracti.db.vN.bak` with the highest N that is not above vY.
+   If there is none, keep the database and the newer version.
+5. Move `tracti.db` and, if present, `tracti.db-wal` and `tracti.db-shm`
+   elsewhere. Then copy the backup to `tracti.db`.
 
-An older version cannot open a database that a newer one has migrated. It
-reports that the schema is newer than the build. Before each migration
-tracti copies the database to `tracti.db.vN.bak` in the same directory
-(`~/.local/share/tracti` by default), where N is the schema version it had,
-and keeps three copies. If `tracti.db` is a symbolic link, the copies are
-beside the file it points to. Versions before 0.1.9 migrate without a copy.
+tracti makes that copy just before it upgrades a database from schema vN, and
+keeps three. Versions before 0.1.9 upgrade without one.
 
-To restore a copy, quit every running tracti, including `tracti serve` and
-the desktop app. Move `tracti.db`, `tracti.db-wal` and `tracti.db-shm`
-elsewhere, copy the backup to `tracti.db`, and only then start the older
-version. A newer one started in between, for example by another machine's
-sync, would migrate the copy again. For a symbolic link, replace
-the file it points to and leave the link. The next scan reads this machine's
-usage since the copy from the logs it still has, and the next sync pulls the
-other machines' usage again. Peers do not send this machine's own usage back.
-Usage whose logs are gone, allocation changes and local meter or resource
-samples made since the copy are not restored, so keep the files you moved.
+The next scan reads this machine's usage since the copy from the logs it
+still has, and the next sync pulls the other machines' usage again. Peers do
+not send this machine's own usage back. Usage whose logs are gone,
+allocation changes and local meter or resource samples made since the copy
+are not restored, so keep the files you moved.
 
 ## Uninstall
 
