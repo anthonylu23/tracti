@@ -175,24 +175,6 @@ pub fn effective_reset_ms(
     (!idle).then_some(r)
 }
 
-#[cfg(test)]
-mod idle_tests {
-    use super::*;
-
-    #[test]
-    fn idle_windows_have_no_reset() {
-        let h = 3_600_000;
-        // Codex, idle: 0% and a reset a full window (±jitter) away.
-        assert_eq!(effective_reset_ms(0.0, 0, Some(5 * h + 1000), 300), None);
-        assert_eq!(effective_reset_ms(0.0, 0, Some(5 * h - 60_000), 300), None);
-        // A started window, even at 0%.
-        assert_eq!(effective_reset_ms(0.0, 0, Some(4 * h), 300), Some(4 * h));
-        // Any use means a started window.
-        assert_eq!(effective_reset_ms(1.0, 0, Some(5 * h), 300), Some(5 * h));
-        assert_eq!(effective_reset_ms(0.0, 0, None, 300), None);
-    }
-}
-
 /// `GET /v1/forecast`: pace of each current plan window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ForecastQuery {
@@ -337,3 +319,21 @@ pub struct UnscheduledReset {
 /// counts as an unscheduled reset; less is the provider's jitter or
 /// rounding.
 pub const UNSCHEDULED_MIN_EARLY_MINUTES: i64 = 10;
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_windows_have_no_reset() {
+        let h = 3_600_000;
+        // Codex, idle: 0% and a reset a full window (±jitter) away.
+        assert_eq!(effective_reset_ms(0.0, 0, Some(5 * h + 1000), 300), None);
+        assert_eq!(effective_reset_ms(0.0, 0, Some(5 * h - 60_000), 300), None);
+        // A started window, even at 0%.
+        assert_eq!(effective_reset_ms(0.0, 0, Some(4 * h), 300), Some(4 * h));
+        // Any use means a started window.
+        assert_eq!(effective_reset_ms(1.0, 0, Some(5 * h), 300), Some(5 * h));
+        assert_eq!(effective_reset_ms(0.0, 0, None, 300), None);
+    }
+}

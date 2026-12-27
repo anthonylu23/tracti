@@ -184,7 +184,7 @@ pub fn series(
         sum[i].1 += 1;
     }
     sum.into_iter()
-        .map(|(s, n)| (n > 0).then(|| (s / n as f64) as f32))
+        .map(|(s, n)| (n > 0).then_some((s / n as f64) as f32))
         .collect()
 }
 

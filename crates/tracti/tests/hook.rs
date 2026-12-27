@@ -60,7 +60,18 @@ impl Env {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // macOS checks a new executable on its first run, which can take
         // longer than the hook waits for rex: run it once first.
-        let warm = Command::new(&path).arg("warm-up").status().unwrap();
+        // On Linux a test running in parallel can fork while the script is
+        // open for writing and hold it until its own exec (ETXTBSY): retry.
+        let mut tries = 0;
+        let warm = loop {
+            match Command::new(&path).arg("warm-up").status() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done => break done.unwrap(),
+            }
+        };
         assert!(warm.success());
     }
 

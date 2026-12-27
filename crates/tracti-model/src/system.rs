@@ -144,7 +144,7 @@ pub struct SystemQuery {
 pub const SYSTEM_HISTORY_HOURS: i64 = 24;
 
 fn pct(used: u64, total: u64) -> Option<f32> {
-    (total > 0).then(|| (used as f64 / total as f64 * 100.0) as f32)
+    (total > 0).then_some((used as f64 / total as f64 * 100.0) as f32)
 }
 
 impl MemStats {
