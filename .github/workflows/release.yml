@@ -35,7 +35,10 @@ jobs:
           fi
           echo "TRACTI_BUILD_VERSION=$version" >> "$GITHUB_ENV"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      # The version ci.yml tests with.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers

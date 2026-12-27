@@ -16,6 +16,10 @@ cargo run -q -- usage --since 24h          # run against your real logs
 TRACTI_DB=/tmp/tracti-dev.db cargo run -q -- scan  # use a throwaway database
 ```
 
+CI pins the root workspace's Rust version (`toolchain` in
+`.github/workflows/ci.yml`). To match its clippy, run that version, for
+example `cargo +1.101.0 clippy`.
+
 The desktop app is a separate workspace (Rust 1.99, pinned by its
 `rust-toolchain.toml`); run the same build, test, clippy and fmt commands
 inside `desktop/` when you change it or anything it uses (`tracti-view`,
