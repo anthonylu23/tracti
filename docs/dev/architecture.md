@@ -205,6 +205,10 @@ regenerate both lockfiles and run CI on the commit. Push a matching
 checks both versions, builds native Linux and macOS archives for the CLI
 and desktop, and publishes them together with SHA-256 checksums and
 generated notes. The macOS bundle uses the existing ad hoc signature.
+Then set the next patch version on `main`, before merging anything else:
+`X.Y.Z-dev.N` sorts before `X.Y.Z`, so `main` always carries the version it
+is working towards. `scripts/check-development-base.sh` fails a Development
+build whose version already has a release tag.
 
 Development publication is disabled unless the repository Actions
 variable `TRACTI_PUBLISH_DEVELOPMENT` is `true`. A push to `main` must
@@ -217,8 +221,10 @@ Publishing is serialized. GitHub can replace a pending publish job with a
 newer one. Older run numbers cannot supersede newer releases. The previous package
 set remains available for in-flight downloads. Run
 `scripts/test-development.sh` to check publication offline. Stable ignores
-all prereleases. An explicit channel change allows moving between Stable
-and Development at the same base version, never to an earlier base.
+all prereleases. Both channels only ever offer a higher version, so someone
+on Stable `X.Y.Z` gets no Development build until `main` carries the next
+version. The publisher checks for a release tag again before it publishes,
+and refuses a version lower than the one already in the channel.
 
 Every sync batch, probes included, carries `MachineInfo.version`.
 `machines()` and probes report it. Only the sync protocol number determines
@@ -668,6 +674,13 @@ scan the machine that owns the logs to send repairs to peers.
 
 Schema changes are new entries appended to `MIGRATIONS` in
 `tracti-store/src/schema.rs`; an applied migration is never edited.
+An older build refuses a newer schema. `Store::open` takes the write lock,
+copies the database to `tracti.db.vN.bak` beside it, N being the schema it
+had, and applies all pending migrations in that one transaction, so nothing
+is written between the copy and the upgrade. Other processes opening the
+database wait. If the copy fails, the database is not migrated. Afterwards
+that copy and the two newest others are kept. The copy has no database id, so peers pull a restored database
+from the start instead of skipping rows recorded after the restore.
 
 ## Invariants
 

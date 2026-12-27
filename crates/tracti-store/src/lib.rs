@@ -7,6 +7,7 @@
 //! recomputes it).
 
 pub mod alloc;
+mod backup;
 pub mod calib;
 pub mod efficiency;
 pub mod history;
@@ -97,8 +98,16 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::init(conn)
+        // Copies go beside the file itself, where SQLite keeps the WAL. A new
+        // database has no path to resolve and needs no copy.
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let (store, upgraded) = Self::init(conn, |version| backup::create(&path, version))?;
+        if let Some(version) = upgraded {
+            backup::prune(&path, version);
+        }
+        Ok(store)
     }
 
     /// Open an existing database for reading only: no migrations, no
@@ -126,19 +135,26 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        Ok(Self::init(Connection::open_in_memory()?, |_| Ok(()))?.0)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    /// `backup` runs before an upgrade, with the version it is from.
+    fn init(
+        conn: Connection,
+        backup: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<(Store, Option<i64>)> {
+        // Another process may be copying and upgrading a large database.
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        schema::migrate(&conn)?;
-        Ok(Store {
+        let upgraded = schema::migrate_to(&conn, schema::latest_version(), backup)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Store {
             conn,
             plan_cache: Default::default(),
-        })
+        };
+        Ok((store, upgraded))
     }
 
     pub fn conn(&self) -> &Connection {
@@ -194,8 +210,12 @@ impl Store {
             std::hash::Hasher::finish(&h),
             nanos as u64
         );
-        self.meta_set("db_id", &id)?;
-        Ok(id)
+        // Another process may have chosen one first.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('db_id', ?1)",
+            [id],
+        )?;
+        self.meta_get("db_id")?.context("no database id")
     }
 
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {

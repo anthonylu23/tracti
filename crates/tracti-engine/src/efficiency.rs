@@ -113,8 +113,8 @@ impl Acc {
             estimated_requests: self.estimated,
             cache_hit_ratio: self.tokens.cache_hit_ratio(),
             cache_savings_usd: self.savings,
-            subagent_cost_share: (total > 0.0).then(|| self.child_cost / total),
-            output_ratio: (prompt > 0).then(|| self.tokens.output as f64 / prompt as f64),
+            subagent_cost_share: (total > 0.0).then_some(self.child_cost / total),
+            output_ratio: (prompt > 0).then_some(self.tokens.output as f64 / prompt as f64),
             models,
         }
     }

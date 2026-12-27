@@ -147,6 +147,35 @@ use the desktop app, repeat the platform install command above. Installed
 hooks and the skill keep working. The skill reads its instructions from
 the installed `tracti`, and hooks run the installed binary by path.
 
+### Going back to an earlier version
+
+1. If you use the desktop app, turn off Auto-update in its settings. Install
+   the older version, and the older app. If they open the database, you are
+   done. 0.1.8 and 0.1.9 use the same schema.
+2. Otherwise tracti reports `database schema vX is newer than this build of
+   tracti (vY)`. Quit every tracti that is still running, including
+   `tracti serve` and the desktop app. If other machines sync from this one,
+   stop tracti there too until you have finished.
+3. Go to the database's directory, `~/.local/share/tracti` by default. If
+   `tracti.db` is a symbolic link, go to the file it points to and leave the
+   link alone. If the file has another name, use that name instead of
+   `tracti.db` in the next steps.
+4. Find the copy `tracti.db.vN.bak` with the highest N that is not above vY.
+   If there is none, keep the database and the newer version.
+5. Move `tracti.db`, `tracti.db-wal` and `tracti.db-shm` into another
+   directory (the last two may not exist). Check that none of the three is
+   left, then copy the backup to `tracti.db`.
+6. Run `tracti usage`. If it works, start the rest again.
+
+tracti makes that copy just before it upgrades a database from schema vN, and
+keeps three. Versions before 0.1.9 upgrade without one.
+
+The next scan reads this machine's usage since the copy from the logs it
+still has, and the next sync pulls the other machines' usage again. Peers do
+not send this machine's own usage back. Usage whose logs are gone,
+allocation changes and local meter or resource samples made since the copy
+are not restored, so keep the files you moved.
+
 ## Uninstall
 
 Remove hooks and the skill before deleting a downloaded binary. For a
