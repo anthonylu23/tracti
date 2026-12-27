@@ -447,3 +447,43 @@ best-effort: one that is missing or fails leaves its fields empty.
   `Alloc system memory`). Shared memory: no total, and no GPU temperature
   of its own.
 
+
+## Linux jobs worker
+
+Checked on Linux with the local Docker CLI and test-owned BusyBox containers
+on 2026-12-20. These observations stay on the jobs side of the API.
+
+- `docker info --format '{{json .}}'` supplies `OSType`, `NCPU`, `MemoryLimit`,
+  `SwapLimit`, `CpuCfsQuota`, `CPUShares`, `PidsLimit` and `Runtimes` keys.
+  The default runtime on this host was runc. No NVIDIA runtime was listed.
+- `docker ps --all --no-trunc` with both owner label filters formats
+  `.ID` and the two `.Label` results as one JSON array per container.
+  `docker container inspect --format` selects `.Id`, `.Name`,
+  `.Config.Labels`, `.State` and `.Mounts`. The relevant mount fields are
+  `Type`, `Source`, `Destination` and `RW`. State fields are `Status`, `Pid`,
+  `StartedAt`, `FinishedAt`, `ExitCode` and `OOMKilled`. Year 1 means an unset
+  timestamp. Create, start and rm print the full id. Stop is confirmed by
+  inspecting the retained exit. Non-following `docker logs` returns the
+  retained payload on stdout and stderr.
+- On this host a direct `docker container inspect --format` for a unique,
+  absent test name exited 1 and printed `Error response from daemon: No such container: <name>`.
+  Cleanup accepts only that status and exact message for the queried operand
+  after trimming whitespace. Other errors leave absence unconfirmed.
+- The 64 MiB BusyBox memory-limit test exited 137. A prior run on
+  this host lacked the inspect flag for this case. The repeat on
+  2026-12-20 had both a positive flag and an `oom` event in Docker history.
+  The test queried `docker events` with container type, exact full container
+  id, event and time filters. Formatting `{{.Action}} {{.Actor.ID}}` returned
+  `oom` and the same full id. A separate intentional SIGKILL also exited
+  137 and supplied no positive OOM evidence. Keep the result unknown
+  without a positive flag or matching event.
+- `/proc/meminfo` supplies `MemAvailable` in KiB. `/proc/pressure/memory`
+  supplies `full avg10` as a percent. The pid's `0::` entry in
+  `/proc/<pid>/cgroup` locates cgroup v2 under `/sys/fs/cgroup`. Credit
+  `memory.stat`'s `anon` bytes only when a path component matches the full
+  container id or `docker-<id>.scope`.
+- The worker requests NVIDIA UUID, total and free memory in MiB and name with
+  `nvidia-smi --query-gpu=uuid,memory.total,memory.free,name` and busy UUIDs
+  with `--query-compute-apps=gpu_uuid`, both CSV without headers or units.
+  All compute processes are outside work in this CPU-only phase. These
+  formats were exercised with synthetic responses only.

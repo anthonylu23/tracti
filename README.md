@@ -77,6 +77,9 @@ git clone https://github.com/anthonylu23/tracti && cd tracti
 cargo install --locked --path crates/tracti
 tracti usage            # last 7 days by provider and project
 tracti tui              # the terminal UI
+tracti jobs nodes       # enrolled workers and reserved capacity (Linux)
+tracti jobs list --finished-limit 20
+tracti jobs stats --since 7d  # reserved compute by project and node
 ```
 
 `tracti tree` shows each account's projects and plan usage over the range.
@@ -103,6 +106,7 @@ User guides:
 
 - [Install](docs/install.md): building from source, the desktop app, upgrading
 - [Usage](docs/usage.md): the CLI, node ids, plans, forecasts, allocations, tags
+- [CPU jobs](docs/jobs.md) use Docker on Linux. Remote execution is new: the pinned TLS listener was reviewed independently and has run once between two real machines, with the worker reached through Tailscale SSH.
 - [Terminal UI](docs/tui.md): views, keys, editing allocations
 - [Desktop app](docs/desktop.md): running it, settings, keys
 - [Several machines](docs/multi-machine.md): peers over SSH, `tracti serve`

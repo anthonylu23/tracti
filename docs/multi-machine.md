@@ -5,6 +5,10 @@ them from one machine, install `tracti` on each and list the others as
 *peers* on the machine you look from. There is no server to run and
 nothing runs in the background: peers are pulled over SSH when you look.
 
+For compute jobs, follow [More than one machine](jobs.md#more-than-one-machine).
+That setup has a separate API, credentials and restricted worker key.
+Enrolling a usage peer grants no job access.
+
 ## Adding machines
 
 On the machine you look from:
@@ -162,7 +166,7 @@ tracti --remote http://desktop:7878 tui       # read from it on another machine
 tracti --remote desktop usage                 # a bare host means http://HOST:7878
 ```
 
-- It is read-only except for allocations (`PUT` and `DELETE
+- The usage API is read-only except for allocations (`PUT` and `DELETE
   /v1/allocations`, JSON only), so you can set limits from any client.
 - Callers on the tailnet are identified with Tailscale (WhoIs); only nodes
   owned by your Tailscale login may call, unless `--allow-login` or

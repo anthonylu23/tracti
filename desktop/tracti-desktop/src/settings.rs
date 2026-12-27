@@ -1,6 +1,7 @@
 //! The app's own preferences (appearance, start range, refresh timer),
 //! kept in `desktop.toml` beside tracti's `config.toml`.
-//! Data settings (peers, meters) stay in `config.toml`.
+//! Data settings (peers, meters) stay in `config.toml`. The jobs
+//! orchestrator's address is kept here; its credential never is.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -73,6 +74,8 @@ pub struct Settings {
     pub channel: tracti_model::UpdateChannel,
     // An existing desktop-only opt-in must not silently gain CLI writes.
     pub include_cli: Option<bool>,
+    /// The Jobs view's orchestrator (`https://host:7879`); empty: none.
+    pub jobs_orchestrator: String,
 }
 
 impl Default for Settings {
@@ -84,6 +87,7 @@ impl Default for Settings {
             auto_update: false,
             channel: tracti_model::UpdateChannel::Stable,
             include_cli: None,
+            jobs_orchestrator: String::new(),
         }
     }
 }
@@ -142,6 +146,7 @@ mod tests {
             auto_update: true,
             channel: tracti_model::UpdateChannel::Development,
             include_cli: Some(true),
+            jobs_orchestrator: "https://antpc:7879".into(),
         };
         s.save(&path).expect("save");
         assert_eq!(Settings::load(&path), s);
@@ -151,6 +156,7 @@ mod tests {
         assert_eq!(partial.appearance, Appearance::Light);
         assert_eq!(partial.refresh_secs, 60);
         assert!(!partial.auto_update);
+        assert!(partial.jobs_orchestrator.is_empty());
         assert!(partial.include_cli());
         std::fs::write(&path, "auto_update = true\n").unwrap();
         assert!(!Settings::load(&path).include_cli());

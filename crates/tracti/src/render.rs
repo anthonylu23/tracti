@@ -873,7 +873,8 @@ fn rate(r: Option<f64>) -> String {
 /// JSON Schemas for the API contract (`tracti schema`).
 pub fn schemas() -> serde_json::Value {
     use schemars::schema_for;
-    serde_json::json!({
+    use tracti_model::jobs;
+    let mut schemas = serde_json::json!({
         "NodeId": schema_for!(tracti_model::NodeId),
         "PricingTable": schema_for!(tracti_model::PricingTable),
         "UsageQuery": schema_for!(tracti_model::UsageQuery),
@@ -908,13 +909,110 @@ pub fn schemas() -> serde_json::Value {
         "PeerKey": schema_for!(tracti_model::PeerKey),
         "Probe": schema_for!(tracti_model::Probe),
         "ApiError": schema_for!(tracti_model::ApiError),
-    })
+    });
+    macro_rules! job_schemas {
+        ($($ty:ident),* $(,)?) => {
+            $(schemas[stringify!($ty)] = schema_for!(jobs::$ty).into(); )*
+        };
+    }
+    job_schemas!(
+        JobSpec,
+        Source,
+        SourceMode,
+        Placement,
+        Priority,
+        Network,
+        Volume,
+        Resources,
+        SecretName,
+        Environment,
+        JobId,
+        AttemptId,
+        SubmissionContext,
+        SourceArtifact,
+        SubmitJob,
+        ResolvedJob,
+        JobPlan,
+        JobState,
+        AttemptState,
+        PendingReason,
+        Job,
+        Attempt,
+        JobEvent,
+        JobDetail,
+        JobListQuery,
+        JobStatsQuery,
+        JobStats,
+        JobTotals,
+        JobClientSettings,
+        JobSummary,
+        NodeCapacity,
+        NodeGpu,
+        JobNode,
+        JobNodeInput,
+        Collection,
+        ArtifactChunk,
+        OutputQuery,
+        OutputManifest,
+        OutputFile,
+        OutputPath,
+        OutputChunk,
+        LogQuery,
+        LogChunk,
+        WorkerPolicy,
+        WorkerStatus,
+        WorkerVolume,
+        ResourcePool,
+        OrchestratorSettings,
+        Capabilities,
+        GpuEvidence,
+        AdmissionEvidence,
+        Reservation,
+        ExitStatus,
+        OomEvidence,
+        Container,
+        Inventory,
+        Launch,
+        AgentRequest,
+        AgentCommand,
+        AgentResponse,
+        AgentReply,
+    );
+    schemas
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tracti_model::{PaneInfo, Provider, SessionLaunch, UsageRow};
+
+    #[test]
+    fn schema_command_includes_jobs_and_flat_log_and_output_contracts() {
+        let schemas = schemas();
+        for name in [
+            "JobSpec",
+            "JobNodeInput",
+            "JobDetail",
+            "AgentRequest",
+            "AgentResponse",
+            "OutputManifest",
+            "OutputFile",
+            "OutputPath",
+            "OutputChunk",
+            "UsageQuery",
+        ] {
+            assert!(schemas[name].is_object(), "{name}");
+        }
+        assert_eq!(
+            schemas["LogQuery"]["properties"]["attempt"]["type"],
+            "integer"
+        );
+        assert!(schemas["LogQuery"]["properties"].get("job").is_none());
+        for name in ["LogChunk", "OutputChunk"] {
+            assert_eq!(schemas[name]["properties"]["bytes"]["type"], "string");
+        }
+        assert_eq!(schemas["JobSpec"]["additionalProperties"], false);
+    }
 
     #[test]
     fn tag_and_pane_keys_show_labels_and_placeholders() {

@@ -324,7 +324,11 @@ mod tests {
         use clap::CommandFactory;
         let cmd = Cli::command();
         let names: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
+        let mut linux_jobs = false;
         for line in GUIDE.lines() {
+            if line.starts_with('#') {
+                linux_jobs = line == "## Compute jobs (Linux)";
+            }
             for part in line.split('`').skip(1).step_by(2) {
                 if let Some(rest) = part.strip_prefix("tracti ") {
                     let sub = rest.split_whitespace().next().unwrap_or_default();
@@ -332,7 +336,8 @@ mod tests {
                         continue;
                     }
                     assert!(
-                        names.contains(&sub),
+                        names.contains(&sub)
+                            || (!cfg!(target_os = "linux") && linux_jobs && sub == "jobs"),
                         "guide mentions `tracti {sub}`, which does not exist"
                     );
                 }

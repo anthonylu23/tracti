@@ -26,7 +26,8 @@ database.
 ## Layout
 
 ```
-crates/tracti-model    types + TractiApi trait (the API contract; no I/O)
+crates/tracti-model    types + TractiApi and JobsApi traits (no I/O)
+crates/tracti-jobs     compute queue, scheduler and fake worker (in-process only)
 crates/tracti-collect  log discovery, incremental parsers, accounts, project resolution
 crates/tracti-store    SQLite schema/migrations, ingestion, aggregation queries
 crates/tracti-engine   Engine: scan, pricing, attribution; implements TractiApi locally
@@ -44,9 +45,11 @@ docs/                  user guides; docs/dev/ has architecture, data sources, UI
 
 ## Rules
 
-- **Interfaces go through `TractiApi`.** The CLI, TUI, server handlers and any
+- **Usage interfaces go through `TractiApi`.** The CLI, TUI, server handlers and any
   future web UI never query the store directly. Need new data
   in an interface? Add a `TractiApi` method (and its types in `tracti-model`) first.
+- **Job interfaces go through `JobsApi`.** Keep job state in the separate
+  `jobs.db` and out of usage sync. See [docs/dev/jobs.md](docs/dev/jobs.md).
 - **Agents use the CLI** through the `tracti` skill. A new or changed command
   that agents should know about goes in `crates/tracti/src/skill/guide.md`.
 - **API types live in `tracti-model`** and derive `Serialize`, `Deserialize`
@@ -65,8 +68,8 @@ docs/                  user guides; docs/dev/ has architecture, data sources, UI
   usage is repriced automatically via the table fingerprint. Never invent a
   rate: omit an unpublished cache rate and let it fall back to the input
   rate with the `estimated` flag.
-- **Schema changes** are new entries in `tracti-store/src/schema.rs`
-  `MIGRATIONS`; never edit an applied migration.
+- **Schema changes** append to `MIGRATIONS` in `tracti-store/src/schema.rs`
+  for usage or `tracti-jobs/src/store.rs` for jobs. Never edit an applied migration.
 - If you change project-resolution behavior, bump `RESOLVER_VERSION` in
   `tracti-engine/src/lib.rs` so stored mappings are recomputed.
 - Budgets/allocations are optional everywhere: "no limit" is the default.

@@ -7,6 +7,7 @@
 mod compute;
 mod efficiency;
 mod explore;
+mod jobs;
 mod machines;
 mod models;
 mod overview;
@@ -78,6 +79,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         View::Models => models::view(s, c),
         View::Machines => machines::view(s, c),
         View::Compute => compute::view(s, c),
+        View::Jobs => jobs::view(s, c),
         View::Explore => explore::view(s, c),
         View::Efficiency => efficiency::view(s, c),
         View::Settings => settings::view(s, c),
@@ -159,8 +161,8 @@ fn nav_row(s: &State, p: Paint, v: View, height: f32) -> El {
 
 fn sidebar(s: &State, c: Ctx, height: f32) -> El {
     let p = c.p;
-    // Leave room for the update prompt, peer errors and Settings below eight tabs.
-    let compact = height - c.chrome.height < 490.0;
+    // Leave room for the update prompt, peer errors and Settings below nine tabs.
+    let compact = height - c.chrome.height < 530.0;
     let gap = if compact { 8.0 } else { 18.0 };
     let tab_height = if compact { 26.0 } else { 30.0 };
     let mut nav = col().key("nav").gap(2.0).px(10.0);
@@ -346,7 +348,7 @@ fn toolbar(s: &State, c: Ctx) -> El {
         left = left.child(a);
     }
     let mut right = row().gap(10.0).items_center();
-    if !matches!(s.view, View::Settings | View::Compute) {
+    if !matches!(s.view, View::Settings | View::Compute | View::Jobs) {
         let ranges = crate::settings::RANGES;
         let labels: Vec<&str> = ranges.iter().map(|r| range_short(*r)).collect();
         let at = ranges.iter().position(|r| *r == s.range);
